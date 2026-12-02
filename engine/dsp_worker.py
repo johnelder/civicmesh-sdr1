@@ -810,9 +810,21 @@ class TunerThread(threading.Thread):
         self.overflow_count = 0
         self.current_center_hz: Optional[int] = None
         self.current_window_idx = 0
+        self.channelizers: List[FFTChannelizer] = []
 
     def stop(self) -> None:
         self.stop_event.set()
+
+    def hot_update_channels(self, channels_by_id: Dict[int, Dict[str, Any]]) -> int:
+        """Apply squelch/hangtime/CW/label edits live without reopening the SDR."""
+        updated = 0
+        for chz in list(self.channelizers):
+            for ch_id, pipe in chz.pipelines.items():
+                ch = channels_by_id.get(ch_id)
+                if ch is not None:
+                    pipe.update_params(ch)
+                    updated += 1
+        return updated
 
     def get_snapshot(self) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
         with self.telemetry_lock:
@@ -924,6 +936,7 @@ class TunerThread(threading.Thread):
                         device_id=self.device_id,
                     )
                 )
+            self.channelizers = channelizers
 
             win_idx = 0
             cur_win = self.plan.windows[win_idx]
@@ -1181,10 +1194,38 @@ class DSPManager:
         with self.reconcile_lock:
             return self._reload_plan_locked()
 
+    @staticmethod
+    def _plan_topology_sig(plan: TunerPlan, settings: Dict[str, str]) -> str:
+        d = plan.device
+        sig = {
+            "sr": int(d.get("sample_rate") or 0),
+            "gain": float(d.get("gain") or 0),
+            "agc": int(d.get("agc") or 0),
+            "antenna": str(d.get("antenna") or ""),
+            "ds": d.get("device_settings") or {},
+            "mode": plan.mode,
+            "pre": str(settings.get("pre_trigger_ms", "500")),
+            "min_tx": str(settings.get("min_transmission_ms", "450")),
+            "max_tx": str(settings.get("max_transmission_sec", "180")),
+            "dwell": str(settings.get("window_dwell_ms", "1500")),
+            "windows": [
+                {
+                    "center": w.center_hz,
+                    "chs": [
+                        (int(c["id"]), int(c["freq_hz"]), str(c.get("modulation") or "nfm"), int(c.get("bandwidth_hz") or 12500))
+                        for c in w.channels
+                    ],
+                }
+                for w in plan.windows
+            ],
+        }
+        return json.dumps(sig, sort_keys=True)
+
     def _reload_plan_locked(self) -> Dict[str, Any]:
         settings = self.db.get_settings()
         devices = self.db.get_devices()
         channels = self.db.get_channels(enabled_only=True)
+        ch_by_id = {int(c["id"]): c for c in channels}
 
         default_ratio = float(settings.get("usable_passband_ratio", 0.82))
         sdrplay_ratio = float(settings.get("sdrplay_passband_ratio", 0.92))
@@ -1196,11 +1237,24 @@ class DSPManager:
         )
 
         desired_by_id = {p.device["id"]: p for p in plans}
+        desired_sigs = {did: self._plan_topology_sig(p, settings) for did, p in desired_by_id.items()}
         to_stop: List[TunerThread] = []
+        keep_ids = set()
 
         with self.lock:
             for did in list(self.tuners.keys()):
-                to_stop.append(self.tuners.pop(did))
+                t = self.tuners[did]
+                if (
+                    did in desired_by_id
+                    and t.is_alive()
+                    and t.status == "running"
+                    and getattr(t, "_topology_sig", None) == desired_sigs[did]
+                ):
+                    # Topology unchanged: hot-patch squelch/hangtime/CW/label in-place with zero audio drop!
+                    t.hot_update_channels(ch_by_id)
+                    keep_ids.add(did)
+                else:
+                    to_stop.append(self.tuners.pop(did))
 
         for t in to_stop:
             t.stop()
@@ -1212,13 +1266,16 @@ class DSPManager:
             if d["id"] not in desired_by_id and d.get("status") != "disconnected":
                 self.db.update_device_status(d["id"], "stopped", None, None, None)
 
-        # Launch new TunerThreads for active plans
+        # Launch new TunerThreads only for added or topology-changed plans
         with self.lock:
             for did, plan in desired_by_id.items():
+                if did in keep_ids:
+                    continue
                 if not plan.windows:
                     self.db.update_device_status(did, "stopped", None, plan.to_dict(), None)
                     continue
                 t = TunerThread(plan=plan, db=self.db, clip_writer=self.clip_writer, settings=settings)
+                t._topology_sig = desired_sigs[did]
                 self.tuners[did] = t
                 t.start()
 
@@ -1226,7 +1283,12 @@ class DSPManager:
             "plans": [p.to_dict() for p in plans],
             "unassigned_count": len(unassigned),
         }
-        log.info("Reloaded DSP plan: %d active tuner plan(s), %d unassigned ch", len(plans), len(unassigned))
+        log.info(
+            "Reloaded DSP plan: %d active tuner plan(s) (%d hot-patched in-place), %d unassigned ch",
+            len(plans),
+            len(keep_ids),
+            len(unassigned),
+        )
         return summary
 
     def build_telemetry_payload(self) -> Dict[str, Any]:

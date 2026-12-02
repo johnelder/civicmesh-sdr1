@@ -91,6 +91,58 @@ function renderHeader() {
 }
 
 // ---- Rendering: Live Signal Bar ----
+const sigSquelchTimers = new Map();
+
+function updateSigCardMarkers(card, closeDb, openDb) {
+  const closePct = Math.max(1, Math.min(98, (closeDb / 35) * 100));
+  const openPct = Math.max(1, Math.min(98, (openDb / 35) * 100));
+  const lo = Math.min(closePct, openPct);
+  const hi = Math.max(closePct, openPct);
+
+  const bandEl = card.querySelector('.sig-hyst-band');
+  bandEl.style.left = `${lo.toFixed(1)}%`;
+  bandEl.style.width = `${Math.max(0, hi - lo).toFixed(1)}%`;
+
+  const closeEl = card.querySelector('.sig-thresh-close');
+  closeEl.style.left = `${closePct.toFixed(1)}%`;
+  closeEl.title = `Squelch Close: ${closeDb.toFixed(1)} dB`;
+
+  const openEl = card.querySelector('.sig-thresh-open');
+  openEl.style.left = `${openPct.toFixed(1)}%`;
+  openEl.title = `Squelch Open: ${openDb.toFixed(1)} dB`;
+
+  card.querySelector('.sq-close-val').textContent = closeDb.toFixed(1);
+  card.querySelector('.sq-open-val').textContent = openDb.toFixed(1);
+}
+
+function scheduleSigSquelchSave(chId, closeDb, openDb, immediate = false) {
+  const prev = sigSquelchTimers.get(chId);
+  if (prev) clearTimeout(prev);
+
+  const doSave = async () => {
+    sigSquelchTimers.delete(chId);
+    try {
+      await api(`/api/channels/${chId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          squelch_close_db: closeDb,
+          squelch_open_db: openDb,
+        }),
+      });
+      const localCh = state.channels.find((x) => x.id === chId);
+      if (localCh) {
+        localCh.squelch_close_db = closeDb;
+        localCh.squelch_open_db = openDb;
+      }
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
+
+  if (immediate) doSave();
+  else sigSquelchTimers.set(chId, setTimeout(doSave, 180));
+}
+
 function renderSignalBar() {
   const grid = document.getElementById('signal-grid');
   const chList = (state.telemetry && state.telemetry.channels) || [];
@@ -121,17 +173,19 @@ function renderSignalBar() {
   });
 
   for (const c of chList) {
-    const chKey = String(c.channel_id);
+    const chId = Number(c.channel_id);
+    const chKey = String(chId);
     const snr = Number(c.snr_db || 0);
-    const openDb = Number(c.squelch_open_db || 10);
+    const openDb = Number(c.squelch_open_db ?? 10);
+    const closeDb = Number(c.squelch_close_db ?? 6);
     const pct = Math.max(0, Math.min(100, (snr / 35) * 100));
-    const threshPct = Math.max(2, Math.min(98, (openDb / 35) * 100));
 
     let card = grid.querySelector(`.sig-card[data-sig-ch-id="${chKey}"]`);
     if (!card) {
       card = document.createElement('div');
       card.className = 'sig-card';
       card.dataset.sigChId = chKey;
+      card.dataset.dragging = '0';
       card.innerHTML = `
         <div class="sig-top">
           <span class="sig-label"></span>
@@ -139,13 +193,64 @@ function renderSignalBar() {
         </div>
         <div class="sig-meter">
           <div class="sig-fill"></div>
-          <div class="sig-thresh"></div>
+          <div class="sig-hyst-band"></div>
+          <div class="sig-thresh sig-thresh-close"></div>
+          <div class="sig-thresh sig-thresh-open"></div>
         </div>
         <div class="sig-meta">
           <span class="sig-snr"></span>
           <span class="sig-nf"></span>
           <span class="sig-rssi"></span>
+        </div>
+        <div class="sig-sq-controls">
+          <div class="sig-sq-row">
+            <span class="sig-sq-lbl"><span class="sig-sq-dot open"></span>Open <strong class="sq-open-val"></strong></span>
+            <input type="range" class="sq-open-slider" min="1" max="32" step="0.5" title="Squelch Open SNR (dB)" />
+          </div>
+          <div class="sig-sq-row">
+            <span class="sig-sq-lbl"><span class="sig-sq-dot close"></span>Close <strong class="sq-close-val"></strong></span>
+            <input type="range" class="sq-close-slider" min="0.5" max="30" step="0.5" title="Squelch Close SNR (dB)" />
+          </div>
         </div>`;
+
+      const openSlider = card.querySelector('.sq-open-slider');
+      const closeSlider = card.querySelector('.sq-close-slider');
+
+      const startDrag = () => { card.dataset.dragging = '1'; };
+      const endDrag = () => {
+        card.dataset.dragging = '0';
+        const oVal = Number(openSlider.value);
+        const cVal = Number(closeSlider.value);
+        scheduleSigSquelchSave(chId, cVal, oVal, true);
+      };
+
+      openSlider.addEventListener('pointerdown', startDrag);
+      closeSlider.addEventListener('pointerdown', startDrag);
+      openSlider.addEventListener('change', endDrag);
+      closeSlider.addEventListener('change', endDrag);
+
+      openSlider.addEventListener('input', () => {
+        let oVal = Number(openSlider.value);
+        let cVal = Number(closeSlider.value);
+        if (cVal > oVal) {
+          cVal = oVal;
+          closeSlider.value = String(cVal);
+        }
+        updateSigCardMarkers(card, cVal, oVal);
+        scheduleSigSquelchSave(chId, cVal, oVal, false);
+      });
+
+      closeSlider.addEventListener('input', () => {
+        let oVal = Number(openSlider.value);
+        let cVal = Number(closeSlider.value);
+        if (cVal > oVal) {
+          oVal = cVal;
+          openSlider.value = String(oVal);
+        }
+        updateSigCardMarkers(card, cVal, oVal);
+        scheduleSigSquelchSave(chId, cVal, oVal, false);
+      });
+
       grid.appendChild(card);
     }
 
@@ -169,9 +274,12 @@ function renderSignalBar() {
     const fillEl = card.querySelector('.sig-fill');
     fillEl.style.clipPath = `inset(0 ${(100 - pct).toFixed(1)}% 0 0 round 5px)`;
 
-    const threshEl = card.querySelector('.sig-thresh');
-    threshEl.style.left = `${threshPct.toFixed(1)}%`;
-    threshEl.title = `Open threshold ${openDb} dB`;
+    // Sync sliders & dual threshold lines unless user is actively dragging this card
+    if (card.dataset.dragging !== '1' && !sigSquelchTimers.has(chId)) {
+      card.querySelector('.sq-open-slider').value = String(openDb);
+      card.querySelector('.sq-close-slider').value = String(closeDb);
+      updateSigCardMarkers(card, closeDb, openDb);
+    }
 
     card.querySelector('.sig-snr').textContent = `SNR: ${snr.toFixed(1)} dB`;
     card.querySelector('.sig-nf').textContent = `NF: ${Number(c.noise_floor_db || -100).toFixed(1)}`;
