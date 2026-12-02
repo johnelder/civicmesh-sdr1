@@ -1,0 +1,20 @@
+{
+  "name": "civicmesh-sdr",
+  "version": "1.0.0",
+  "description": "Distributable Multi-Tuner SoapySDR Channelizer, Adaptive Squelch, Embedded Whisper STT & Web Control Plane",
+  "main": "server/index.js",
+  "scripts": {
+    "start": "node server/index.js",
+    "migrate-legacy": "node server/migrate_legacy.js",
+    "test:dsp": "engine/venv/bin/python engine/test_dsp.py",
+    "test:stt": "engine/venv/bin/python engine/test_stt.py"
+  },
+  "dependencies": {
+    "better-sqlite3": "^11.7.0",
+    "express": "^4.21.2",
+    "ws": "^8.18.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

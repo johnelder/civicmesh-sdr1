@@ -1,0 +1,870 @@
+'use strict';
+
+const state = {
+  devices: [],
+  channels: [],
+  transcriptions: [],
+  settings: {},
+  models: [],
+  workers: { dsp: {}, stt: {} },
+  telemetry: { devices: [], channels: [] },
+  selectedTxIds: new Set(),
+  selectedChIds: new Set(),
+};
+
+// ---- Helpers ----
+function fmtMHz(hz) {
+  const n = Number(hz || 0);
+  return n ? `${(n / 1e6).toFixed(4)} MHz` : '—';
+}
+
+function fmtTime(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return d.toLocaleString(undefined, {
+    month: 'short',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+function esc(s) {
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function toast(msg, isError = false) {
+  const el = document.createElement('div');
+  el.className = `toast${isError ? ' error' : ''}`;
+  el.textContent = msg;
+  document.getElementById('toast-container').appendChild(el);
+  setTimeout(() => el.remove(), 3500);
+}
+
+async function api(url, opts = {}) {
+  const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json' },
+    ...opts,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+// ---- Tabs ----
+document.querySelectorAll('.tab').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach((b) => b.classList.remove('active'));
+    document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
+    btn.classList.add('active');
+    document.getElementById(`tab-${btn.dataset.tab}`).classList.add('active');
+  });
+});
+
+// ---- Rendering: Header Status ----
+function renderHeader() {
+  const dsp = state.workers.dsp || {};
+  const stt = state.workers.stt || {};
+
+  const pillDsp = document.getElementById('pill-dsp');
+  pillDsp.className = `pill ${dsp.connected ? 'ok' : ''}`;
+  pillDsp.innerHTML = `<span class="dot"></span> DSP: <strong>${dsp.connected ? 'Online' : 'Offline'}</strong>`;
+
+  const sttMeta = stt.meta || {};
+  const sttLabel = stt.connected
+    ? `${sttMeta.loaded_model || state.settings.whisper_model || 'Ready'}${sttMeta.queue_depth ? ` (Q:${sttMeta.queue_depth})` : ''}`
+    : 'Offline';
+  const pillStt = document.getElementById('pill-stt');
+  pillStt.className = `pill ${stt.connected ? (sttMeta.loading ? 'warn' : 'ok') : ''}`;
+  pillStt.innerHTML = `<span class="dot"></span> STT: <strong>${esc(sttLabel)}</strong>`;
+
+  const activeTuners = state.devices.filter((d) => d.status === 'running').length;
+  const enabledCh = state.channels.filter((c) => c.enabled).length;
+  document.getElementById('pill-stats').textContent =
+    `${activeTuners}/${state.devices.length} Tuners · ${enabledCh} Ch · ${state.transcriptions.length} Shown`;
+}
+
+// ---- Rendering: Live Signal Bar ----
+function renderSignalBar() {
+  const grid = document.getElementById('signal-grid');
+  const chList = (state.telemetry && state.telemetry.channels) || [];
+  const devList = (state.telemetry && state.telemetry.devices) || [];
+
+  const summary = document.getElementById('active-window-summary');
+  if (devList.length > 0) {
+    summary.textContent = devList
+      .map((d) => `${d.label}: ${d.mode} @ ${fmtMHz(d.center_hz)} (${(d.sample_rate / 1e6).toFixed(2)} MS/s${d.overflows ? `, OVF:${d.overflows}` : ''})`)
+      .join('  |  ');
+  } else {
+    summary.textContent = 'No running tuners.';
+  }
+
+  if (chList.length === 0) {
+    grid.innerHTML = '<div class="empty-state">No active channels streaming yet. Enable a tuner in Tuner Deck.</div>';
+    return;
+  }
+
+  grid.innerHTML = chList
+    .map((c) => {
+      const snr = Number(c.snr_db || 0);
+      const openDb = Number(c.squelch_open_db || 10);
+      const pct = Math.max(0, Math.min(100, (snr / 35) * 100));
+      const threshPct = Math.max(2, Math.min(98, (openDb / 35) * 100));
+      return `
+        <div class="sig-card ${c.squelch_open ? 'open' : ''}">
+          <div class="sig-top">
+            <span class="sig-label" title="${esc(c.label)}">${esc(c.label)}</span>
+            ${c.squelch_open ? '<span class="badge badge-green">REC</span>' : `<span class="sig-freq">${fmtMHz(c.freq_hz)}</span>`}
+          </div>
+          <div class="sig-meter">
+            <div class="sig-fill" style="width:${pct.toFixed(1)}%"></div>
+            <div class="sig-thresh" style="left:${threshPct.toFixed(1)}%" title="Open threshold ${openDb} dB"></div>
+          </div>
+          <div class="sig-meta">
+            <span>SNR: ${snr.toFixed(1)} dB</span>
+            <span>NF: ${Number(c.noise_floor_db || -100).toFixed(1)}</span>
+            <span>RSSI: ${Number(c.rssi_db || -100).toFixed(1)}</span>
+          </div>
+        </div>`;
+    })
+    .join('');
+}
+
+// ---- Rendering: Tuner Deck ----
+function renderTunerDeck() {
+  const grid = document.getElementById('tuner-grid');
+  if (!state.devices.length) {
+    grid.innerHTML = '<div class="empty-state">No SDR devices discovered yet. Click "Discover Hardware" or connect an SDR.</div>';
+    return;
+  }
+
+  const statusBadge = (s) => {
+    if (s === 'running') return '<span class="badge badge-green">Running</span>';
+    if (s === 'busy') return '<span class="badge badge-amber">Busy</span>';
+    if (s === 'disconnected') return '<span class="badge badge-red">Disconnected</span>';
+    return '<span class="badge badge-muted">Stopped</span>';
+  };
+
+  grid.innerHTML = state.devices
+    .map((d) => {
+      const win = d.assigned_window;
+      let winText = 'Unassigned / Idle';
+      if (win && win.windows && win.windows.length) {
+        const w0 = win.windows[0];
+        winText = `${win.mode.toUpperCase()} · ${win.windows.length} window(s) · Center ${fmtMHz(w0.center_hz)} (${w0.channel_count} ch, span ${(w0.span_hz / 1e6).toFixed(2)} MHz)`;
+      } else if (d.assigned_center_hz) {
+        winText = `Center ${fmtMHz(d.assigned_center_hz)}`;
+      }
+      const errHtml = d.last_error ? `<div class="small" style="color:#f87171">${esc(d.last_error)}</div>` : '';
+      return `
+        <div class="tuner-card ${esc(d.status)}" data-device-id="${d.id}">
+          <div class="tuner-head">
+            <div>
+              <h3>${esc(d.label)}</h3>
+              <div class="tuner-sub">${esc(d.driver.toUpperCase())} · Serial: ${esc(d.serial || 'N/A')}</div>
+            </div>
+            ${statusBadge(d.status)}
+          </div>
+          <div class="tuner-window-box">${esc(winText)}</div>
+          ${errHtml}
+          <div class="tuner-controls">
+            <label>
+              Label
+              <input type="text" class="dev-label" value="${esc(d.label)}" />
+            </label>
+            <label>
+              Role
+              <select class="dev-role">
+                ${['multichannel', 'window_scan', 'discovery', 'standby']
+                  .map((r) => `<option value="${r}" ${d.role === r ? 'selected' : ''}>${r}</option>`)
+                  .join('')}
+              </select>
+            </label>
+            <label>
+              Sample Rate (Hz)
+              <select class="dev-sr">
+                ${[1024000, 2048000, 2400000, 4000000, 6000000, 8000000, 10000000]
+                  .map((sr) => `<option value="${sr}" ${Number(d.sample_rate) === sr ? 'selected' : ''}>${(sr / 1e6).toFixed(3)} MS/s</option>`)
+                  .join('')}
+              </select>
+            </label>
+            <label>
+              Gain (dB): <span class="dev-gain-lbl">${Number(d.gain ?? 35).toFixed(0)}</span>
+              <input type="range" class="dev-gain" min="0" max="60" step="1" value="${Number(d.gain ?? 35)}" />
+            </label>
+            <label>
+              Antenna
+              <input type="text" class="dev-antenna" value="${esc(d.antenna || '')}" placeholder="default" />
+            </label>
+            <label class="checkbox-field" style="flex-direction:row;align-items:center;gap:6px;padding-top:16px">
+              <input type="checkbox" class="dev-agc" ${d.agc ? 'checked' : ''} style="width:auto" />
+              <span>Hardware AGC</span>
+            </label>
+          </div>
+          <div class="tuner-footer">
+            <label class="switch">
+              <input type="checkbox" class="dev-enabled" ${d.enabled ? 'checked' : ''} />
+              <span>${d.enabled ? 'Enabled (Claimed)' : 'Disabled (USB Free)'}</span>
+            </label>
+            <div style="display:flex;gap:6px">
+              <button class="btn btn-secondary btn-sm btn-dev-save">Apply</button>
+              <button class="btn btn-success btn-sm btn-dev-start">Start</button>
+              <button class="btn btn-danger btn-sm btn-dev-stop">Stop</button>
+            </div>
+          </div>
+        </div>`;
+    })
+    .join('');
+
+  // Bind Tuner Card events
+  grid.querySelectorAll('.tuner-card').forEach((card) => {
+    const id = Number(card.dataset.deviceId);
+    const gainInput = card.querySelector('.dev-gain');
+    gainInput.addEventListener('input', () => {
+      card.querySelector('.dev-gain-lbl').textContent = gainInput.value;
+    });
+
+    card.querySelector('.dev-enabled').addEventListener('change', async (e) => {
+      try {
+        if (e.target.checked) {
+          await api(`/api/devices/${id}/start`, { method: 'POST' });
+          toast('Tuner enabled & starting');
+        } else {
+          await api(`/api/devices/${id}/stop`, { method: 'POST' });
+          toast('Tuner disabled — USB handle released');
+        }
+        await loadDevices();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+
+    card.querySelector('.btn-dev-save').addEventListener('click', async () => {
+      try {
+        await api(`/api/devices/${id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            label: card.querySelector('.dev-label').value.trim(),
+            role: card.querySelector('.dev-role').value,
+            sample_rate: Number(card.querySelector('.dev-sr').value),
+            gain: Number(card.querySelector('.dev-gain').value),
+            antenna: card.querySelector('.dev-antenna').value.trim(),
+            agc: card.querySelector('.dev-agc').checked ? 1 : 0,
+          }),
+        });
+        toast('Tuner settings applied live');
+        await loadDevices();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+
+    card.querySelector('.btn-dev-start').addEventListener('click', async () => {
+      try {
+        await api(`/api/devices/${id}/start`, { method: 'POST' });
+        toast('Start command sent');
+        await loadDevices();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+
+    card.querySelector('.btn-dev-stop').addEventListener('click', async () => {
+      try {
+        await api(`/api/devices/${id}/stop`, { method: 'POST' });
+        toast('Stop command sent — USB released');
+        await loadDevices();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+  });
+
+  // Update Preferred Device dropdowns in Channel Manager & Bulk Edit Modal
+  const devOpts = state.devices
+    .map((d) => `<option value="${d.id}">${esc(d.label)} (${esc(d.driver)})</option>`)
+    .join('');
+
+  const prefSel = document.getElementById('ch-pref-dev');
+  const prev = prefSel.value;
+  prefSel.innerHTML = '<option value="">Auto-Assign (Planner)</option>' + devOpts;
+  prefSel.value = prev;
+
+  const bulkPrefSel = document.getElementById('bulk-pref-dev');
+  if (bulkPrefSel) {
+    const prevBulk = bulkPrefSel.value || '__keep__';
+    bulkPrefSel.innerHTML =
+      '<option value="__keep__">— Keep existing —</option>' +
+      '<option value="">Auto-Assign (Planner)</option>' +
+      devOpts;
+    bulkPrefSel.value = prevBulk;
+  }
+}
+
+// ---- Rendering: Channel Manager ----
+function updateBulkChBtn() {
+  const validIds = new Set(state.channels.map((c) => c.id));
+  for (const id of [...state.selectedChIds]) {
+    if (!validIds.has(id)) state.selectedChIds.delete(id);
+  }
+  const btn = document.getElementById('btn-ch-bulk-edit');
+  if (btn) {
+    btn.disabled = state.selectedChIds.size === 0;
+    btn.textContent = `Edit Selected (${state.selectedChIds.size})`;
+  }
+  const selAll = document.getElementById('select-all-ch');
+  if (selAll) {
+    selAll.checked = state.channels.length > 0 && state.selectedChIds.size === state.channels.length;
+  }
+}
+
+function renderChannels() {
+  const tbody = document.getElementById('ch-tbody');
+  if (!state.channels.length) {
+    tbody.innerHTML = '<tr><td colspan="9" class="empty-state">No channels configured. Add one above.</td></tr>';
+  } else {
+    tbody.innerHTML = state.channels
+      .map(
+        (c) => `
+      <tr data-ch-id="${c.id}">
+        <td><input type="checkbox" class="ch-sel" ${state.selectedChIds.has(c.id) ? 'checked' : ''} /></td>
+        <td><input type="checkbox" class="ch-toggle-en" ${c.enabled ? 'checked' : ''} /></td>
+        <td class="mono">${fmtMHz(c.freq_hz)}</td>
+        <td><strong>${esc(c.label)}</strong></td>
+        <td>${esc(c.modulation.toUpperCase())} / ${(c.bandwidth_hz / 1000).toFixed(1)} kHz</td>
+        <td class="mono">${Number(c.squelch_open_db).toFixed(1)} / ${Number(c.squelch_close_db).toFixed(1)} dB</td>
+        <td class="mono">${c.hangtime_ms} ms</td>
+        <td><input type="checkbox" class="ch-toggle-cw" ${c.cw_filter ? 'checked' : ''} /></td>
+        <td style="white-space:nowrap">
+          <button class="btn btn-secondary btn-sm btn-ch-edit">Edit</button>
+          <button class="btn btn-danger btn-sm btn-ch-del">Delete</button>
+        </td>
+      </tr>`
+      )
+      .join('');
+  }
+
+  tbody.querySelectorAll('tr[data-ch-id]').forEach((row) => {
+    const id = Number(row.dataset.chId);
+    const ch = state.channels.find((x) => x.id === id);
+
+    row.querySelector('.ch-sel').addEventListener('change', (e) => {
+      if (e.target.checked) state.selectedChIds.add(id);
+      else state.selectedChIds.delete(id);
+      updateBulkChBtn();
+    });
+
+    row.querySelector('.ch-toggle-en').addEventListener('change', async (e) => {
+      try {
+        await api(`/api/channels/${id}`, { method: 'PATCH', body: JSON.stringify({ enabled: e.target.checked ? 1 : 0 }) });
+        toast(`${ch.label} ${e.target.checked ? 'enabled' : 'disabled'} live`);
+        await loadChannels();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+
+    row.querySelector('.ch-toggle-cw').addEventListener('change', async (e) => {
+      try {
+        await api(`/api/channels/${id}`, { method: 'PATCH', body: JSON.stringify({ cw_filter: e.target.checked ? 1 : 0 }) });
+        await loadChannels();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+
+    row.querySelector('.btn-ch-edit').addEventListener('click', () => {
+      document.getElementById('ch-form-title').textContent = `Edit Channel: ${ch.label}`;
+      document.getElementById('btn-ch-cancel').classList.remove('hidden');
+      document.getElementById('ch-id').value = ch.id;
+      document.getElementById('ch-freq').value = (ch.freq_hz / 1e6).toFixed(4);
+      document.getElementById('ch-label').value = ch.label;
+      document.getElementById('ch-mod').value = ch.modulation;
+      document.getElementById('ch-bw').value = ch.bandwidth_hz;
+      document.getElementById('ch-sq-open').value = ch.squelch_open_db;
+      document.getElementById('ch-sq-open-val').textContent = Number(ch.squelch_open_db).toFixed(1);
+      document.getElementById('ch-sq-close').value = ch.squelch_close_db;
+      document.getElementById('ch-sq-close-val').textContent = Number(ch.squelch_close_db).toFixed(1);
+      document.getElementById('ch-hang').value = ch.hangtime_ms;
+      document.getElementById('ch-pref-dev').value = ch.preferred_device_id || '';
+      document.getElementById('ch-cw').checked = Boolean(ch.cw_filter);
+      document.getElementById('ch-enabled').checked = Boolean(ch.enabled);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+
+    row.querySelector('.btn-ch-del').addEventListener('click', async () => {
+      if (!confirm(`Delete channel ${ch.label} (${fmtMHz(ch.freq_hz)})?`)) return;
+      try {
+        await api(`/api/channels/${id}`, { method: 'DELETE' });
+        toast(`Deleted ${ch.label}`);
+        await loadChannels();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+  });
+
+  // Update channel filter dropdown in Feed
+  const filterSel = document.getElementById('filter-label');
+  const prev = filterSel.value;
+  const uniqueLabels = [...new Set(state.channels.map((c) => c.label))];
+  filterSel.innerHTML =
+    '<option value="">All Channels</option>' +
+    uniqueLabels.map((l) => `<option value="${esc(l)}">${esc(l)}</option>`).join('');
+  filterSel.value = prev;
+  updateBulkChBtn();
+}
+
+// ---- Rendering: Transcript Feed ----
+function renderTranscriptions() {
+  const tbody = document.getElementById('tx-tbody');
+  if (!state.transcriptions.length) {
+    tbody.innerHTML = '<tr><td colspan="6" class="empty-state">No transmissions match your current filter.</td></tr>';
+    updateBulkDeleteBtn();
+    return;
+  }
+
+  const statusPill = (s) => {
+    if (s === 'done') return '<span class="badge badge-green">Done</span>';
+    if (s === 'queued') return '<span class="badge badge-blue">Queued</span>';
+    if (s === 'processing') return '<span class="badge badge-amber">STT...</span>';
+    if (s === 'filtered_cw') return '<span class="badge badge-muted">CW Filtered</span>';
+    return '<span class="badge badge-red">Error</span>';
+  };
+
+  tbody.innerHTML = state.transcriptions
+    .map((tx) => {
+      const checked = state.selectedTxIds.has(tx.id) ? 'checked' : '';
+      const snrBadge =
+        tx.peak_snr_db != null
+          ? `<span class="badge ${tx.peak_snr_db >= 18 ? 'badge-green' : 'badge-amber'}">SNR ${Number(tx.peak_snr_db).toFixed(1)} dB</span>`
+          : '';
+      const audioSrc = `/recordings/${encodeURIComponent(tx.filename)}`;
+      return `
+        <tr data-tx-id="${tx.id}">
+          <td><input type="checkbox" class="tx-sel" ${checked} /></td>
+          <td class="small mono">${esc(fmtTime(tx.started_at))}</td>
+          <td>
+            <strong>${esc(tx.label)}</strong>
+            <div class="small mono muted">${fmtMHz(tx.freq_hz)}</div>
+          </td>
+          <td>
+            ${snrBadge}
+            <div class="small mono muted" style="margin-top:4px">${Number(tx.duration_sec || 0).toFixed(1)}s</div>
+          </td>
+          <td>
+            <div class="tx-text">${esc(tx.transcript || (tx.status === 'queued' ? 'Awaiting Whisper transcription...' : ''))}</div>
+            <audio class="tx-audio" controls preload="none" src="${audioSrc}"></audio>
+            <div class="small muted mono" style="margin-top:3px">${esc(tx.filename)}${tx.model_used ? ` · ${esc(tx.model_used)}` : ''}</div>
+          </td>
+          <td>
+            <div>${statusPill(tx.status)}</div>
+            <button class="btn btn-secondary btn-sm btn-retranscribe" style="margin-top:6px">Re-STT</button>
+          </td>
+        </tr>`;
+    })
+    .join('');
+
+  tbody.querySelectorAll('tr[data-tx-id]').forEach((row) => {
+    const id = Number(row.dataset.txId);
+    row.querySelector('.tx-sel').addEventListener('change', (e) => {
+      if (e.target.checked) state.selectedTxIds.add(id);
+      else state.selectedTxIds.delete(id);
+      updateBulkDeleteBtn();
+    });
+    row.querySelector('.btn-retranscribe').addEventListener('click', async () => {
+      try {
+        await api(`/api/transcriptions/${id}/retranscribe`, { method: 'POST' });
+        toast('Queued for re-transcription');
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+  });
+
+  updateBulkDeleteBtn();
+}
+
+function updateBulkDeleteBtn() {
+  const btn = document.getElementById('btn-bulk-delete');
+  btn.disabled = state.selectedTxIds.size === 0;
+  btn.textContent = `Delete Selected (${state.selectedTxIds.size})`;
+}
+
+// ---- Rendering: Settings ----
+function renderSettings() {
+  const s = state.settings;
+  const selModel = document.getElementById('set-whisper-model');
+  selModel.innerHTML = state.models
+    .map((m) => `<option value="${esc(m.name)}" ${s.whisper_model === m.name ? 'selected' : ''}>${esc(m.name)}${m.downloaded ? ' (Downloaded)' : ' (Auto-download)'}</option>`)
+    .join('');
+  document.getElementById('set-compute-device').value = s.whisper_compute_device || 'auto';
+  document.getElementById('set-compute-type').value = s.whisper_compute_type || 'int8';
+  document.getElementById('set-remote-url').value = s.whisper_remote_url || '';
+  document.getElementById('set-initial-prompt').value = s.whisper_initial_prompt || '';
+  document.getElementById('set-pre-trigger').value = s.pre_trigger_ms || '500';
+  document.getElementById('set-min-tx').value = s.min_transmission_ms || '450';
+  document.getElementById('set-max-tx').value = s.max_transmission_sec || '180';
+  document.getElementById('set-bitrate').value = s.audio_bitrate_kbps || '48';
+  document.getElementById('set-passband-ratio').value = s.usable_passband_ratio || '0.82';
+  document.getElementById('set-sdrplay-ratio').value = s.sdrplay_passband_ratio || '0.92';
+  document.getElementById('set-dwell-ms').value = s.window_dwell_ms || '1500';
+}
+
+// ---- Data Loaders ----
+async function loadDevices() {
+  const data = await api('/api/devices');
+  state.devices = data.devices || [];
+  renderTunerDeck();
+  renderHeader();
+}
+
+async function loadChannels() {
+  const data = await api('/api/channels');
+  state.channels = data.channels || [];
+  renderChannels();
+  renderHeader();
+}
+
+async function loadTranscriptions() {
+  const params = new URLSearchParams();
+  const search = document.getElementById('filter-search').value.trim();
+  const label = document.getElementById('filter-label').value;
+  const status = document.getElementById('filter-status').value;
+  if (search) params.set('search', search);
+  if (label) params.set('label', label);
+  if (status) params.set('status', status);
+  params.set('limit', '100');
+
+  const data = await api(`/api/transcriptions?${params.toString()}`);
+  state.transcriptions = data.items || [];
+  renderTranscriptions();
+  renderHeader();
+}
+
+async function loadSettings() {
+  const data = await api('/api/settings');
+  state.settings = data.settings || {};
+  state.models = data.models || [];
+  renderSettings();
+  renderHeader();
+}
+
+// ---- Form & Control Events ----
+document.getElementById('ch-sq-open').addEventListener('input', (e) => {
+  document.getElementById('ch-sq-open-val').textContent = Number(e.target.value).toFixed(1);
+});
+document.getElementById('ch-sq-close').addEventListener('input', (e) => {
+  document.getElementById('ch-sq-close-val').textContent = Number(e.target.value).toFixed(1);
+});
+
+function resetChannelForm() {
+  document.getElementById('ch-form-title').textContent = 'Add Channel';
+  document.getElementById('btn-ch-cancel').classList.add('hidden');
+  document.getElementById('ch-id').value = '';
+  document.getElementById('channel-form').reset();
+  document.getElementById('ch-bw').value = '12500';
+  document.getElementById('ch-sq-open').value = '10.0';
+  document.getElementById('ch-sq-open-val').textContent = '10.0';
+  document.getElementById('ch-sq-close').value = '6.0';
+  document.getElementById('ch-sq-close-val').textContent = '6.0';
+  document.getElementById('ch-hang').value = '1200';
+  document.getElementById('ch-cw').checked = true;
+  document.getElementById('ch-enabled').checked = true;
+}
+
+document.getElementById('btn-ch-cancel').addEventListener('click', resetChannelForm);
+
+// ---- Bulk Edit Selected Channels Modal ----
+document.getElementById('select-all-ch').addEventListener('change', (e) => {
+  state.selectedChIds.clear();
+  if (e.target.checked) {
+    state.channels.forEach((c) => state.selectedChIds.add(c.id));
+  }
+  renderChannels();
+});
+
+const bulkModal = document.getElementById('bulk-ch-modal');
+function openBulkChModal() {
+  if (state.selectedChIds.size === 0) return;
+  document.getElementById('bulk-ch-title').textContent = `Edit ${state.selectedChIds.size} Selected Channel(s)`;
+  document.getElementById('bulk-ch-form').reset();
+  document.getElementById('bulk-apply-sq-open').checked = false;
+  document.getElementById('bulk-sq-open').disabled = true;
+  document.getElementById('bulk-sq-open').value = '10.0';
+  document.getElementById('bulk-sq-open-val').textContent = '10.0';
+  document.getElementById('bulk-apply-sq-close').checked = false;
+  document.getElementById('bulk-sq-close').disabled = true;
+  document.getElementById('bulk-sq-close').value = '6.0';
+  document.getElementById('bulk-sq-close-val').textContent = '6.0';
+  document.getElementById('bulk-pref-dev').value = '__keep__';
+  bulkModal.classList.remove('hidden');
+}
+
+function closeBulkChModal() {
+  bulkModal.classList.add('hidden');
+}
+
+document.getElementById('btn-ch-bulk-edit').addEventListener('click', openBulkChModal);
+document.getElementById('btn-bulk-ch-close').addEventListener('click', closeBulkChModal);
+document.getElementById('btn-bulk-ch-cancel').addEventListener('click', closeBulkChModal);
+bulkModal.addEventListener('click', (e) => {
+  if (e.target === bulkModal) closeBulkChModal();
+});
+
+document.getElementById('bulk-apply-sq-open').addEventListener('change', (e) => {
+  document.getElementById('bulk-sq-open').disabled = !e.target.checked;
+});
+document.getElementById('bulk-apply-sq-close').addEventListener('change', (e) => {
+  document.getElementById('bulk-sq-close').disabled = !e.target.checked;
+});
+document.getElementById('bulk-sq-open').addEventListener('input', (e) => {
+  document.getElementById('bulk-sq-open-val').textContent = Number(e.target.value).toFixed(1);
+});
+document.getElementById('bulk-sq-close').addEventListener('input', (e) => {
+  document.getElementById('bulk-sq-close-val').textContent = Number(e.target.value).toFixed(1);
+});
+
+document.getElementById('bulk-ch-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const ids = [...state.selectedChIds];
+  if (!ids.length) return;
+
+  const patch = {};
+  if (document.getElementById('bulk-apply-sq-open').checked) {
+    patch.squelch_open_db = Number(document.getElementById('bulk-sq-open').value);
+  }
+  if (document.getElementById('bulk-apply-sq-close').checked) {
+    patch.squelch_close_db = Number(document.getElementById('bulk-sq-close').value);
+  }
+  const bwVal = document.getElementById('bulk-bw').value.trim();
+  if (bwVal !== '') patch.bandwidth_hz = Number(bwVal);
+  const hangVal = document.getElementById('bulk-hang').value.trim();
+  if (hangVal !== '') patch.hangtime_ms = Number(hangVal);
+  const modVal = document.getElementById('bulk-mod').value;
+  if (modVal !== '') patch.modulation = modVal;
+  const prefVal = document.getElementById('bulk-pref-dev').value;
+  if (prefVal !== '__keep__') patch.preferred_device_id = prefVal === '' ? null : Number(prefVal);
+  const cwVal = document.getElementById('bulk-cw').value;
+  if (cwVal !== '') patch.cw_filter = Number(cwVal);
+  const enVal = document.getElementById('bulk-enabled').value;
+  if (enVal !== '') patch.enabled = Number(enVal);
+
+  if (Object.keys(patch).length === 0) {
+    toast('Select or enter at least one field to update', true);
+    return;
+  }
+
+  try {
+    const res = await api('/api/channels/bulk', {
+      method: 'PATCH',
+      body: JSON.stringify({ ids, patch }),
+    });
+    toast(`Updated ${res.updated} channel(s) live`);
+    closeBulkChModal();
+    await loadChannels();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+document.getElementById('channel-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const rawFreq = Number(document.getElementById('ch-freq').value.trim());
+  if (!Number.isFinite(rawFreq) || rawFreq <= 0) {
+    toast('Enter a valid frequency in MHz (e.g. 460.1500) or Hz', true);
+    return;
+  }
+  const freqHz = rawFreq < 10000 ? Math.round(rawFreq * 1e6) : Math.round(rawFreq);
+  const payload = {
+    freq_hz: freqHz,
+    label: document.getElementById('ch-label').value.trim(),
+    modulation: document.getElementById('ch-mod').value,
+    bandwidth_hz: Number(document.getElementById('ch-bw').value),
+    squelch_open_db: Number(document.getElementById('ch-sq-open').value),
+    squelch_close_db: Number(document.getElementById('ch-sq-close').value),
+    hangtime_ms: Number(document.getElementById('ch-hang').value),
+    preferred_device_id: document.getElementById('ch-pref-dev').value || null,
+    cw_filter: document.getElementById('ch-cw').checked ? 1 : 0,
+    enabled: document.getElementById('ch-enabled').checked ? 1 : 0,
+  };
+
+  const id = document.getElementById('ch-id').value;
+  try {
+    if (id) {
+      await api(`/api/channels/${id}`, { method: 'PATCH', body: JSON.stringify(payload) });
+      toast(`Updated ${payload.label} live`);
+    } else {
+      await api('/api/channels', { method: 'POST', body: JSON.stringify(payload) });
+      toast(`Added ${payload.label} (${fmtMHz(freqHz)}) live`);
+    }
+    resetChannelForm();
+    await loadChannels();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+document.getElementById('settings-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const payload = {
+    whisper_model: document.getElementById('set-whisper-model').value,
+    whisper_compute_device: document.getElementById('set-compute-device').value,
+    whisper_compute_type: document.getElementById('set-compute-type').value,
+    whisper_remote_url: document.getElementById('set-remote-url').value.trim(),
+    whisper_initial_prompt: document.getElementById('set-initial-prompt').value.trim(),
+    pre_trigger_ms: document.getElementById('set-pre-trigger').value,
+    min_transmission_ms: document.getElementById('set-min-tx').value,
+    max_transmission_sec: document.getElementById('set-max-tx').value,
+    audio_bitrate_kbps: document.getElementById('set-bitrate').value,
+    usable_passband_ratio: document.getElementById('set-passband-ratio').value,
+    sdrplay_passband_ratio: document.getElementById('set-sdrplay-ratio').value,
+    window_dwell_ms: document.getElementById('set-dwell-ms').value,
+  };
+  try {
+    const res = await api('/api/settings', { method: 'PATCH', body: JSON.stringify(payload) });
+    state.settings = res.settings;
+    state.models = res.models;
+    renderSettings();
+    toast('Settings saved & pushed to DSP + STT workers');
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+async function triggerDiscover() {
+  try {
+    await api('/api/devices/discover', { method: 'POST' });
+    toast('Scanning SoapySDR hardware...');
+    setTimeout(loadDevices, 1200);
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+document.getElementById('btn-discover').addEventListener('click', triggerDiscover);
+document.getElementById('btn-discover-deck').addEventListener('click', triggerDiscover);
+document.getElementById('btn-reload-plan').addEventListener('click', async () => {
+  try {
+    await api('/api/system/reload-plan', { method: 'POST' });
+    toast('Passband plan reloaded');
+    setTimeout(loadDevices, 800);
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+let searchTimer = null;
+document.getElementById('filter-search').addEventListener('input', () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(loadTranscriptions, 250);
+});
+document.getElementById('filter-label').addEventListener('change', loadTranscriptions);
+document.getElementById('filter-status').addEventListener('change', loadTranscriptions);
+
+document.getElementById('select-all-tx').addEventListener('change', (e) => {
+  state.selectedTxIds.clear();
+  if (e.target.checked) {
+    state.transcriptions.forEach((tx) => state.selectedTxIds.add(tx.id));
+  }
+  renderTranscriptions();
+});
+
+document.getElementById('btn-bulk-delete').addEventListener('click', async () => {
+  const ids = [...state.selectedTxIds];
+  if (!ids.length || !confirm(`Delete ${ids.length} recording(s) and audio files permanently?`)) return;
+  try {
+    await api('/api/transcriptions/bulk-delete', { method: 'POST', body: JSON.stringify({ ids }) });
+    state.selectedTxIds.clear();
+    document.getElementById('select-all-tx').checked = false;
+    toast(`Deleted ${ids.length} recording(s)`);
+    await loadTranscriptions();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+function buildExportUrl(fmt) {
+  const params = new URLSearchParams({ format: fmt });
+  const search = document.getElementById('filter-search').value.trim();
+  const label = document.getElementById('filter-label').value;
+  const status = document.getElementById('filter-status').value;
+  if (search) params.set('search', search);
+  if (label) params.set('label', label);
+  if (status) params.set('status', status);
+  return `/api/transcriptions/export?${params.toString()}`;
+}
+document.getElementById('btn-export-csv').addEventListener('click', () => { window.location.href = buildExportUrl('csv'); });
+document.getElementById('btn-export-json').addEventListener('click', () => { window.location.href = buildExportUrl('json'); });
+
+// ---- Live WebSocket Connection ----
+function connectWS() {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  const ws = new WebSocket(`${proto}://${location.host}/ws?role=ui`);
+  const dot = document.getElementById('ws-dot');
+
+  ws.addEventListener('open', () => {
+    dot.classList.add('online');
+  });
+
+  ws.addEventListener('message', (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === 'init') {
+        state.workers = msg.workers || state.workers;
+        state.telemetry = msg.telemetry || state.telemetry;
+        renderHeader();
+        renderSignalBar();
+      } else if (msg.type === 'telemetry') {
+        state.telemetry = msg;
+        renderSignalBar();
+      } else if (msg.type === 'workers_status') {
+        state.workers = msg.workers || state.workers;
+        renderHeader();
+      } else if (msg.type === 'devices_updated' || msg.type === 'devices_discovered' || msg.type === 'plan_updated' || msg.type === 'device_stopped') {
+        if (msg.devices) {
+          state.devices = msg.devices;
+          renderTunerDeck();
+          renderHeader();
+        } else {
+          loadDevices();
+        }
+      } else if (msg.type === 'channels_updated') {
+        if (msg.channels) {
+          state.channels = msg.channels;
+          renderChannels();
+          renderHeader();
+        }
+      } else if (msg.type === 'recording_created' || msg.type === 'transcript_updated') {
+        const tx = msg.transcription;
+        if (tx) {
+          const idx = state.transcriptions.findIndex((x) => x.id === tx.id);
+          if (idx >= 0) state.transcriptions[idx] = { ...state.transcriptions[idx], ...tx };
+          else state.transcriptions.unshift(tx);
+          renderTranscriptions();
+          renderHeader();
+        }
+      } else if (msg.type === 'transcriptions_deleted') {
+        loadTranscriptions();
+      }
+    } catch {
+      // ignore malformed frames
+    }
+  });
+
+  ws.addEventListener('close', () => {
+    dot.classList.remove('online');
+    setTimeout(connectWS, 2000);
+  });
+}
+
+// ---- Boot ----
+(async function init() {
+  await Promise.all([loadDevices(), loadChannels(), loadTranscriptions(), loadSettings()]);
+  connectWS();
+})();

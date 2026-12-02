@@ -1,0 +1,346 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CivicMesh SDR Control Plane</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-dot" id="ws-dot" title="WebSocket Status"></div>
+      <div>
+        <h1>CivicMesh SDR</h1>
+        <span class="subtitle">Multi-Tuner Channelizer &amp; Embedded Whisper STT</span>
+      </div>
+    </div>
+
+    <div class="status-pills">
+      <div class="pill" id="pill-dsp"><span class="dot"></span> DSP: <strong>Offline</strong></div>
+      <div class="pill" id="pill-stt"><span class="dot"></span> STT: <strong>Offline</strong></div>
+      <div class="pill pill-stat" id="pill-stats">0 Tuners · 0 Ch · 0 Clips</div>
+    </div>
+
+    <div class="topbar-actions">
+      <button class="btn btn-secondary" id="btn-discover">Scan SDRs</button>
+      <button class="btn btn-primary" id="btn-reload-plan">Reload Plan</button>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="tab active" data-tab="console">Live Console &amp; Feed</button>
+    <button class="tab" data-tab="tuners">Tuner Deck</button>
+    <button class="tab" data-tab="channels">Channel Manager</button>
+    <button class="tab" data-tab="settings">Whisper &amp; DSP Settings</button>
+  </nav>
+
+  <main class="container">
+    <!-- TAB 1: LIVE CONSOLE & TRANSCRIPT FEED -->
+    <section class="tab-panel active" id="tab-console">
+      <div class="card">
+        <div class="card-header">
+          <h2>Live Signal Bar <span class="badge badge-muted" id="signal-rate-badge">5 Hz Telemetry</span></h2>
+          <div class="muted small" id="active-window-summary">Waiting for DSP telemetry...</div>
+        </div>
+        <div class="signal-grid" id="signal-grid">
+          <div class="empty-state">No active channels streaming yet. Enable a tuner in Tuner Deck.</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header wrap">
+          <h2>Dispatch Transcript &amp; Audio Feed</h2>
+          <div class="feed-controls">
+            <input type="text" id="filter-search" placeholder="Search transcripts, labels, freq..." />
+            <select id="filter-label">
+              <option value="">All Channels</option>
+            </select>
+            <select id="filter-status">
+              <option value="">All Statuses</option>
+              <option value="done">Transcribed</option>
+              <option value="queued">Queued</option>
+              <option value="processing">Processing</option>
+              <option value="filtered_cw">Filtered CW</option>
+            </select>
+            <button class="btn btn-secondary btn-sm" id="btn-export-csv">Export CSV</button>
+            <button class="btn btn-secondary btn-sm" id="btn-export-json">Export JSON</button>
+            <button class="btn btn-danger btn-sm" id="btn-bulk-delete" disabled>Delete Selected (0)</button>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="feed-table">
+            <thead>
+              <tr>
+                <th style="width:32px"><input type="checkbox" id="select-all-tx" /></th>
+                <th style="width:155px">Time (Local)</th>
+                <th style="width:175px">Channel / Freq</th>
+                <th style="width:105px">Signal / Dur</th>
+                <th>Transcript &amp; Audio</th>
+                <th style="width:110px">Status</th>
+              </tr>
+            </thead>
+            <tbody id="tx-tbody">
+              <tr><td colspan="6" class="empty-state">No transmissions recorded yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: TUNER DECK -->
+    <section class="tab-panel" id="tab-tuners">
+      <div class="card">
+        <div class="card-header">
+          <div>
+            <h2>Tuner Deck</h2>
+            <p class="muted small">Toggle Enable/Disable to claim or immediately release USB SDR handles without restarting.</p>
+          </div>
+          <button class="btn btn-primary" id="btn-discover-deck">Discover Hardware</button>
+        </div>
+        <div class="tuner-grid" id="tuner-grid">
+          <div class="empty-state">No SDR devices discovered yet. Click "Discover Hardware".</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: CHANNEL MANAGER -->
+    <section class="tab-panel" id="tab-channels">
+      <div class="card">
+        <div class="card-header">
+          <h2 id="ch-form-title">Add Channel</h2>
+          <button class="btn btn-secondary btn-sm hidden" id="btn-ch-cancel">Cancel Edit</button>
+        </div>
+        <form id="channel-form" class="form-grid">
+          <input type="hidden" id="ch-id" />
+          <label>
+            Frequency (MHz or Hz)
+            <input type="text" id="ch-freq" placeholder="e.g. 460.1500 or 154.9200" required />
+          </label>
+          <label>
+            Channel Label
+            <input type="text" id="ch-label" placeholder="e.g. Yamhill_SO_Disp" required />
+          </label>
+          <label>
+            Modulation
+            <select id="ch-mod">
+              <option value="nfm">NFM (Narrowband FM)</option>
+              <option value="am">AM (Airband)</option>
+            </select>
+          </label>
+          <label>
+            Bandwidth (Hz)
+            <input type="number" id="ch-bw" value="12500" min="4000" max="50000" step="500" />
+          </label>
+          <label>
+            Squelch Open SNR (dB): <span id="ch-sq-open-val">10.0</span>
+            <input type="range" id="ch-sq-open" min="2" max="30" step="0.5" value="10.0" />
+          </label>
+          <label>
+            Squelch Close SNR (dB): <span id="ch-sq-close-val">6.0</span>
+            <input type="range" id="ch-sq-close" min="1" max="25" step="0.5" value="6.0" />
+          </label>
+          <label>
+            Hangtime (ms)
+            <input type="number" id="ch-hang" value="1200" min="100" max="10000" step="100" />
+          </label>
+          <label>
+            Preferred Tuner
+            <select id="ch-pref-dev">
+              <option value="">Auto-Assign (Planner)</option>
+            </select>
+          </label>
+          <label class="checkbox-field">
+            <input type="checkbox" id="ch-cw" checked />
+            <span>Reject CW / Morse ID Bursts</span>
+          </label>
+          <label class="checkbox-field">
+            <input type="checkbox" id="ch-enabled" checked />
+            <span>Channel Enabled</span>
+          </label>
+          <div class="form-actions">
+            <button type="submit" class="btn btn-primary" id="btn-ch-save">Save Channel</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="card">
+        <div class="card-header wrap">
+          <div>
+            <h2>Configured Channels</h2>
+            <span class="muted small">Edits push live over WebSocket to DSP with zero restarts.</span>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <button class="btn btn-primary btn-sm" id="btn-ch-bulk-edit" disabled>Edit Selected (0)</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:32px"><input type="checkbox" id="select-all-ch" title="Select all channels" /></th>
+                <th>Enabled</th>
+                <th>Frequency</th>
+                <th>Label</th>
+                <th>Mod / BW</th>
+                <th>Squelch (Open/Close)</th>
+                <th>Hangtime</th>
+                <th>CW Filter</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="ch-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Bulk Edit Selected Channels Modal -->
+      <div class="modal-backdrop hidden" id="bulk-ch-modal">
+        <div class="modal-card">
+          <div class="card-header">
+            <h2 id="bulk-ch-title">Bulk Edit Selected Channels</h2>
+            <button class="btn btn-secondary btn-sm" id="btn-bulk-ch-close" type="button">Close</button>
+          </div>
+          <p class="muted small" style="margin-bottom:14px">
+            Check or fill only the fields you want to change. Unchecked/blank fields will keep each channel's existing value.
+          </p>
+          <form id="bulk-ch-form" class="form-grid">
+            <label>
+              <span class="bulk-field-head">
+                <input type="checkbox" id="bulk-apply-sq-open" />
+                <span>Squelch Open SNR (dB): <strong id="bulk-sq-open-val">10.0</strong></span>
+              </span>
+              <input type="range" id="bulk-sq-open" min="2" max="30" step="0.5" value="10.0" disabled />
+            </label>
+            <label>
+              <span class="bulk-field-head">
+                <input type="checkbox" id="bulk-apply-sq-close" />
+                <span>Squelch Close SNR (dB): <strong id="bulk-sq-close-val">6.0</strong></span>
+              </span>
+              <input type="range" id="bulk-sq-close" min="1" max="25" step="0.5" value="6.0" disabled />
+            </label>
+            <label>
+              Bandwidth (Hz)
+              <input type="number" id="bulk-bw" placeholder="Keep existing (e.g. 12500)" min="4000" max="50000" step="500" />
+            </label>
+            <label>
+              Hangtime (ms)
+              <input type="number" id="bulk-hang" placeholder="Keep existing (e.g. 1200)" min="100" max="10000" step="100" />
+            </label>
+            <label>
+              Modulation
+              <select id="bulk-mod">
+                <option value="">— Keep existing —</option>
+                <option value="nfm">NFM (Narrowband FM)</option>
+                <option value="am">AM (Airband)</option>
+              </select>
+            </label>
+            <label>
+              Preferred Tuner
+              <select id="bulk-pref-dev">
+                <option value="__keep__">— Keep existing —</option>
+                <option value="">Auto-Assign (Planner)</option>
+              </select>
+            </label>
+            <label>
+              CW / Morse Filter
+              <select id="bulk-cw">
+                <option value="">— Keep existing —</option>
+                <option value="1">Enable CW Filter</option>
+                <option value="0">Disable CW Filter</option>
+              </select>
+            </label>
+            <label>
+              Channel Enabled State
+              <select id="bulk-enabled">
+                <option value="">— Keep existing —</option>
+                <option value="1">Enable Selected</option>
+                <option value="0">Disable Selected</option>
+              </select>
+            </label>
+            <div class="form-actions full-span">
+              <button type="button" class="btn btn-secondary" id="btn-bulk-ch-cancel">Cancel</button>
+              <button type="submit" class="btn btn-primary">Apply to Selected Channels</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: SETTINGS -->
+    <section class="tab-panel" id="tab-settings">
+      <div class="card">
+        <div class="card-header">
+          <h2>Embedded Whisper STT &amp; DSP Engine Settings</h2>
+        </div>
+        <form id="settings-form" class="form-grid">
+          <label>
+            Whisper Model
+            <select id="set-whisper-model"></select>
+          </label>
+          <label>
+            Compute Device
+            <select id="set-compute-device">
+              <option value="auto">Auto (CUDA if present, else CPU)</option>
+              <option value="cpu">CPU (Embedded)</option>
+              <option value="cuda">CUDA GPU</option>
+              <option value="remote">Remote HTTP Whisper URL</option>
+            </select>
+          </label>
+          <label>
+            Compute Type
+            <select id="set-compute-type">
+              <option value="int8">int8 (Recommended for CPU)</option>
+              <option value="float16">float16 (Recommended for CUDA)</option>
+              <option value="float32">float32</option>
+            </select>
+          </label>
+          <label>
+            Remote Whisper URL (optional)
+            <input type="text" id="set-remote-url" placeholder="http://127.0.0.1:8080/inference" />
+          </label>
+          <label class="full-span">
+            Initial Prompt / Local Dispatch Vocabulary
+            <textarea id="set-initial-prompt" rows="3"></textarea>
+          </label>
+          <label>
+            Pre-Trigger Ring Buffer (ms)
+            <input type="number" id="set-pre-trigger" min="0" max="2000" step="50" />
+          </label>
+          <label>
+            Min Transmission Length (ms)
+            <input type="number" id="set-min-tx" min="150" max="5000" step="50" />
+          </label>
+          <label>
+            Max Transmission Length (sec)
+            <input type="number" id="set-max-tx" min="10" max="600" step="10" />
+          </label>
+          <label>
+            MP3 Audio Bitrate (kbps)
+            <input type="number" id="set-bitrate" min="24" max="192" step="8" />
+          </label>
+          <label>
+            Default Usable Passband Ratio
+            <input type="number" id="set-passband-ratio" min="0.5" max="0.95" step="0.01" />
+          </label>
+          <label>
+            SDRplay Usable Passband Ratio
+            <input type="number" id="set-sdrplay-ratio" min="0.5" max="0.96" step="0.01" />
+          </label>
+          <label>
+            Window-Scan Dwell Time (ms)
+            <input type="number" id="set-dwell-ms" min="300" max="10000" step="100" />
+          </label>
+          <div class="form-actions full-span">
+            <button type="submit" class="btn btn-primary">Save Settings &amp; Apply Live</button>
+          </div>
+        </form>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast-container"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,358 @@
+#!/usr/bin/env python3
+"""
+Shared SQLite WAL database client for CivicMesh Python workers (DSP & STT).
+Ensures schema compatibility with Node.js (server/db.js) and safe concurrent access.
+"""
+
+import json
+import os
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+DEFAULT_DB_PATH = os.environ.get(
+    "CIVICMESH_DB_PATH",
+    os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "civicmesh.db"),
+)
+
+SCHEMA_SQL = """
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+
+CREATE TABLE IF NOT EXISTS devices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    driver TEXT NOT NULL,
+    serial TEXT NOT NULL DEFAULT '',
+    hardware_key TEXT NOT NULL UNIQUE,
+    label TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    role TEXT NOT NULL DEFAULT 'multichannel',
+    sample_rate INTEGER NOT NULL DEFAULT 2048000,
+    gain REAL DEFAULT 35.0,
+    agc INTEGER NOT NULL DEFAULT 0,
+    antenna TEXT DEFAULT '',
+    device_settings TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'stopped',
+    assigned_center_hz INTEGER DEFAULT NULL,
+    assigned_window_json TEXT DEFAULT NULL,
+    last_error TEXT DEFAULT NULL,
+    last_seen_at TEXT DEFAULT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS channels (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    freq_hz INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    modulation TEXT NOT NULL DEFAULT 'nfm',
+    bandwidth_hz INTEGER NOT NULL DEFAULT 12500,
+    squelch_open_db REAL NOT NULL DEFAULT 10.0,
+    squelch_close_db REAL NOT NULL DEFAULT 6.0,
+    hangtime_ms INTEGER NOT NULL DEFAULT 1200,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    preferred_device_id INTEGER DEFAULT NULL REFERENCES devices(id) ON DELETE SET NULL,
+    cw_filter INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_channels_freq ON channels(freq_hz);
+CREATE INDEX IF NOT EXISTS idx_channels_enabled ON channels(enabled);
+
+CREATE TABLE IF NOT EXISTS transcriptions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id INTEGER DEFAULT NULL REFERENCES channels(id) ON DELETE SET NULL,
+    label TEXT NOT NULL,
+    freq_hz INTEGER NOT NULL,
+    started_at TEXT NOT NULL,
+    duration_sec REAL NOT NULL DEFAULT 0.0,
+    peak_snr_db REAL DEFAULT NULL,
+    noise_floor_db REAL DEFAULT NULL,
+    filename TEXT NOT NULL,
+    transcript TEXT NOT NULL DEFAULT '',
+    model_used TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'queued',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_transcriptions_started ON transcriptions(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_transcriptions_status ON transcriptions(status);
+CREATE INDEX IF NOT EXISTS idx_transcriptions_freq ON transcriptions(freq_hz);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+"""
+
+DEFAULT_SETTINGS = {
+    "whisper_model": "small.en",
+    "whisper_compute_device": "auto",
+    "whisper_compute_type": "int8",
+    "whisper_remote_url": "",
+    "whisper_initial_prompt": (
+        "Yamhill County, McMinnville, OSP, Oregon State Police, Grand Ronde, "
+        "Newberg, Dundee, Sheridan, Willamina, Amity, Lafayette, Dayton, Carlton, "
+        "YCOM, dispatch, copy, 10-4, Code 3, medic, engine, sheriff, fire"
+    ),
+    "pre_trigger_ms": "500",
+    "min_transmission_ms": "450",
+    "max_transmission_sec": "180",
+    "audio_bitrate_kbps": "48",
+    "usable_passband_ratio": "0.82",
+    "sdrplay_passband_ratio": "0.92",
+    "window_dwell_ms": "1500",
+}
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+class DBClient:
+    def __init__(self, db_path: str = DEFAULT_DB_PATH):
+        self.db_path = db_path
+        os.makedirs(os.path.dirname(os.path.abspath(self.db_path)), exist_ok=True)
+        self.init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        return conn
+
+    @contextmanager
+    def connection(self):
+        conn = self._connect()
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def init_schema(self) -> None:
+        with self.connection() as conn:
+            conn.executescript(SCHEMA_SQL)
+            for k, v in DEFAULT_SETTINGS.items():
+                conn.execute(
+                    "INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)",
+                    (k, str(v)),
+                )
+
+    def get_settings(self) -> Dict[str, str]:
+        with self.connection() as conn:
+            rows = conn.execute("SELECT key, value FROM settings").fetchall()
+            out = dict(DEFAULT_SETTINGS)
+            for r in rows:
+                out[r["key"]] = r["value"]
+            return out
+
+    def get_devices(self, enabled_only: bool = False) -> List[Dict[str, Any]]:
+        q = "SELECT * FROM devices"
+        if enabled_only:
+            q += " WHERE enabled = 1 AND role != 'standby'"
+        q += " ORDER BY id ASC"
+        with self.connection() as conn:
+            rows = conn.execute(q).fetchall()
+            result = []
+            for r in rows:
+                d = dict(r)
+                try:
+                    d["device_settings"] = json.loads(d.get("device_settings") or "{}")
+                except Exception:
+                    d["device_settings"] = {}
+                result.append(d)
+            return result
+
+    def upsert_discovered_device(
+        self,
+        driver: str,
+        serial: str,
+        default_label: str,
+        default_sample_rate: int,
+        default_gain: float,
+        default_antenna: str = "",
+        default_settings: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        hw_key = f"{driver}:{serial or 'default'}"
+        now = utc_now_iso()
+        settings_json = json.dumps(default_settings or {})
+        with self.connection() as conn:
+            existing = conn.execute(
+                "SELECT * FROM devices WHERE hardware_key = ?", (hw_key,)
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    "UPDATE devices SET last_seen_at = ?, updated_at = ? WHERE id = ?",
+                    (now, now, existing["id"]),
+                )
+                row = conn.execute(
+                    "SELECT * FROM devices WHERE id = ?", (existing["id"],)
+                ).fetchone()
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO devices (
+                        driver, serial, hardware_key, label, enabled, role,
+                        sample_rate, gain, agc, antenna, device_settings,
+                        status, last_seen_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 0, 'multichannel', ?, ?, 0, ?, ?, 'stopped', ?, ?)
+                    """,
+                    (
+                        driver,
+                        serial,
+                        hw_key,
+                        default_label,
+                        default_sample_rate,
+                        default_gain,
+                        default_antenna,
+                        settings_json,
+                        now,
+                        now,
+                    ),
+                )
+                row = conn.execute(
+                    "SELECT * FROM devices WHERE hardware_key = ?", (hw_key,)
+                ).fetchone()
+            d = dict(row)
+            try:
+                d["device_settings"] = json.loads(d.get("device_settings") or "{}")
+            except Exception:
+                d["device_settings"] = {}
+            return d
+
+    def mark_unseen_devices_disconnected(self, seen_hardware_keys: List[str]) -> None:
+        now = utc_now_iso()
+        with self.connection() as conn:
+            if not seen_hardware_keys:
+                conn.execute(
+                    "UPDATE devices SET status = 'disconnected', assigned_center_hz = NULL, assigned_window_json = NULL, updated_at = ?",
+                    (now,),
+                )
+            else:
+                placeholders = ",".join("?" for _ in seen_hardware_keys)
+                conn.execute(
+                    f"""
+                    UPDATE devices
+                    SET status = 'disconnected', assigned_center_hz = NULL, assigned_window_json = NULL, updated_at = ?
+                    WHERE hardware_key NOT IN ({placeholders})
+                    """,
+                    [now] + seen_hardware_keys,
+                )
+
+    def update_device_status(
+        self,
+        device_id: int,
+        status: str,
+        assigned_center_hz: Optional[int] = None,
+        assigned_window: Optional[Dict[str, Any]] = None,
+        last_error: Optional[str] = None,
+    ) -> None:
+        now = utc_now_iso()
+        window_json = json.dumps(assigned_window) if assigned_window is not None else None
+        with self.connection() as conn:
+            conn.execute(
+                """
+                UPDATE devices
+                SET status = ?, assigned_center_hz = ?, assigned_window_json = ?, last_error = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (status, assigned_center_hz, window_json, last_error, now, device_id),
+            )
+
+    def get_channels(self, enabled_only: bool = True) -> List[Dict[str, Any]]:
+        q = "SELECT * FROM channels"
+        if enabled_only:
+            q += " WHERE enabled = 1"
+        q += " ORDER BY freq_hz ASC"
+        with self.connection() as conn:
+            return [dict(r) for r in conn.execute(q).fetchall()]
+
+    def insert_transcription(
+        self,
+        channel_id: Optional[int],
+        label: str,
+        freq_hz: int,
+        started_at: str,
+        duration_sec: float,
+        peak_snr_db: Optional[float],
+        noise_floor_db: Optional[float],
+        filename: str,
+        status: str = "queued",
+        transcript: str = "",
+        model_used: str = "",
+    ) -> int:
+        now = utc_now_iso()
+        with self.connection() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO transcriptions (
+                    channel_id, label, freq_hz, started_at, duration_sec,
+                    peak_snr_db, noise_floor_db, filename, transcript,
+                    model_used, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    channel_id,
+                    label,
+                    int(freq_hz),
+                    started_at,
+                    round(float(duration_sec), 2),
+                    round(float(peak_snr_db), 2) if peak_snr_db is not None else None,
+                    round(float(noise_floor_db), 2) if noise_floor_db is not None else None,
+                    filename,
+                    transcript,
+                    model_used,
+                    status,
+                    now,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def get_pending_transcriptions(self, limit: int = 20) -> List[Dict[str, Any]]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM transcriptions
+                WHERE status = 'queued'
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def update_transcription(
+        self,
+        tx_id: int,
+        status: str,
+        transcript: Optional[str] = None,
+        model_used: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        with self.connection() as conn:
+            fields = ["status = ?"]
+            params: List[Any] = [status]
+            if transcript is not None:
+                fields.append("transcript = ?")
+                params.append(transcript)
+            if model_used is not None:
+                fields.append("model_used = ?")
+                params.append(model_used)
+            params.append(tx_id)
+            conn.execute(
+                f"UPDATE transcriptions SET {', '.join(fields)} WHERE id = ?",
+                params,
+            )
+            row = conn.execute(
+                "SELECT * FROM transcriptions WHERE id = ?", (tx_id,)
+            ).fetchone()
+            return dict(row) if row else None

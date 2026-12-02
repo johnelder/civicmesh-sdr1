@@ -1,0 +1,460 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const Database = require('better-sqlite3');
+
+const APP_ROOT = path.resolve(__dirname, '..');
+const DEFAULT_DB_PATH = process.env.CIVICMESH_DB_PATH || path.join(APP_ROOT, 'data', 'civicmesh.db');
+
+const SCHEMA_SQL = `
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+
+CREATE TABLE IF NOT EXISTS devices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    driver TEXT NOT NULL,
+    serial TEXT NOT NULL DEFAULT '',
+    hardware_key TEXT NOT NULL UNIQUE,
+    label TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    role TEXT NOT NULL DEFAULT 'multichannel',
+    sample_rate INTEGER NOT NULL DEFAULT 2048000,
+    gain REAL DEFAULT 35.0,
+    agc INTEGER NOT NULL DEFAULT 0,
+    antenna TEXT DEFAULT '',
+    device_settings TEXT NOT NULL DEFAULT '{}',
+    status TEXT NOT NULL DEFAULT 'stopped',
+    assigned_center_hz INTEGER DEFAULT NULL,
+    assigned_window_json TEXT DEFAULT NULL,
+    last_error TEXT DEFAULT NULL,
+    last_seen_at TEXT DEFAULT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS channels (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    freq_hz INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    modulation TEXT NOT NULL DEFAULT 'nfm',
+    bandwidth_hz INTEGER NOT NULL DEFAULT 12500,
+    squelch_open_db REAL NOT NULL DEFAULT 10.0,
+    squelch_close_db REAL NOT NULL DEFAULT 6.0,
+    hangtime_ms INTEGER NOT NULL DEFAULT 1200,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    preferred_device_id INTEGER DEFAULT NULL REFERENCES devices(id) ON DELETE SET NULL,
+    cw_filter INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_channels_freq ON channels(freq_hz);
+CREATE INDEX IF NOT EXISTS idx_channels_enabled ON channels(enabled);
+
+CREATE TABLE IF NOT EXISTS transcriptions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel_id INTEGER DEFAULT NULL REFERENCES channels(id) ON DELETE SET NULL,
+    label TEXT NOT NULL,
+    freq_hz INTEGER NOT NULL,
+    started_at TEXT NOT NULL,
+    duration_sec REAL NOT NULL DEFAULT 0.0,
+    peak_snr_db REAL DEFAULT NULL,
+    noise_floor_db REAL DEFAULT NULL,
+    filename TEXT NOT NULL,
+    transcript TEXT NOT NULL DEFAULT '',
+    model_used TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'queued',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_transcriptions_started ON transcriptions(started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_transcriptions_status ON transcriptions(status);
+CREATE INDEX IF NOT EXISTS idx_transcriptions_freq ON transcriptions(freq_hz);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+`;
+
+const DEFAULT_SETTINGS = {
+  whisper_model: 'small.en',
+  whisper_compute_device: 'auto',
+  whisper_compute_type: 'int8',
+  whisper_remote_url: '',
+  whisper_initial_prompt:
+    'Yamhill County, McMinnville, OSP, Oregon State Police, Grand Ronde, Newberg, Dundee, Sheridan, Willamina, Amity, Lafayette, Dayton, Carlton, YCOM, dispatch, copy, 10-4, Code 3, medic, engine, sheriff, fire',
+  pre_trigger_ms: '500',
+  min_transmission_ms: '450',
+  max_transmission_sec: '180',
+  audio_bitrate_kbps: '48',
+  usable_passband_ratio: '0.82',
+  sdrplay_passband_ratio: '0.92',
+  window_dwell_ms: '1500',
+};
+
+const SEED_CHANNELS = [
+  // UHF Cluster (453.2625 - 460.5250 MHz, 7.2625 MHz span -> parked on RSPduo @ 8 MS/s)
+  { freq_hz: 453262500, label: 'Yamhill_Fire_Disp', modulation: 'nfm', bandwidth_hz: 12500, squelch_open_db: 10.0, squelch_close_db: 6.0, hangtime_ms: 1200, enabled: 1, cw_filter: 1 },
+  { freq_hz: 453500000, label: 'McMinnville_Fire', modulation: 'nfm', bandwidth_hz: 12500, squelch_open_db: 10.0, squelch_close_db: 6.0, hangtime_ms: 1200, enabled: 1, cw_filter: 1 },
+  { freq_hz: 453675000, label: 'YCOM_Law_1', modulation: 'nfm', bandwidth_hz: 12500, squelch_open_db: 10.0, squelch_close_db: 6.0, hangtime_ms: 1200, enabled: 1, cw_filter: 1 },
+  { freq_hz: 453850000, label: 'Sheridan_Fire', modulation: 'nfm', bandwidth_hz: 12500, squelch_open_db: 10.0, squelch_close_db: 6.0, hangtime_ms: 1200, enabled: 1, cw_filter: 1 },
+  { freq_hz: 460150000, label: 'Yamhill_SO_Disp', modulation: 'nfm', bandwidth_hz: 12500, squelch_open_db: 10.0, squelch_close_db: 6.0, hangtime_ms: 1200, enabled: 1, cw_filter: 1 },
+  { freq_hz: 460325000, label: 'Newberg_PD', modulation: 'nfm', bandwidth_hz: 12500, squelch_open_db: 10.0, squelch_close_db: 6.0, hangtime_ms: 1200, enabled: 1, cw_filter: 1 },
+  { freq_hz: 460525000, label: 'McMinnville_PD', modulation: 'nfm', bandwidth_hz: 12500, squelch_open_db: 10.0, squelch_close_db: 6.0, hangtime_ms: 1200, enabled: 1, cw_filter: 1 },
+  // VHF OSP Core (154.6875 - 156.2250 MHz, 1.5375 MHz span -> parked on RTL-SDR @ 2.048 MS/s)
+  { freq_hz: 154687500, label: 'OSP_Salem', modulation: 'nfm', bandwidth_hz: 12500, squelch_open_db: 10.0, squelch_close_db: 6.0, hangtime_ms: 1200, enabled: 1, cw_filter: 1 },
+  { freq_hz: 154920000, label: 'OSP_McMinnville', modulation: 'nfm', bandwidth_hz: 12500, squelch_open_db: 10.0, squelch_close_db: 6.0, hangtime_ms: 1200, enabled: 1, cw_filter: 1 },
+  { freq_hz: 155475000, label: 'OSP_Car2Car', modulation: 'nfm', bandwidth_hz: 12500, squelch_open_db: 10.0, squelch_close_db: 6.0, hangtime_ms: 1200, enabled: 1, cw_filter: 1 },
+  { freq_hz: 155865000, label: 'Grand_Ronde_Ops', modulation: 'nfm', bandwidth_hz: 12500, squelch_open_db: 10.0, squelch_close_db: 6.0, hangtime_ms: 1200, enabled: 1, cw_filter: 1 },
+  { freq_hz: 156225000, label: 'Yamhill_VHF_Tac', modulation: 'nfm', bandwidth_hz: 12500, squelch_open_db: 10.0, squelch_close_db: 6.0, hangtime_ms: 1200, enabled: 1, cw_filter: 1 },
+  // VHF Outliers (seeded disabled so single RTL-SDR stays parked; enable for 2nd RTL-SDR or window-scan)
+  { freq_hz: 151190000, label: 'ODF_Forestry_VHF', modulation: 'nfm', bandwidth_hz: 12500, squelch_open_db: 10.0, squelch_close_db: 6.0, hangtime_ms: 1200, enabled: 0, cw_filter: 1 },
+  { freq_hz: 158250000, label: 'Sheridan_VHF_Outlier', modulation: 'nfm', bandwidth_hz: 12500, squelch_open_db: 10.0, squelch_close_db: 6.0, hangtime_ms: 1200, enabled: 0, cw_filter: 1 },
+];
+
+function nowIso() {
+  return new Date().toISOString();
+}
+
+function safeJsonParse(str, fallback = null) {
+  if (!str) return fallback;
+  try {
+    return JSON.parse(str);
+  } catch {
+    return fallback;
+  }
+}
+
+class CivicMeshDB {
+  constructor(dbPath = DEFAULT_DB_PATH) {
+    this.dbPath = dbPath;
+    fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
+    this.db = new Database(dbPath, { timeout: 5000 });
+    this.db.pragma('journal_mode = WAL');
+    this.db.pragma('synchronous = NORMAL');
+    this.db.pragma('foreign_keys = ON');
+    this.db.pragma('busy_timeout = 5000');
+    this.init();
+  }
+
+  init() {
+    this.db.exec(SCHEMA_SQL);
+    const insSetting = this.db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
+    for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
+      insSetting.run(k, String(v));
+    }
+
+    // Seed default Yamhill/OSP channels only on brand-new empty DB
+    const chCount = this.db.prepare('SELECT COUNT(*) AS cnt FROM channels').get().cnt;
+    if (chCount === 0) {
+      const now = nowIso();
+      const insCh = this.db.prepare(`
+        INSERT INTO channels (
+          freq_hz, label, modulation, bandwidth_hz,
+          squelch_open_db, squelch_close_db, hangtime_ms,
+          enabled, preferred_device_id, cw_filter, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+      `);
+      const tx = this.db.transaction((rows) => {
+        for (const c of rows) {
+          insCh.run(
+            c.freq_hz,
+            c.label,
+            c.modulation,
+            c.bandwidth_hz,
+            c.squelch_open_db,
+            c.squelch_close_db,
+            c.hangtime_ms,
+            c.enabled,
+            c.cw_filter,
+            now,
+            now
+          );
+        }
+      });
+      tx(SEED_CHANNELS);
+    }
+  }
+
+  // ---- Devices ----
+  listDevices() {
+    return this.db
+      .prepare('SELECT * FROM devices ORDER BY id ASC')
+      .all()
+      .map((d) => ({
+        ...d,
+        device_settings: safeJsonParse(d.device_settings, {}),
+        assigned_window: safeJsonParse(d.assigned_window_json, null),
+      }));
+  }
+
+  getDevice(id) {
+    const d = this.db.prepare('SELECT * FROM devices WHERE id = ?').get(id);
+    if (!d) return null;
+    return {
+      ...d,
+      device_settings: safeJsonParse(d.device_settings, {}),
+      assigned_window: safeJsonParse(d.assigned_window_json, null),
+    };
+  }
+
+  updateDevice(id, patch) {
+    const existing = this.getDevice(id);
+    if (!existing) return null;
+
+    const allowed = ['label', 'enabled', 'role', 'sample_rate', 'gain', 'agc', 'antenna', 'device_settings'];
+    const sets = [];
+    const params = [];
+    for (const key of allowed) {
+      if (patch[key] !== undefined) {
+        if (key === 'device_settings') {
+          sets.push('device_settings = ?');
+          params.push(typeof patch[key] === 'string' ? patch[key] : JSON.stringify(patch[key] || {}));
+        } else if (key === 'enabled' || key === 'agc') {
+          sets.push(`${key} = ?`);
+          params.push(patch[key] ? 1 : 0);
+        } else if (key === 'sample_rate') {
+          sets.push('sample_rate = ?');
+          params.push(Math.max(250000, Math.round(Number(patch[key]))));
+        } else if (key === 'gain') {
+          sets.push('gain = ?');
+          params.push(Number(patch[key]));
+        } else {
+          sets.push(`${key} = ?`);
+          params.push(String(patch[key]));
+        }
+      }
+    }
+    if (sets.length === 0) return existing;
+    sets.push('updated_at = ?');
+    params.push(nowIso(), id);
+    this.db.prepare(`UPDATE devices SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+    return this.getDevice(id);
+  }
+
+  deleteDevice(id) {
+    return this.db.prepare('DELETE FROM devices WHERE id = ?').run(id).changes > 0;
+  }
+
+  // ---- Channels ----
+  listChannels() {
+    return this.db.prepare('SELECT * FROM channels ORDER BY freq_hz ASC, id ASC').all();
+  }
+
+  getChannel(id) {
+    return this.db.prepare('SELECT * FROM channels WHERE id = ?').get(id) || null;
+  }
+
+  createChannel(data) {
+    const now = nowIso();
+    const freqHz = Math.round(Number(data.freq_hz));
+    if (!Number.isFinite(freqHz) || freqHz < 100000) {
+      throw new Error('Invalid freq_hz (must be >= 100000 Hz)');
+    }
+    const label = String(data.label || '').trim() || `CH_${(freqHz / 1e6).toFixed(4)}`;
+    const modulation = ['nfm', 'am'].includes(String(data.modulation || 'nfm').toLowerCase())
+      ? String(data.modulation || 'nfm').toLowerCase()
+      : 'nfm';
+    const bandwidthHz = Math.max(4000, Math.min(50000, Math.round(Number(data.bandwidth_hz || 12500))));
+    const sqOpen = Number(data.squelch_open_db ?? 10.0);
+    const sqClose = Number(data.squelch_close_db ?? 6.0);
+    const hangMs = Math.max(100, Math.min(10000, Math.round(Number(data.hangtime_ms ?? 1200))));
+    const enabled = data.enabled === undefined ? 1 : data.enabled ? 1 : 0;
+    const prefDev = data.preferred_device_id ? Number(data.preferred_device_id) : null;
+    const cwFilter = data.cw_filter === undefined ? 1 : data.cw_filter ? 1 : 0;
+
+    const info = this.db
+      .prepare(`
+        INSERT INTO channels (
+          freq_hz, label, modulation, bandwidth_hz,
+          squelch_open_db, squelch_close_db, hangtime_ms,
+          enabled, preferred_device_id, cw_filter, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(freqHz, label, modulation, bandwidthHz, sqOpen, sqClose, hangMs, enabled, prefDev, cwFilter, now, now);
+
+    return this.getChannel(info.lastInsertRowid);
+  }
+
+  updateChannel(id, patch) {
+    const existing = this.getChannel(id);
+    if (!existing) return null;
+
+    const fields = {
+      freq_hz: (v) => Math.round(Number(v)),
+      label: (v) => String(v).trim(),
+      modulation: (v) => (['nfm', 'am'].includes(String(v).toLowerCase()) ? String(v).toLowerCase() : 'nfm'),
+      bandwidth_hz: (v) => Math.max(4000, Math.min(50000, Math.round(Number(v)))),
+      squelch_open_db: (v) => Number(v),
+      squelch_close_db: (v) => Number(v),
+      hangtime_ms: (v) => Math.max(100, Math.min(10000, Math.round(Number(v)))),
+      enabled: (v) => (v ? 1 : 0),
+      preferred_device_id: (v) => (v === null || v === '' ? null : Number(v)),
+      cw_filter: (v) => (v ? 1 : 0),
+    };
+
+    const sets = [];
+    const params = [];
+    for (const [k, coerce] of Object.entries(fields)) {
+      if (patch[k] !== undefined) {
+        sets.push(`${k} = ?`);
+        params.push(coerce(patch[k]));
+      }
+    }
+    if (sets.length === 0) return existing;
+    sets.push('updated_at = ?');
+    params.push(nowIso(), id);
+    this.db.prepare(`UPDATE channels SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+    return this.getChannel(id);
+  }
+
+  bulkUpdateChannels(ids, patch) {
+    if (!Array.isArray(ids) || ids.length === 0) return 0;
+    const numIds = ids.map((x) => Number(x)).filter((x) => Number.isInteger(x) && x > 0);
+    if (!numIds.length) return 0;
+
+    const fields = {
+      modulation: (v) => (['nfm', 'am'].includes(String(v).toLowerCase()) ? String(v).toLowerCase() : 'nfm'),
+      bandwidth_hz: (v) => Math.max(4000, Math.min(50000, Math.round(Number(v)))),
+      squelch_open_db: (v) => Number(v),
+      squelch_close_db: (v) => Number(v),
+      hangtime_ms: (v) => Math.max(100, Math.min(10000, Math.round(Number(v)))),
+      enabled: (v) => (v ? 1 : 0),
+      preferred_device_id: (v) => (v === null || v === '' ? null : Number(v)),
+      cw_filter: (v) => (v ? 1 : 0),
+    };
+
+    const sets = [];
+    const params = [];
+    for (const [k, coerce] of Object.entries(fields)) {
+      if (patch[k] !== undefined) {
+        sets.push(`${k} = ?`);
+        params.push(coerce(patch[k]));
+      }
+    }
+    if (sets.length === 0) return 0;
+    sets.push('updated_at = ?');
+    params.push(nowIso());
+
+    const placeholders = numIds.map(() => '?').join(',');
+    const info = this.db
+      .prepare(`UPDATE channels SET ${sets.join(', ')} WHERE id IN (${placeholders})`)
+      .run(...params, ...numIds);
+    return info.changes;
+  }
+
+  deleteChannel(id) {
+    return this.db.prepare('DELETE FROM channels WHERE id = ?').run(id).changes > 0;
+  }
+
+  // ---- Transcriptions ----
+  listTranscriptions({ search = '', label = '', status = '', limit = 100, offset = 0 } = {}) {
+    const where = [];
+    const params = [];
+
+    if (search) {
+      where.push('(transcript LIKE ? OR label LIKE ? OR filename LIKE ? OR CAST(freq_hz AS TEXT) LIKE ?)');
+      const pat = `%${search}%`;
+      params.push(pat, pat, pat, pat);
+    }
+    if (label) {
+      where.push('label = ?');
+      params.push(label);
+    }
+    if (status) {
+      where.push('status = ?');
+      params.push(status);
+    }
+
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const safeLimit = Math.max(1, Math.min(500, Number(limit) || 100));
+    const safeOffset = Math.max(0, Number(offset) || 0);
+
+    const total = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM transcriptions ${whereSql}`)
+      .get(...params).cnt;
+
+    const items = this.db
+      .prepare(
+        `SELECT * FROM transcriptions ${whereSql} ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?`
+      )
+      .all(...params, safeLimit, safeOffset);
+
+    return { total, items };
+  }
+
+  getTranscription(id) {
+    return this.db.prepare('SELECT * FROM transcriptions WHERE id = ?').get(id) || null;
+  }
+
+  deleteTranscriptions(ids, recordingsDir) {
+    if (!Array.isArray(ids) || ids.length === 0) return 0;
+    const numIds = ids.map((x) => Number(x)).filter((x) => Number.isInteger(x));
+    if (!numIds.length) return 0;
+
+    const placeholders = numIds.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(`SELECT id, filename FROM transcriptions WHERE id IN (${placeholders})`)
+      .all(...numIds);
+
+    for (const r of rows) {
+      if (r.filename && recordingsDir) {
+        const fp = path.join(recordingsDir, path.basename(r.filename));
+        try {
+          if (fs.existsSync(fp)) fs.unlinkSync(fp);
+        } catch {
+          // ignore unlink errors
+        }
+      }
+    }
+
+    const info = this.db
+      .prepare(`DELETE FROM transcriptions WHERE id IN (${placeholders})`)
+      .run(...numIds);
+    return info.changes;
+  }
+
+  // ---- Settings ----
+  getSettings() {
+    const rows = this.db.prepare('SELECT key, value FROM settings').all();
+    const out = { ...DEFAULT_SETTINGS };
+    for (const r of rows) {
+      out[r.key] = r.value;
+    }
+    return out;
+  }
+
+  updateSettings(patch) {
+    const upsert = this.db.prepare(
+      'INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value'
+    );
+    const tx = this.db.transaction((obj) => {
+      for (const [k, v] of Object.entries(obj)) {
+        if (v !== undefined && v !== null) {
+          upsert.run(String(k), String(v));
+        }
+      }
+    });
+    tx(patch);
+    return this.getSettings();
+  }
+
+  getStats() {
+    const devices = this.db.prepare('SELECT COUNT(*) AS total, SUM(CASE WHEN status = \'running\' THEN 1 ELSE 0 END) AS running FROM devices').get();
+    const channels = this.db.prepare('SELECT COUNT(*) AS total, SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END) AS enabled FROM channels').get();
+    const tx = this.db.prepare(`
+      SELECT
+        COUNT(*) AS total,
+        SUM(CASE WHEN status = 'queued' OR status = 'processing' THEN 1 ELSE 0 END) AS queued,
+        SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS done,
+        SUM(CASE WHEN status = 'filtered_cw' THEN 1 ELSE 0 END) AS filtered_cw
+      FROM transcriptions
+    `).get();
+    return { devices, channels, transcriptions: tx };
+  }
+}
+
+module.exports = { CivicMeshDB, DEFAULT_SETTINGS, SEED_CHANNELS, DEFAULT_DB_PATH };

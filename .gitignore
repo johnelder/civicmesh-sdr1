@@ -1,0 +1,40 @@
+# Node.js dependencies
+node_modules/
+npm-debug.log*
+
+# Python virtual environment & bytecode
+engine/venv/
+**/__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Downloaded Whisper models (large binaries fetched by install.sh / UI)
+models/*
+!models/.gitkeep
+
+# Runtime database, queue WAVs, and MP3/WAV recordings
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/queue/*
+!data/queue/.gitkeep
+data/recordings/*
+!data/recordings/.gitkeep
+
+# Logs & PM2 runtime files
+logs/*
+!logs/.gitkeep
+*.log
+
+# Environment & local overrides
+.env
+.env.local
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/
