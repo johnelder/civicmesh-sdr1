@@ -110,30 +110,73 @@ function renderSignalBar() {
     return;
   }
 
-  grid.innerHTML = chList
-    .map((c) => {
-      const snr = Number(c.snr_db || 0);
-      const openDb = Number(c.squelch_open_db || 10);
-      const pct = Math.max(0, Math.min(100, (snr / 35) * 100));
-      const threshPct = Math.max(2, Math.min(98, (openDb / 35) * 100));
-      return `
-        <div class="sig-card ${c.squelch_open ? 'open' : ''}">
-          <div class="sig-top">
-            <span class="sig-label" title="${esc(c.label)}">${esc(c.label)}</span>
-            ${c.squelch_open ? '<span class="badge badge-green">REC</span>' : `<span class="sig-freq">${fmtMHz(c.freq_hz)}</span>`}
-          </div>
-          <div class="sig-meter">
-            <div class="sig-fill" style="width:${pct.toFixed(1)}%"></div>
-            <div class="sig-thresh" style="left:${threshPct.toFixed(1)}%" title="Open threshold ${openDb} dB"></div>
-          </div>
-          <div class="sig-meta">
-            <span>SNR: ${snr.toFixed(1)} dB</span>
-            <span>NF: ${Number(c.noise_floor_db || -100).toFixed(1)}</span>
-            <span>RSSI: ${Number(c.rssi_db || -100).toFixed(1)}</span>
-          </div>
+  // Remove empty-state placeholder if present
+  const emptyEl = grid.querySelector('.empty-state');
+  if (emptyEl) emptyEl.remove();
+
+  // Reuse existing .sig-card DOM nodes so CSS transitions animate smoothly between 5 Hz ticks
+  const activeIds = new Set(chList.map((c) => String(c.channel_id)));
+  grid.querySelectorAll('.sig-card[data-sig-ch-id]').forEach((el) => {
+    if (!activeIds.has(el.dataset.sigChId)) el.remove();
+  });
+
+  for (const c of chList) {
+    const chKey = String(c.channel_id);
+    const snr = Number(c.snr_db || 0);
+    const openDb = Number(c.squelch_open_db || 10);
+    const pct = Math.max(0, Math.min(100, (snr / 35) * 100));
+    const threshPct = Math.max(2, Math.min(98, (openDb / 35) * 100));
+
+    let card = grid.querySelector(`.sig-card[data-sig-ch-id="${chKey}"]`);
+    if (!card) {
+      card = document.createElement('div');
+      card.className = 'sig-card';
+      card.dataset.sigChId = chKey;
+      card.innerHTML = `
+        <div class="sig-top">
+          <span class="sig-label"></span>
+          <span class="sig-status-slot"></span>
+        </div>
+        <div class="sig-meter">
+          <div class="sig-fill"></div>
+          <div class="sig-thresh"></div>
+        </div>
+        <div class="sig-meta">
+          <span class="sig-snr"></span>
+          <span class="sig-nf"></span>
+          <span class="sig-rssi"></span>
         </div>`;
-    })
-    .join('');
+      grid.appendChild(card);
+    }
+
+    card.classList.toggle('open', Boolean(c.squelch_open));
+
+    const labelEl = card.querySelector('.sig-label');
+    if (labelEl.textContent !== c.label) {
+      labelEl.textContent = c.label;
+      labelEl.title = c.label;
+    }
+
+    const statusSlot = card.querySelector('.sig-status-slot');
+    const wantStatus = c.squelch_open ? 'REC' : fmtMHz(c.freq_hz);
+    if (statusSlot.dataset.state !== wantStatus) {
+      statusSlot.dataset.state = wantStatus;
+      statusSlot.innerHTML = c.squelch_open
+        ? '<span class="badge badge-green">REC</span>'
+        : `<span class="sig-freq">${fmtMHz(c.freq_hz)}</span>`;
+    }
+
+    const fillEl = card.querySelector('.sig-fill');
+    fillEl.style.clipPath = `inset(0 ${(100 - pct).toFixed(1)}% 0 0 round 5px)`;
+
+    const threshEl = card.querySelector('.sig-thresh');
+    threshEl.style.left = `${threshPct.toFixed(1)}%`;
+    threshEl.title = `Open threshold ${openDb} dB`;
+
+    card.querySelector('.sig-snr').textContent = `SNR: ${snr.toFixed(1)} dB`;
+    card.querySelector('.sig-nf').textContent = `NF: ${Number(c.noise_floor_db || -100).toFixed(1)}`;
+    card.querySelector('.sig-rssi').textContent = `RSSI: ${Number(c.rssi_db || -100).toFixed(1)}`;
+  }
 }
 
 // ---- Rendering: Tuner Deck ----

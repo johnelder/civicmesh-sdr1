@@ -377,6 +377,8 @@ class ChannelPipeline:
                 self.tx_peak_snr_db = self.snr_db
                 self.tx_noise_floor_db = self.noise_floor_db
                 combined_iq = np.concatenate((pre_iq, iq)) if pre_iq.size > 0 else iq
+                if combined_iq.size > 0:
+                    self.prev_iq = combined_iq[0]
                 audio_16k = self._demodulate(combined_iq)
                 self.recording_chunks = [audio_16k]
                 self.recorded_samples = audio_16k.size
@@ -485,34 +487,36 @@ class FFTChannelizer:
     ):
         self.sample_rate = int(sample_rate)
         self.center_hz = int(center_hz)
-        self.k_out = 16
-        self.hop_out = self.k_out // 2  # 8 valid samples per frame
+        # K_out=32, hop_out=24 (25% overlap, 8 discard samples) allows a 9-tap zero-aliasing
+        # time-limited FIR kernel with <0.5 Hz carrier phase error and 33% fewer wideband FFTs.
+        self.k_out = 32
+        self.hop_out = (3 * self.k_out) // 4  # 24 valid samples per frame
 
         # Pick power-of-2 N_fft so channel baseband rate fs_ch >= 24 kHz
-        n_fft = 512
-        while n_fft < 8192 and (self.sample_rate * self.k_out) / (n_fft * 2) >= 24_000:
+        n_fft = 1024
+        while n_fft < 16384 and (self.sample_rate * self.k_out) / (n_fft * 2) >= 24_000:
             n_fft *= 2
         self.n_fft = n_fft
-        # 25% overlap (75% hop): 33% fewer wideband FFTs with alias-free middle 12/16 samples
-        self.hop_out = (3 * self.k_out) // 4  # 12 valid samples per frame
         self.hop_in = (3 * self.n_fft) // 4
         self.fs_ch = (self.sample_rate * self.k_out) / float(self.n_fft)
         self.bin_hz = self.sample_rate / float(self.n_fft)
         self.scale = np.float32(self.k_out / float(self.n_fft))
 
-        # Overlap tail buffer (N_fft - hop_in samples = N_fft // 4)
+        # Overlap tail buffer (N_fft - hop_in = N_fft // 4 samples)
         self.overlap_tail = np.zeros(self.n_fft - self.hop_in, dtype=np.complex64)
-        self.frame_mod4 = 0  # global frame index mod 4 for (-j)^(b_k * m) phase continuity
-        self._phase4_lut = np.array([1 + 0j, 0 - 1j, -1 + 0j, 0 + 1j], dtype=np.complex64)
+        self.frame_mod4 = 0
+        # Exact conjugate phase correction for 75%-hop overlap-save:
+        # exp(-j * 2*pi * b_k * m * (3/4)) = exp(+j * pi/2 * b_k * m) = (+j)^((b_k * m) % 4)
+        self._phase4_lut = np.array([1 + 0j, 0 + 1j, -1 + 0j, 0 - 1j], dtype=np.complex64)
 
         # Build per-channel extraction metadata + pipelines
         self.ch_specs: List[Dict[str, Any]] = []
         self.pipelines: Dict[int, ChannelPipeline] = {}
 
-        # Standard FFT bin offsets around DC for K_out IFFT: [0..7, -8..-1]
-        k_offsets = np.fft.fftfreq(self.k_out) * self.k_out  # [0,1..7,-8..-1]
+        # Standard FFT bin offsets around DC for K_out IFFT: [0..15, -16..-1]
+        k_offsets = np.fft.fftfreq(self.k_out) * self.k_out
         k_offsets_int = k_offsets.astype(np.int64)
-        sub_freqs_hz = k_offsets * self.bin_hz
+        fir_len = self.k_out - self.hop_out + 1  # 9 taps -> exact zero circular aliasing!
 
         for ch in channels:
             freq_hz = int(ch["freq_hz"])
@@ -521,19 +525,15 @@ class FFTChannelizer:
             df_res = df - b_k * self.bin_hz
             bin_indices = (b_k + k_offsets_int) % self.n_fft
 
-            # Smooth raised-cosine frequency-domain lowpass filter matching channel bandwidth
+            # Time-limited zero-phase Kaiser FIR lowpass filter (eliminates frame-rate aliasing)
             bw = float(ch.get("bandwidth_hz") or 12500)
-            f_pass = bw * 0.45
-            f_stop = min(self.fs_ch * 0.48, bw * 0.72)
-            af = np.abs(sub_freqs_hz)
-            h_mask = np.ones(self.k_out, dtype=np.float32)
-            trans = (af > f_pass) & (af < f_stop)
-            if np.any(trans) and f_stop > f_pass:
-                h_mask[trans] = (
-                    0.5 * (1.0 + np.cos(np.pi * (af[trans] - f_pass) / (f_stop - f_pass)))
-                ).astype(np.float32)
-            h_mask[af >= f_stop] = 0.0
-            h_mask *= self.scale
+            cutoff_hz = min(self.fs_ch * 0.42, max(3500.0, bw * 0.55))
+            h_fir = sp_signal.firwin(fir_len, cutoff_hz, fs=self.fs_ch, window=("kaiser", 6.0))
+            h_pad = np.zeros(self.k_out, dtype=np.float64)
+            half = fir_len // 2
+            h_pad[: half + 1] = h_fir[half:]
+            h_pad[self.k_out - half :] = h_fir[:half]
+            h_mask = np.real(np.fft.fft(h_pad)).astype(np.float32) * self.scale
 
             pipe = ChannelPipeline(
                 channel=ch,

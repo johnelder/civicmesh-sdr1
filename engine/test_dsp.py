@@ -185,8 +185,48 @@ def benchmark_throughput():
         print(f"  {label}: processed 1.00s IQ in {elapsed:.3f}s (RTF={rtf:.2f}x, N_fft={chz.n_fft}, fs_ch={chz.fs_ch:.1f} Hz)")
 
 
+def test_carrier_phase_continuity_and_sinad():
+    print("\n=== 2b. Verifying Zero-Squeal Carrier Continuity & 1 kHz NFM SINAD ===")
+    fs = 2_048_000
+    center = 155_456_250
+    for df in [1000, 2000, 3000, 317_500, -487_480]:
+        ch = {"id": 1, "freq_hz": center + df, "label": "CARRIER", "modulation": "nfm", "bandwidth_hz": 12500, "squelch_open_db": 5, "squelch_close_db": 3, "hangtime_ms": 500, "cw_filter": 0}
+        chz = FFTChannelizer(fs, center, [ch])
+        n = fs // 4
+        t = np.arange(n, dtype=np.float64) / fs
+        iq = (0.1 * np.exp(1j * 2 * np.pi * df * t)).astype(np.complex64)
+        chz.process_iq(iq)
+        z = chz.pipelines[1]._read_pre_iq()
+        dphi = np.angle(z[1:] * np.conj(z[:-1]))[50:]
+        rms_hz = float(np.sqrt(np.mean((dphi * chz.fs_ch / (2 * np.pi)) ** 2)))
+        assert rms_hz < 2.0, f"Carrier phase squeal detected at df={df} Hz: RMS={rms_hz:.2f} Hz"
+    print("  [PASS] Unmodulated carrier RMS error < 2.0 Hz across all bin residues & fractional offsets")
+
+    # 1 kHz NFM tone SINAD test at off-bin frequency (+317,480 Hz)
+    df = 317_480
+    ch = {"id": 2, "freq_hz": center + df, "label": "TONE", "modulation": "nfm", "bandwidth_hz": 12500, "squelch_open_db": 5, "squelch_close_db": 3, "hangtime_ms": 500, "cw_filter": 0}
+    chz = FFTChannelizer(fs, center, [ch])
+    n = fs // 2
+    t = np.arange(n, dtype=np.float64) / fs
+    tone = 0.7 * np.sin(2.0 * np.pi * 1000.0 * t)
+    iq = synthesize_nfm(tone, fs, offset_hz=df, max_dev_hz=2500.0, amp=0.1)
+    chz.process_iq(iq)
+    z = chz.pipelines[2]._read_pre_iq()
+    chz.pipelines[2].prev_iq = z[0]
+    audio = chz.pipelines[2]._demodulate(z)[800:]  # skip filter transient
+    spec = np.abs(np.fft.rfft(audio * np.hanning(len(audio)))) ** 2
+    freqs = np.fft.rfftfreq(len(audio), 1.0 / AUDIO_RATE)
+    sig_mask = np.abs(freqs - 1000.0) <= 40.0
+    sig_p = float(np.sum(spec[sig_mask]))
+    noise_p = float(np.sum(spec[(freqs >= 300) & (freqs <= 3400) & (~sig_mask)])) + 1e-12
+    sinad_db = 10.0 * np.log10(sig_p / noise_p)
+    print(f"  [PASS] 1 kHz NFM demod SINAD = {sinad_db:.1f} dB (target >= 30 dB)")
+    assert sinad_db >= 30.0, f"NFM demod SINAD too low: {sinad_db:.1f} dB"
+
+
 if __name__ == "__main__":
     test_planner()
     test_dsp_channelizer_and_cw()
+    test_carrier_phase_continuity_and_sinad()
     benchmark_throughput()
     print("\nALL DSP TESTS PASSED!")
