@@ -145,7 +145,7 @@ function scheduleSigSquelchSave(chId, closeDb, openDb, immediate = false) {
 
 function renderSignalBar() {
   const grid = document.getElementById('signal-grid');
-  const chList = (state.telemetry && state.telemetry.channels) || [];
+  const liveList = (state.telemetry && state.telemetry.channels) || [];
   const devList = (state.telemetry && state.telemetry.devices) || [];
 
   const summary = document.getElementById('active-window-summary');
@@ -157,8 +157,17 @@ function renderSignalBar() {
     summary.textContent = 'No running tuners.';
   }
 
-  if (chList.length === 0) {
-    grid.innerHTML = '<div class="empty-state">No active channels streaming yet. Enable a tuner in Tuner Deck.</div>';
+  // Index live telemetry by channel_id
+  const liveById = new Map();
+  for (const t of liveList) {
+    liveById.set(Number(t.channel_id), t);
+  }
+
+  // Always show ALL enabled channels in steady order (cards never pop in/out during window scans!)
+  const enabledChannels = state.channels.filter((c) => Boolean(c.enabled));
+
+  if (enabledChannels.length === 0) {
+    grid.innerHTML = '<div class="empty-state">No enabled channels. Enable channels in Channel Manager.</div>';
     return;
   }
 
@@ -166,29 +175,38 @@ function renderSignalBar() {
   const emptyEl = grid.querySelector('.empty-state');
   if (emptyEl) emptyEl.remove();
 
-  // Reuse existing .sig-card DOM nodes so CSS transitions animate smoothly between 5 Hz ticks
-  const activeIds = new Set(chList.map((c) => String(c.channel_id)));
+  // Remove cards only if a channel was disabled or deleted
+  const enabledIdSet = new Set(enabledChannels.map((c) => String(c.id)));
   grid.querySelectorAll('.sig-card[data-sig-ch-id]').forEach((el) => {
-    if (!activeIds.has(el.dataset.sigChId)) el.remove();
+    if (!enabledIdSet.has(el.dataset.sigChId)) el.remove();
   });
 
-  for (const c of chList) {
-    const chId = Number(c.channel_id);
+  for (const ch of enabledChannels) {
+    const chId = Number(ch.id);
     const chKey = String(chId);
-    const snr = Number(c.snr_db || 0);
-    const openDb = Number(c.squelch_open_db ?? 10);
-    const closeDb = Number(c.squelch_close_db ?? 6);
-    const pct = Math.max(0, Math.min(100, (snr / 35) * 100));
+    const live = liveById.get(chId);
+    const isMonitoring = Boolean(live);
+    const isOpen = Boolean(live && live.squelch_open);
+
+    const snr = live ? Number(live.snr_db || 0) : null;
+    const nf = live ? Number(live.noise_floor_db) : null;
+    const rssi = live ? Number(live.rssi_db) : null;
+    const openDb = Number((live ? live.squelch_open_db : ch.squelch_open_db) ?? 10);
+    const closeDb = Number((live ? live.squelch_close_db : ch.squelch_close_db) ?? 6);
+    const pct = snr !== null ? Math.max(0, Math.min(100, (snr / 35) * 100)) : 0;
 
     let card = grid.querySelector(`.sig-card[data-sig-ch-id="${chKey}"]`);
     if (!card) {
       card = document.createElement('div');
-      card.className = 'sig-card';
+      card.className = 'sig-card waiting';
       card.dataset.sigChId = chKey;
       card.dataset.dragging = '0';
       card.innerHTML = `
         <div class="sig-top">
-          <span class="sig-label"></span>
+          <div class="sig-title-wrap">
+            <span class="sig-mon-dot"></span>
+            <span class="sig-label"></span>
+          </div>
           <span class="sig-status-slot"></span>
         </div>
         <div class="sig-meter">
@@ -254,21 +272,23 @@ function renderSignalBar() {
       grid.appendChild(card);
     }
 
-    card.classList.toggle('open', Boolean(c.squelch_open));
+    card.classList.toggle('open', isOpen);
+    card.classList.toggle('monitoring', isMonitoring && !isOpen);
+    card.classList.toggle('waiting', !isMonitoring);
 
     const labelEl = card.querySelector('.sig-label');
-    if (labelEl.textContent !== c.label) {
-      labelEl.textContent = c.label;
-      labelEl.title = c.label;
+    if (labelEl.textContent !== ch.label) {
+      labelEl.textContent = ch.label;
+      labelEl.title = ch.label;
     }
 
     const statusSlot = card.querySelector('.sig-status-slot');
-    const wantStatus = c.squelch_open ? 'REC' : fmtMHz(c.freq_hz);
+    const wantStatus = isOpen ? 'REC' : fmtMHz(ch.freq_hz);
     if (statusSlot.dataset.state !== wantStatus) {
       statusSlot.dataset.state = wantStatus;
-      statusSlot.innerHTML = c.squelch_open
+      statusSlot.innerHTML = isOpen
         ? '<span class="badge badge-green">REC</span>'
-        : `<span class="sig-freq">${fmtMHz(c.freq_hz)}</span>`;
+        : `<span class="sig-freq">${fmtMHz(ch.freq_hz)}</span>`;
     }
 
     const fillEl = card.querySelector('.sig-fill');
@@ -281,9 +301,15 @@ function renderSignalBar() {
       updateSigCardMarkers(card, closeDb, openDb);
     }
 
-    card.querySelector('.sig-snr').textContent = `SNR: ${snr.toFixed(1)} dB`;
-    card.querySelector('.sig-nf').textContent = `NF: ${Number(c.noise_floor_db || -100).toFixed(1)}`;
-    card.querySelector('.sig-rssi').textContent = `RSSI: ${Number(c.rssi_db || -100).toFixed(1)}`;
+    if (isMonitoring) {
+      card.querySelector('.sig-snr').textContent = `SNR: ${snr.toFixed(1)} dB`;
+      card.querySelector('.sig-nf').textContent = `NF: ${nf.toFixed(1)}`;
+      card.querySelector('.sig-rssi').textContent = `RSSI: ${rssi.toFixed(1)}`;
+    } else {
+      card.querySelector('.sig-snr').textContent = 'SNR: —';
+      card.querySelector('.sig-nf').textContent = 'Scanning...';
+      card.querySelector('.sig-rssi').textContent = 'RSSI: —';
+    }
   }
 }
 
@@ -680,6 +706,7 @@ async function loadChannels() {
   const data = await api('/api/channels');
   state.channels = data.channels || [];
   renderChannels();
+  renderSignalBar();
   renderHeader();
 }
 
@@ -989,6 +1016,7 @@ function connectWS() {
         if (msg.channels) {
           state.channels = msg.channels;
           renderChannels();
+          renderSignalBar();
           renderHeader();
         }
       } else if (msg.type === 'recording_created' || msg.type === 'transcript_updated') {
