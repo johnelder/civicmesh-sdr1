@@ -2413,6 +2413,257 @@ class TunerThread(threading.Thread):
 SPECTRUM_BIN_MAGIC = 0x434D5350  # "CMSP"
 SPECTRUM_HDR_STRUCT = struct.Struct("<IHHdddHHhhHHHH")
 
+# ---- Two-Stage Live Auto-Detect / Auto-ID Protocol Classifier ----
+AUTO_SYNC_FS = 48_000
+
+
+def _build_4fsk_sync_template(hex_val: int, n_bits: int, sps: int) -> np.ndarray:
+    """Build unit-norm zero-mean 4FSK/C4FM dibit matched-filter template at AUTO_SYNC_FS."""
+    dibit_map = {0: 1.0, 1: 3.0, 2: -1.0, 3: -3.0}  # Standard C4FM/DMR/P25/NXDN/YSF Gray map
+    n_syms = n_bits // 2
+    syms = np.empty(n_syms, dtype=np.float32)
+    for i in range(n_syms):
+        shift = (n_syms - 1 - i) * 2
+        syms[i] = dibit_map[(hex_val >> shift) & 0x3]
+    wave = np.repeat(syms, sps)
+    # Gentle 3-tap pulse shaping matches real transmitter Gaussian/RC filter roll-off
+    if wave.size >= 5:
+        wave = np.convolve(wave, np.array([0.2, 0.6, 0.2], dtype=np.float32), mode="same")
+    wave = wave - np.mean(wave)
+    norm = float(np.linalg.norm(wave)) + 1e-9
+    return (wave / norm).astype(np.float32)
+
+
+def _build_2fsk_sync_template(hex_val: int, n_bits: int, sps: int) -> np.ndarray:
+    """Build unit-norm zero-mean 2FSK/GMSK bit matched-filter template at AUTO_SYNC_FS."""
+    syms = np.empty(n_bits, dtype=np.float32)
+    for i in range(n_bits):
+        shift = n_bits - 1 - i
+        syms[i] = 1.0 if ((hex_val >> shift) & 1) else -1.0
+    wave = np.repeat(syms, sps)
+    if wave.size >= 5:
+        wave = np.convolve(wave, np.array([0.2, 0.6, 0.2], dtype=np.float32), mode="same")
+    wave = wave - np.mean(wave)
+    norm = float(np.linalg.norm(wave)) + 1e-9
+    return (wave / norm).astype(np.float32)
+
+
+_SYNC_TEMPLATES: List[Tuple[str, str, float, np.ndarray]] = [
+    ("dmr", "DMR Voice Sync", 0.80, _build_4fsk_sync_template(0x755FD7DF75F7, 48, 10)),
+    ("dmr", "DMR Data Sync", 0.80, _build_4fsk_sync_template(0xDFF57D75DF5D, 48, 10)),
+    ("p25", "P25 Phase 1 C4FM", 0.80, _build_4fsk_sync_template(0x5575F5FF77FF, 48, 10)),
+    ("ysf", "YSF Fusion C4FM", 0.80, _build_4fsk_sync_template(0xD471C9634D, 40, 10)),
+    ("nxdn", "NXDN48 (6.25 kHz)", 0.88, _build_4fsk_sync_template(0xCDE59, 20, 20)),
+    ("nxdn", "NXDN96 (12.5 kHz)", 0.88, _build_4fsk_sync_template(0xCDE59, 20, 10)),
+    ("dstar", "D-STAR GMSK", 0.86, _build_2fsk_sync_template(0x552D16, 24, 10)),
+    ("dstar", "D-STAR GMSK", 0.86, _build_2fsk_sync_template(0xAAB468, 24, 10)),
+    ("pocsag", "POCSAG 1200", 0.82, _build_2fsk_sync_template(0x7CD215D8, 32, 40)),
+    ("pocsag", "POCSAG 2400", 0.82, _build_2fsk_sync_template(0x7CD215D8, 32, 20)),
+    ("pocsag", "POCSAG 512", 0.82, _build_2fsk_sync_template(0x7CD215D8, 32, 94)),
+]
+
+_AUTO_LP48_SOS = sp_signal.butter(4, 5500.0, btype="lowpass", fs=float(AUTO_SYNC_FS), output="sos")
+
+
+def _max_norm_corr(sig: np.ndarray, tmpl: np.ndarray) -> float:
+    """Fast O(N) normalized cross-correlation returning peak |r| in [0, 1]."""
+    L = tmpl.size
+    if sig.size < L + 8:
+        return 0.0
+    corr = sp_signal.correlate(sig, tmpl, mode="valid")
+    sq = sig * sig
+    csum = np.empty(sq.size + 1, dtype=np.float64)
+    csum[0] = 0.0
+    np.cumsum(sq, out=csum[1:])
+    win_e = csum[L:] - csum[:-L]
+    denom = np.sqrt(np.maximum(win_e, 1e-9))
+    return float(np.max(np.abs(corr) / denom))
+
+
+def classify_signal_iq(
+    iq_wide: np.ndarray,
+    fs_wide: float,
+    center_hz: float,
+    iq_nb: np.ndarray,
+    fs_nb: float,
+    freq_hz: float,
+) -> Dict[str, Any]:
+    """
+    Two-Stage Live Auto-Detect Classifier (runs in ~5-15 ms on 250 ms of IQ):
+      Stage 1: Wideband 99% occupied bandwidth + narrowband spectral shape
+               (WFM > 100 kHz, CW < 1.8 kHz, USB/LSB asymmetry > 14 dB, AM carrier + envelope).
+      Stage 2: Quadrature FM discriminator @ 48 kHz -> parallel matched-filter sync-word
+               correlation (DMR, P25, NXDN, YSF, D-STAR, POCSAG) + Goertzel AFSK tone pairs
+               (APRS 1200/2200 Hz, EAS/SAME 2083/1562 Hz) + Analog NFM/FM + CTCSS PL scan.
+    """
+    result: Dict[str, Any] = {
+        "mode": None,
+        "detail": "Waiting for carrier...",
+        "ctcss_hz": None,
+        "confidence": 0,
+        "occ_bw_hz": 0,
+        "peak_snr_db": 0.0,
+    }
+    if iq_wide.size < 4096 or iq_nb.size < 1024:
+        return result
+
+    # ---- Stage 1A: Wideband 99% Occupied Bandwidth around freq_hz ----
+    n_fft = 4096
+    n_blk = min(16, iq_wide.size // n_fft)
+    if n_blk < 1:
+        return result
+    blk = iq_wide[: n_blk * n_fft].reshape(n_blk, n_fft)
+    blk = blk - np.mean(blk, axis=1, keepdims=True)
+    win = np.hanning(n_fft).astype(np.float32)
+    spec = sp_fft.fft(blk * win[None, :], axis=1, workers=1)
+    psd = np.fft.fftshift(np.mean(spec.real * spec.real + spec.imag * spec.imag, axis=0))
+    freqs = center_hz + np.fft.fftshift(np.fft.fftfreq(n_fft, d=1.0 / fs_wide))
+
+    # Extract +/- 145 kHz window around target frequency
+    rel_f = freqs - freq_hz
+    win_mask = np.abs(rel_f) <= 145_000.0
+    if np.count_nonzero(win_mask) < 16:
+        return result
+    wf = rel_f[win_mask]
+    wp = psd[win_mask]
+
+    skirt_mask = np.abs(wf) >= 110_000.0
+    nf_pow = float(np.percentile(wp[skirt_mask], 35)) if np.count_nonzero(skirt_mask) >= 8 else float(np.percentile(wp, 20))
+    nf_pow = max(nf_pow, 1e-18)
+    pk_pow = float(np.max(wp))
+    peak_snr_db = 10.0 * math.log10(pk_pow / nf_pow)
+    result["peak_snr_db"] = round(peak_snr_db, 1)
+    if peak_snr_db < 6.0:
+        return result
+
+    # Excess power above local floor inside +/- 125 kHz -> 99% occupied bandwidth
+    core_mask = np.abs(wf) <= 125_000.0
+    cf = wf[core_mask]
+    cp = np.maximum(0.0, wp[core_mask] - nf_pow * 1.6)
+    tot_cp = float(np.sum(cp))
+    if tot_cp <= 1e-18:
+        return result
+    cdf = np.cumsum(cp) / tot_cp
+    i_lo = int(np.searchsorted(cdf, 0.015))
+    i_hi = min(cf.size - 1, int(np.searchsorted(cdf, 0.985)))
+    occ_bw_hz = float(max(0.0, cf[i_hi] - cf[i_lo]))
+    result["occ_bw_hz"] = int(round(occ_bw_hz))
+
+    # Broadcast WFM detection (> 95 kHz occupied bandwidth, or > 50 kHz in 87.5-108.5 MHz FM band)
+    in_fm_bcast = 87_500_000.0 <= freq_hz <= 108_500_000.0
+    if occ_bw_hz > 95_000.0 or (in_fm_bcast and occ_bw_hz > 50_000.0):
+        conf = 98 if occ_bw_hz > 120_000.0 else 92
+        result.update(mode="wfm", detail=f"Broadcast FM ({occ_bw_hz / 1000.0:.0f} kHz)", confidence=conf)
+        return result
+
+    # ---- Stage 1B: Narrowband Spectral Shape (CW, USB/LSB, AM vs Constant-Envelope FM) ----
+    nb = iq_nb.astype(np.complex64, copy=False)
+    nb_fs = float(fs_nb)
+    if nb_fs > 100_000.0 and nb.size >= 4096:
+        # Decimate wide baseband down to ~62.5 kHz for narrowband analysis
+        dec = max(2, int(round(nb_fs / 62_500.0)))
+        nb = sp_signal.decimate(nb, dec, ftype="fir", zero_phase=False).astype(np.complex64)
+        nb_fs = nb_fs / float(dec)
+    if nb.size < 512:
+        return result
+
+    n_nb_fft = min(2048, 1 << int(math.floor(math.log2(nb.size))))
+    nb_win = np.hanning(n_nb_fft).astype(np.float32)
+    nb_spec = sp_fft.fft(nb[:n_nb_fft] * nb_win, workers=1)
+    nb_psd = np.fft.fftshift(nb_spec.real * nb_spec.real + nb_spec.imag * nb_spec.imag)
+    nb_f = np.fft.fftshift(np.fft.fftfreq(n_nb_fft, d=1.0 / nb_fs))
+    nb_nf = float(np.percentile(nb_psd, 20)) + 1e-18
+    nb_ex = np.maximum(0.0, nb_psd - nb_nf * 1.5)
+
+    p_tot = float(np.sum(nb_ex[np.abs(nb_f) <= 12_500.0])) + 1e-18
+    p_cw = float(np.sum(nb_ex[np.abs(nb_f) <= 900.0]))
+    p_carr = float(np.sum(nb_ex[np.abs(nb_f) <= 220.0]))
+    p_usb = float(np.sum(nb_ex[(nb_f >= 300.0) & (nb_f <= 3000.0)]))
+    p_lsb = float(np.sum(nb_ex[(nb_f <= -300.0) & (nb_f >= -3000.0)]))
+
+    # CW: ultra-narrow carrier (< 1.8 kHz) holding >82% of energy
+    if occ_bw_hz < 1_800.0 and (p_cw / p_tot) > 0.82:
+        # Distinguish unmodulated dead FM carrier vs keyed CW using envelope variance
+        env = np.abs(nb)
+        env_cv = float(np.std(env) / (np.mean(env) + 1e-9))
+        if env_cv > 0.20:
+            result.update(mode="cw", detail="Keyed CW Carrier", confidence=90)
+            return result
+
+    # Single-Sideband (USB / LSB): > 14 dB asymmetry with suppressed carrier
+    if (p_usb + p_lsb) > 0.25 * p_tot:
+        sb_diff_db = 10.0 * math.log10((p_usb + 1e-18) / (p_lsb + 1e-18))
+        carr_vs_sb_db = 10.0 * math.log10((p_carr + 1e-18) / (p_usb + p_lsb + 1e-18))
+        if abs(sb_diff_db) > 14.0 and carr_vs_sb_db < 3.0:
+            sb_mode = "usb" if sb_diff_db > 0 else "lsb"
+            result.update(mode=sb_mode, detail=f"{sb_mode.upper()} Sideband", confidence=88)
+            return result
+
+    # AM: strong central carrier + symmetric sidebands + amplitude modulation envelope variance
+    env = np.abs(nb)
+    env_cv = float(np.std(env) / (np.mean(env) + 1e-9))
+    carr_dom = p_carr / p_tot
+    sb_sym_db = abs(10.0 * math.log10((p_usb + 1e-18) / (p_lsb + 1e-18)))
+    in_airband = (118_000_000.0 <= freq_hz <= 137_000_000.0) or (225_000_000.0 <= freq_hz <= 400_000_000.0)
+    if in_airband and carr_dom > 0.42 and occ_bw_hz < 15_000.0:
+        result.update(mode="am", detail="Airband AM", confidence=93)
+        return result
+    if carr_dom > 0.58 and env_cv > 0.16 and sb_sym_db < 4.5 and occ_bw_hz < 12_000.0:
+        result.update(mode="am", detail="AM Carrier", confidence=85)
+        return result
+
+    # ---- Stage 2: Constant-Envelope FM -> Parallel Digital Sync & Tone Correlation ----
+    dphi = np.angle(nb[1:] * np.conj(nb[:-1])).astype(np.float32)
+    if dphi.size < 512:
+        return result
+
+    # Resample raw discriminator once to exact 48 kHz for all matched-filter sync correlators
+    fm_48k = resample_linear_1d(dphi, nb_fs, float(AUTO_SYNC_FS))
+    fm_48k = fm_48k - float(np.mean(fm_48k))
+    fm_48k_f = sp_signal.sosfilt(_AUTO_LP48_SOS, fm_48k.astype(np.float64)).astype(np.float32)
+
+    # AFSK tone-pair check first (APRS 1200/2200 Hz & EAS/SAME 2083.3/1562.5 Hz)
+    n_af = min(8192, 1 << int(math.floor(math.log2(fm_48k_f.size))))
+    if n_af >= 1024:
+        af_win = np.hanning(n_af).astype(np.float32)
+        af_spec = np.abs(sp_fft.rfft(fm_48k_f[:n_af] * af_win)) ** 2
+        af_freqs = np.fft.rfftfreq(n_af, d=1.0 / float(AUTO_SYNC_FS))
+        v_mask = (af_freqs >= 300.0) & (af_freqs <= 3200.0)
+        p_voice_tot = float(np.sum(af_spec[v_mask])) + 1e-18
+        p_low_guard = float(np.sum(af_spec[(af_freqs >= 300.0) & (af_freqs <= 850.0)]))
+
+        p_1200 = float(np.sum(af_spec[(af_freqs >= 980.0) & (af_freqs <= 1420.0)]))
+        p_2200 = float(np.sum(af_spec[(af_freqs >= 1980.0) & (af_freqs <= 2420.0)]))
+        if (p_1200 + p_2200) / p_voice_tot > 0.65 and p_1200 > 0.14 * p_voice_tot and p_2200 > 0.14 * p_voice_tot and p_low_guard < 0.08 * p_voice_tot:
+            result.update(mode="aprs", detail="AFSK 1200 (1200/2200 Hz)", confidence=90)
+            return result
+
+        p_2083 = float(np.sum(af_spec[(af_freqs >= 1960.0) & (af_freqs <= 2200.0)]))
+        p_1562 = float(np.sum(af_spec[(af_freqs >= 1450.0) & (af_freqs <= 1680.0)]))
+        if (p_2083 + p_1562) / p_voice_tot > 0.68 and p_2083 > 0.15 * p_voice_tot and p_1562 > 0.15 * p_voice_tot and p_low_guard < 0.08 * p_voice_tot:
+            result.update(mode="eas", detail="EAS / SAME AFSK", confidence=90)
+            return result
+
+    best_sync: Tuple[float, Optional[str], str] = (0.0, None, "")
+    for proto, label, thr, tmpl in _SYNC_TEMPLATES:
+        r = _max_norm_corr(fm_48k_f, tmpl)
+        if r >= thr and r > best_sync[0]:
+            best_sync = (r, proto, label)
+
+    if best_sync[1] is not None:
+        conf = min(99, max(80, int(round(best_sync[0] * 100.0))))
+        result.update(mode=best_sync[1], detail=best_sync[2], confidence=conf)
+        return result
+
+    # Analog FM (NFM 12.5 kHz vs FM 25 kHz) + 39-tone CTCSS PL tone scan
+    raw_fm_scaled = dphi.astype(np.float64) * (nb_fs / (2.0 * np.pi * 3500.0))
+    pl_hz = detect_ctcss_tone(raw_fm_scaled, nb_fs)
+    fm_mode = "fm" if occ_bw_hz > 17_500.0 else "nfm"
+    detail = f"PL {pl_hz:.1f} Hz" if pl_hz else ("FM 25 kHz" if fm_mode == "fm" else "Analog Voice")
+    conf = 94 if pl_hz else 82
+    result.update(mode=fm_mode, detail=detail, ctcss_hz=pl_hz, confidence=conf)
+    return result
+
 
 def pack_discovery_spectrum_binary(
     *,
@@ -2575,17 +2826,27 @@ class DiscoveryThread(threading.Thread):
         listen_cfg: Dict[str, Any],
     ) -> None:
         """Pause wideband sweep, park on listen_cfg['freq_hz'], and stream live demodulated
-        16 kHz PCM16 audio (plus live multimon-ng / dsd-fme decodes) over WebSocket."""
+        16 kHz PCM16 audio (plus live Auto Detect, multimon-ng, and dsd-fme decodes) over WebSocket."""
         freq_hz = int(listen_cfg["freq_hz"])
-        mod = str(listen_cfg.get("modulation") or "nfm").lower()
+        req_mod = str(listen_cfg.get("modulation") or "auto").lower()
+        auto_mode = req_mod == "auto"
         bw_defaults = {
             "nfm": 12500, "fm": 25000, "wfm": 200000, "am": 10000, "usb": 3000, "lsb": 3000, "cw": 2000,
             "pocsag": 12500, "aprs": 12500, "eas": 25000,
             "dmr": 12500, "p25": 12500, "nxdn": 12500, "ysf": 12500, "dstar": 12500, "digital": 12500,
         }
-        bw_hz = int(listen_cfg.get("bandwidth_hz") or bw_defaults.get(mod, 12500))
-        if mod in ("wfm", "usb", "lsb", "cw", "fm", "eas"):
-            bw_hz = bw_defaults.get(mod, bw_hz)
+
+        def _pick_initial_mod() -> str:
+            if not auto_mode:
+                return req_mod
+            if 87_500_000 <= freq_hz <= 108_500_000:
+                return "wfm"
+            if 118_000_000 <= freq_hz <= 137_000_000:
+                return "am"
+            return "nfm"
+
+        active_mod = _pick_initial_mod()
+        bw_hz = int(bw_defaults.get(active_mod, listen_cfg.get("bandwidth_hz") or 12500))
 
         is_sdrplay_l = (self.device_cfg.get("driver") or "").lower() == "sdrplay"
         usable_ratio_l = 0.72 if is_sdrplay_l else 0.70
@@ -2600,37 +2861,42 @@ class DiscoveryThread(threading.Thread):
         self.current_center_hz = center_hz
         sdr.setFrequency(SOAPY_SDR_RX, 0, float(center_hz))
 
-        # Flush 60 ms settling IQ
+        # Flush 50 ms settling IQ
         flush_buf = np.empty(min(32_768, max(8192, int(actual_sr * 0.02))), dtype=np.complex64)
         flushed = 0
-        flush_target = int(actual_sr * 0.06)
+        flush_target = int(actual_sr * 0.05)
         t_fl = time.monotonic()
-        while flushed < flush_target and (time.monotonic() - t_fl) < 0.3 and not self.stop_event.is_set():
+        while flushed < flush_target and (time.monotonic() - t_fl) < 0.25 and not self.stop_event.is_set():
             r = sdr.readStream(rx_stream, [flush_buf], len(flush_buf), timeoutUs=100_000)
             if r.ret > 0:
                 flushed += int(r.ret)
 
-        virtual_ch = {
-            "id": 0,
-            "freq_hz": freq_hz,
-            "label": f"Listen_{freq_hz / 1e6:.4f}",
-            "modulation": mod,
-            "bandwidth_hz": bw_hz,
-            "squelch_open_db": 0.0,
-            "squelch_close_db": 0.0,
-            "hangtime_ms": 1000,
-            "cw_filter": 0,
-        }
-        chz = FFTChannelizer(
-            sample_rate=actual_sr,
-            center_hz=center_hz,
-            channels=[virtual_ch],
-            pre_trigger_ms=0,
-            min_tx_ms=200,
-            device_id=self.device_id,
-        )
-        pipe = chz.pipelines[0]
-        pipe.state = "recording"  # Keep open-squelch CTCSS + digital buffers active
+        def _build_listen_channelizer(m: str) -> Tuple[FFTChannelizer, ChannelPipeline, int]:
+            m_bw = int(bw_defaults.get(m, 12500))
+            v_ch = {
+                "id": 0,
+                "freq_hz": freq_hz,
+                "label": f"Listen_{freq_hz / 1e6:.4f}",
+                "modulation": m,
+                "bandwidth_hz": m_bw,
+                "squelch_open_db": 0.0,
+                "squelch_close_db": 0.0,
+                "hangtime_ms": 1000,
+                "cw_filter": 0,
+            }
+            c = FFTChannelizer(
+                sample_rate=actual_sr,
+                center_hz=center_hz,
+                channels=[v_ch],
+                pre_trigger_ms=0,
+                min_tx_ms=200,
+                device_id=self.device_id,
+            )
+            p = c.pipelines[0]
+            p.state = "recording"  # Keep open-squelch CTCSS + digital buffers active
+            return c, p, m_bw
+
+        chz, pipe, bw_hz = _build_listen_channelizer(active_mod)
 
         if self.event_callback:
             self.event_callback(
@@ -2638,17 +2904,29 @@ class DiscoveryThread(threading.Thread):
                     "type": "discovery_listen_status",
                     "active": True,
                     "freq_hz": freq_hz,
-                    "modulation": mod,
+                    "modulation": req_mod,
                     "bandwidth_hz": bw_hz,
                     "device_id": self.device_id,
                     "device_label": self.device_cfg["label"],
                 }
             )
+            if auto_mode:
+                self.event_callback(
+                    {
+                        "type": "discovery_autodetect",
+                        "freq_hz": freq_hz,
+                        "detected_mode": None,
+                        "detail": "Scanning signal...",
+                        "ctcss_hz": None,
+                        "confidence": 0,
+                    }
+                )
         log.info(
-            "Discovery tuner %d listening live on %.4f MHz (%s, BW %d Hz)",
+            "Discovery tuner %d listening live on %.4f MHz (%s -> %s, BW %d Hz)",
             self.device_id,
             freq_hz / 1e6,
-            mod.upper(),
+            req_mod.upper(),
+            active_mod.upper(),
             bw_hz,
         )
 
@@ -2658,13 +2936,50 @@ class DiscoveryThread(threading.Thread):
         out_accum = np.empty(0, dtype=np.float32)
         chunk_samples = 1600  # 100 ms @ 16 kHz
 
-        is_digital_text = mod in DIGITAL_TEXT_MODES
-        is_digital_voice = mod in DIGITAL_VOICE_MODES
+        is_digital_text = active_mod in DIGITAL_TEXT_MODES
+        is_digital_voice = active_mod in DIGITAL_VOICE_MODES
         decode_busy = threading.Lock()
+        auto_busy = threading.Lock()
+        pending_auto_res: List[Optional[Dict[str, Any]]] = [None]
         last_dv_voice_mono = [0.0]
         last_spec_mono = 0.0
+        last_auto_mono = 0.0
+        last_auto_sig: List[Tuple[Optional[str], Optional[str], Optional[float]]] = [(None, None, None)]
+        auto_locked = False
+        auto_wide_chunks: List[np.ndarray] = []
+        auto_nb_chunks: List[np.ndarray] = []
+        auto_wide_samples = 0
+        auto_nb_samples = 0
+        auto_target_wide = min(int(actual_sr * 0.16), 327_680)
         listen_nf_db = [-100.0]
         listen_snr_db = [0.0]
+        last_reported_pl = [None]
+
+        def _emit_autodetect(det_mode: Optional[str], detail: str, ctcss: Optional[float], conf: int) -> None:
+            sig_key = (det_mode, detail, round(ctcss, 1) if ctcss else None)
+            if sig_key == last_auto_sig[0]:
+                return
+            last_auto_sig[0] = sig_key
+            if self.event_callback:
+                self.event_callback(
+                    {
+                        "type": "discovery_autodetect",
+                        "freq_hz": freq_hz,
+                        "detected_mode": det_mode,
+                        "detail": detail,
+                        "ctcss_hz": round(float(ctcss), 1) if ctcss else None,
+                        "confidence": int(conf),
+                    }
+                )
+
+        def _bg_classify(w_iq: np.ndarray, nb_iq: np.ndarray, nb_fs: float) -> None:
+            try:
+                res = classify_signal_iq(w_iq, float(actual_sr), float(center_hz), nb_iq, nb_fs, float(freq_hz))
+                pending_auto_res[0] = res
+            except Exception as exc:
+                log.debug("Auto-detect classification error: %s", exc)
+            finally:
+                auto_busy.release()
 
         def _emit_pcm_chunk(pcm_f32: np.ndarray, source: str = "analog") -> None:
             if not self.event_callback or pcm_f32.size == 0:
@@ -2674,7 +2989,7 @@ class DiscoveryThread(threading.Thread):
                 {
                     "type": "discovery_audio",
                     "freq_hz": freq_hz,
-                    "modulation": mod,
+                    "modulation": active_mod,
                     "source": source,
                     "sample_rate": AUDIO_RATE,
                     "pcm16_b64": base64.b64encode(pcm16).decode("ascii"),
@@ -2685,25 +3000,29 @@ class DiscoveryThread(threading.Thread):
                 }
             )
 
-        def _bg_decode_text(buf_22k: np.ndarray) -> None:
+        def _bg_decode_text(cur_mod: str, buf_22k: np.ndarray) -> None:
             try:
-                txt, _ = run_multimon_ng(mod, buf_22k)
+                txt, _ = run_multimon_ng(cur_mod, buf_22k)
                 if txt and self.event_callback:
                     self.event_callback(
                         {
                             "type": "discovery_decode",
                             "freq_hz": freq_hz,
-                            "modulation": mod,
+                            "modulation": cur_mod,
                             "text": txt,
                             "timestamp": utc_now_iso(),
                         }
                     )
+                    _emit_autodetect(cur_mod, f"{cur_mod.upper()} Frame Decoded", None, 99)
             finally:
                 decode_busy.release()
 
-        def _bg_decode_voice(buf_48k: np.ndarray) -> None:
+        def _bg_decode_voice(cur_mod: str, cur_bw: int, buf_48k: np.ndarray) -> None:
             try:
-                v16, meta, is_enc, proto, had_sync = run_dsd_fme(mod, buf_48k, bw_hz)
+                v16, meta, is_enc, proto, had_sync = run_dsd_fme(cur_mod, buf_48k, cur_bw)
+                proto_norm = (proto or cur_mod).lower().split()[0]
+                if proto_norm not in ("dmr", "p25", "nxdn", "ysf", "dstar"):
+                    proto_norm = cur_mod if cur_mod in ("dmr", "p25", "nxdn", "ysf", "dstar") else "digital"
                 if v16 is not None and v16.size >= 800:
                     last_dv_voice_mono[0] = time.monotonic()
                     for pos in range(0, v16.size, chunk_samples):
@@ -2715,22 +3034,24 @@ class DiscoveryThread(threading.Thread):
                             {
                                 "type": "discovery_decode",
                                 "freq_hz": freq_hz,
-                                "modulation": mod,
+                                "modulation": cur_mod,
                                 "text": f"[Voice] {meta or proto}",
                                 "timestamp": utc_now_iso(),
                             }
                         )
+                    _emit_autodetect(proto_norm, meta or f"{proto_norm.upper()} Voice", None, 99)
                 elif (is_enc or had_sync) and self.event_callback:
                     msg = f"[Encrypted {proto}] {meta}" if is_enc else f"[{proto} Sync/Data] {meta or 'No voice frames'}"
                     self.event_callback(
                         {
                             "type": "discovery_decode",
                             "freq_hz": freq_hz,
-                            "modulation": mod,
+                            "modulation": cur_mod,
                             "text": msg.strip(),
                             "timestamp": utc_now_iso(),
                         }
                     )
+                    _emit_autodetect(proto_norm, meta or ("Encrypted" if is_enc else "Sync Lock"), None, 98)
             finally:
                 decode_busy.release()
 
@@ -2747,8 +3068,56 @@ class DiscoveryThread(threading.Thread):
                 if y_bb.size == 0:
                     continue
 
-                # Keep live FFT/waterfall updating smoothly (~15 Hz) via 4.1 KB binary frames while listening
+                # Apply any finished Auto-Detect classification and seamlessly switch active demodulator
+                det_res = pending_auto_res[0]
+                if det_res is not None:
+                    pending_auto_res[0] = None
+                    det_mode = det_res.get("mode")
+                    det_conf = int(det_res.get("confidence") or 0)
+                    det_detail = str(det_res.get("detail") or "")
+                    det_ctcss = det_res.get("ctcss_hz")
+                    if det_mode and det_conf >= 75:
+                        auto_locked = True
+                        if auto_mode and det_mode != active_mod:
+                            active_mod = det_mode
+                            chz, pipe, bw_hz = _build_listen_channelizer(active_mod)
+                            is_digital_text = active_mod in DIGITAL_TEXT_MODES
+                            is_digital_voice = active_mod in DIGITAL_VOICE_MODES
+                            out_accum = np.empty(0, dtype=np.float32)
+                            log.info(
+                                "Auto-Detect switched %.4f MHz live decoder -> %s (%s, %d%%)",
+                                freq_hz / 1e6,
+                                active_mod.upper(),
+                                det_detail,
+                                det_conf,
+                            )
+                        _emit_autodetect(det_mode, det_detail, det_ctcss, det_conf)
+
+                # Accumulate ~250 ms IQ slice for Two-Stage Auto-Detect (fast while unlocked, gentle re-check once locked)
                 now_l = time.monotonic()
+                if auto_mode:
+                    check_interval = 2.0 if auto_locked else 0.30
+                    if (now_l - last_auto_mono) >= check_interval:
+                        if auto_wide_samples < auto_target_wide:
+                            auto_wide_chunks.append(iq_slice.copy())
+                            auto_wide_samples += iq_slice.size
+                        if auto_nb_samples < int(chz.fs_ch * 0.25):
+                            auto_nb_chunks.append(y_bb.copy())
+                            auto_nb_samples += y_bb.size
+                        if auto_wide_samples >= min(auto_target_wide, 65536) and auto_nb_samples >= int(chz.fs_ch * 0.20):
+                            if auto_busy.acquire(blocking=False):
+                                w_cat = np.concatenate(auto_wide_chunks) if len(auto_wide_chunks) > 1 else auto_wide_chunks[0]
+                                nb_cat = np.concatenate(auto_nb_chunks) if len(auto_nb_chunks) > 1 else auto_nb_chunks[0]
+                                auto_wide_chunks.clear()
+                                auto_nb_chunks.clear()
+                                auto_wide_samples = 0
+                                auto_nb_samples = 0
+                                last_auto_mono = now_l
+                                threading.Thread(
+                                    target=_bg_classify, args=(w_cat, nb_cat, float(chz.fs_ch)), daemon=True
+                                ).start()
+
+                # Keep live FFT/waterfall updating smoothly (~15 Hz) via 4.1 KB binary frames while listening
                 if (now_l - last_spec_mono) >= 0.065 and self.event_callback:
                     last_spec_mono = now_l
                     try:
@@ -2819,6 +3188,11 @@ class DiscoveryThread(threading.Thread):
                 if audio_16k.size > 0:
                     out_accum = np.concatenate((out_accum, audio_16k)) if out_accum.size else audio_16k
 
+                # Backfill CTCSS PL tone if detected on live NFM/FM stream
+                if pipe.detected_ctcss_hz and pipe.detected_ctcss_hz != last_reported_pl[0] and active_mod in ("nfm", "fm"):
+                    last_reported_pl[0] = pipe.detected_ctcss_hz
+                    _emit_autodetect(active_mod, f"PL {pipe.detected_ctcss_hz:.1f} Hz", pipe.detected_ctcss_hz, 95)
+
                 # Stream 100 ms PCM16 chunks; for digital voice attenuate raw buzz when DSD isn't actively voicing
                 while out_accum.size >= chunk_samples:
                     seg = out_accum[:chunk_samples]
@@ -2836,7 +3210,7 @@ class DiscoveryThread(threading.Thread):
                         buf_22k = np.concatenate(pipe.digital_chunks_22k)
                         pipe.digital_chunks_22k = []
                         if decode_busy.acquire(blocking=False):
-                            threading.Thread(target=_bg_decode_text, args=(buf_22k,), daemon=True).start()
+                            threading.Thread(target=_bg_decode_text, args=(active_mod, buf_22k), daemon=True).start()
 
                 # Trigger background digital voice decode every ~1.2 s
                 if is_digital_voice and pipe.digital_voice_chunks_48k:
@@ -2845,7 +3219,7 @@ class DiscoveryThread(threading.Thread):
                         buf_48k = np.concatenate(pipe.digital_voice_chunks_48k)
                         pipe.digital_voice_chunks_48k = []
                         if decode_busy.acquire(blocking=False):
-                            threading.Thread(target=_bg_decode_voice, args=(buf_48k,), daemon=True).start()
+                            threading.Thread(target=_bg_decode_voice, args=(active_mod, bw_hz, buf_48k), daemon=True).start()
         finally:
             self.listen_changed.clear()
             with self.cfg_lock:
@@ -2856,7 +3230,7 @@ class DiscoveryThread(threading.Thread):
                         "type": "discovery_listen_status",
                         "active": False,
                         "freq_hz": None,
-                        "modulation": mod,
+                        "modulation": req_mod,
                         "bandwidth_hz": bw_hz,
                         "device_id": self.device_id,
                         "device_label": self.device_cfg["label"],

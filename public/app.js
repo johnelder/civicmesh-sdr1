@@ -1877,6 +1877,11 @@ const discView = {
   lastCssW: 0,
   lastGridKey: '',
   lastWfScaleKey: '',
+  // Stabilized Auto-dB scale (EMA + hysteresis deadband -> zero Y-axis bouncing!)
+  smoothNf: null,
+  smoothPeak: null,
+  latchedMinDb: null,
+  latchedMaxDb: null,
   // Live FPS / hop-rate meter
   hopTimes: [],
   hopsPerSec: 0,
@@ -2166,6 +2171,10 @@ function ingestBinarySpectrumFrame(arrayBuf) {
     discView.localMaxHoldU8 = null;
     discView.zoom = 1.0;
     discView.panCenter = 0.5;
+    discView.smoothNf = null;
+    discView.smoothPeak = null;
+    discView.latchedMinDb = null;
+    discView.latchedMaxDb = null;
     clearDiscDpxGrid();
     ensureDiscWfEngine()?.clear();
     discView.dirtyGrid = true;
@@ -2236,6 +2245,10 @@ function pushDiscoverySpectrumFrame(disc) {
 function resetDiscoveryDisplay(resetZoom = true) {
   clearDiscDpxGrid();
   ensureDiscWfEngine()?.clear();
+  discView.smoothNf = null;
+  discView.smoothPeak = null;
+  discView.latchedMinDb = null;
+  discView.latchedMaxDb = null;
   if (resetZoom) {
     discView.zoom = 1.0;
     discView.panCenter = 0.5;
@@ -2275,11 +2288,35 @@ function getDiscViewBounds() {
 }
 
 function computeDiscDbRange(binsU8, maxHoldU8, fracStart, fracEnd, disc) {
-  const nf = disc.noise_floor_db != null && Number.isFinite(Number(disc.noise_floor_db))
+  let instNf = disc.noise_floor_db != null && Number.isFinite(Number(disc.noise_floor_db))
     ? Number(disc.noise_floor_db)
     : -100;
-  let peakDb = nf + 20;
+  let instPeak = instNf + 20;
+
   if (binsU8 && binsU8.length) {
+    // Use full-band 25th-percentile of valid bins (u8 > 25 -> > -117.5 dB) so individual hop fluctuations
+    // don't jerk the noise floor up and down across a wide sweep!
+    const hist256 = new Uint16Array(256);
+    let validCnt = 0;
+    for (let i = 0; i < binsU8.length; i += 2) {
+      const u = binsU8[i];
+      if (u > 25) {
+        hist256[u]++;
+        validCnt++;
+      }
+    }
+    if (validCnt >= 64) {
+      const target = Math.floor(validCnt * 0.25);
+      let acc = 0;
+      for (let u = 26; u < 256; u++) {
+        acc += hist256[u];
+        if (acc >= target) {
+          instNf = -130.0 + u * 0.5;
+          break;
+        }
+      }
+    }
+
     const i0 = Math.max(0, Math.floor(fracStart * binsU8.length));
     const i1 = Math.min(binsU8.length, Math.ceil(fracEnd * binsU8.length));
     let pU8 = 0;
@@ -2287,16 +2324,53 @@ function computeDiscDbRange(binsU8, maxHoldU8, fracStart, fracEnd, disc) {
       if (binsU8[i] > pU8) pU8 = binsU8[i];
       if (maxHoldU8 && maxHoldU8[i] > pU8) pU8 = maxHoldU8[i];
     }
-    if (pU8 > 0) peakDb = Math.min(-2.5, -130.0 + pU8 * 0.5);
+    if (pU8 > 0) instPeak = Math.min(-2.5, -130.0 + pU8 * 0.5);
   }
+
+  // Smooth EMA with fast-attack / slow-release peak + hysteresis deadband -> rock-steady Y-axis!
+  if (discView.smoothNf === null || Math.abs(instNf - discView.smoothNf) > 18) {
+    discView.smoothNf = instNf;
+  } else {
+    discView.smoothNf = discView.smoothNf * 0.94 + instNf * 0.06;
+  }
+  if (discView.smoothPeak === null || Math.abs(instPeak - discView.smoothPeak) > 25) {
+    discView.smoothPeak = instPeak;
+  } else if (instPeak > discView.smoothPeak) {
+    discView.smoothPeak = discView.smoothPeak * 0.78 + instPeak * 0.22;
+  } else {
+    discView.smoothPeak = discView.smoothPeak * 0.992 + instPeak * 0.008;
+  }
+
+  const nf = discView.smoothNf;
+  const peakDb = discView.smoothPeak;
+
   if (!discView.autoRange) {
     return { nf, peakDb, minDb: -115, maxDb: -15, wfMinDb: -108, wfMaxDb: -45 };
   }
-  const minDb = Math.max(-125, Math.floor((nf - 8) / 5) * 5);
-  const maxDb = Math.min(0, Math.ceil(Math.max(nf + 46, peakDb + 8) / 5) * 5);
-  const safeMaxDb = Math.max(minDb + 30, maxDb);
+
+  const targetMin = Math.max(-125, Math.floor((nf - 10) / 10) * 10);
+  const targetMax = Math.min(0, Math.ceil(Math.max(nf + 48, peakDb + 10) / 10) * 10);
+
+  if (discView.latchedMinDb === null) {
+    discView.latchedMinDb = targetMin;
+  } else if (nf < discView.latchedMinDb + 4) {
+    discView.latchedMinDb = targetMin;
+  } else if (nf > discView.latchedMinDb + 18) {
+    discView.latchedMinDb = targetMin;
+  }
+
+  if (discView.latchedMaxDb === null) {
+    discView.latchedMaxDb = Math.max(discView.latchedMinDb + 40, targetMax);
+  } else if (peakDb > discView.latchedMaxDb - 3) {
+    discView.latchedMaxDb = Math.min(0, Math.ceil((peakDb + 10) / 10) * 10);
+  } else if (peakDb < discView.latchedMaxDb - 22 && nf + 44 < discView.latchedMaxDb - 10) {
+    discView.latchedMaxDb = Math.max(discView.latchedMinDb + 40, targetMax);
+  }
+
+  const minDb = discView.latchedMinDb;
+  const safeMaxDb = Math.max(minDb + 40, discView.latchedMaxDb);
   const wfMinDb = nf - 3.5;
-  const wfMaxDb = Math.max(nf + 34, Math.min(safeMaxDb - 2, peakDb + 3));
+  const wfMaxDb = Math.max(nf + 36, Math.min(safeMaxDb - 2, peakDb + 4));
   return { nf, peakDb, minDb, maxDb: safeMaxDb, wfMinDb, wfMaxDb };
 }
 
@@ -2933,8 +3007,8 @@ function initDiscoverySpectrumInteractions() {
     if (freqHz === null) return;
     const stepHz = Number(state.settings.discovery_step_hz || 12500);
     const snappedHz = stepHz > 0 ? Math.round(freqHz / stepHz) * stepHz : Math.round(freqHz);
-    const curSelMod = document.getElementById('disc-listen-mod')?.value || document.getElementById('disc-mod')?.value || 'nfm';
-    const mod = (snappedHz >= 87500000 && snappedHz <= 108500000 && (curSelMod === 'nfm' || curSelMod === 'fm')) ? 'wfm' : curSelMod;
+    const curSelMod = document.getElementById('disc-listen-mod')?.value || 'auto';
+    const mod = (curSelMod !== 'auto' && snappedHz >= 87500000 && snappedHz <= 108500000 && (curSelMod === 'nfm' || curSelMod === 'fm')) ? 'wfm' : curSelMod;
     const bw = mod === 'wfm' ? 200000 : (mod === 'fm' ? 25000 : 12500);
     startDiscoveryListen(snappedHz, mod, bw);
   });
@@ -3033,7 +3107,9 @@ function renderDiscoveryListenBar() {
   const dl = state.discoveryListen || {};
   const active = Boolean(dl.active && dl.freq_hz);
   bar.classList.toggle('hidden', !active);
+  const detBadge = document.getElementById('disc-listen-detected');
   if (!active) {
+    if (detBadge) detBadge.classList.add('hidden');
     discAudio.reset();
     drawDiscoverySpectrum();
     return;
@@ -3045,6 +3121,22 @@ function renderDiscoveryListenBar() {
   const modSel = document.getElementById('disc-listen-mod');
   if (modSel && dl.modulation && modSel.value !== dl.modulation) {
     modSel.value = dl.modulation;
+  }
+  if (detBadge) {
+    if (dl.detected_mode) {
+      const m = String(dl.detected_mode).toUpperCase();
+      const detStr = dl.detected_detail ? ` (${dl.detected_detail})` : (dl.detected_ctcss_hz ? ` · PL ${Number(dl.detected_ctcss_hz).toFixed(1)} Hz` : '');
+      const confStr = dl.detected_confidence ? ` · ${dl.detected_confidence}%` : '';
+      detBadge.className = 'badge badge-blue';
+      detBadge.textContent = `DETECTED: ${m}${detStr}${confStr}`;
+      detBadge.classList.remove('hidden');
+    } else if (dl.modulation === 'auto') {
+      detBadge.className = 'badge badge-amber';
+      detBadge.textContent = dl.detected_detail || 'AUTO-DETECTING...';
+      detBadge.classList.remove('hidden');
+    } else {
+      detBadge.classList.add('hidden');
+    }
   }
   drawDiscoverySpectrum();
 }
@@ -3102,9 +3194,12 @@ function renderDiscoveredSignals() {
   }
 
   const badgeFor = (s) => {
-    if (s.status === 'ignored') return '<span class="badge badge-muted">Hidden</span>';
+    const det = s.detected_mode
+      ? ` <span class="badge badge-blue" title="${esc(s.detected_detail || '')}">${esc(String(s.detected_mode).toUpperCase())}${s.detected_ctcss_hz ? ` · PL ${Number(s.detected_ctcss_hz).toFixed(1)}` : (s.detected_detail && !String(s.detected_detail).toLowerCase().includes('analog') ? ` · ${esc(String(s.detected_detail).slice(0, 22))}` : '')}</span>`
+      : '';
+    if (s.status === 'ignored') return `<span class="badge badge-muted">Hidden</span>${det}`;
     if (s.known_channel_label) return `<span class="badge badge-blue">Known: ${esc(s.known_channel_label)}</span>`;
-    return '<span class="badge badge-amber">New</span>';
+    return `<span class="badge badge-amber">New</span>${det}`;
   };
 
   const listenFreq = state.discoveryListen && state.discoveryListen.active ? Number(state.discoveryListen.freq_hz) : null;
@@ -3155,22 +3250,32 @@ tbody.querySelectorAll('tr[data-sig-id]').forEach((row) => {
   const promoteBtn = row.querySelector('.btn-disc-promote');
   if (promoteBtn) {
     promoteBtn.addEventListener('click', async () => {
+      const isActivelyListening =
+        state.discoveryListen.active && Math.abs(Number(state.discoveryListen.freq_hz) - Number(sig.freq_hz)) <= 2000;
+      const detectedMod =
+        (isActivelyListening && state.discoveryListen.detected_mode) ||
+        sig.detected_mode ||
+        (isActivelyListening && state.discoveryListen.modulation !== 'auto' ? state.discoveryListen.modulation : null) ||
+        document.getElementById('disc-mod').value ||
+        'nfm';
+      const detectedPl = (isActivelyListening && state.discoveryListen.detected_ctcss_hz) || sig.detected_ctcss_hz || null;
+      const bwMap = { wfm: 200000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+      const bwHz = bwMap[detectedMod] || sig.est_bandwidth_hz || 12500;
+      const plHint = detectedPl ? ` · PL ${Number(detectedPl).toFixed(1)} Hz` : '';
       const defaultLabel = `Disc_${(sig.freq_hz / 1e6).toFixed(4)}`;
-      const label = prompt(`Channel label for ${fmtMHz(sig.freq_hz)}:`, defaultLabel);
+      const label = prompt(`Channel label for ${fmtMHz(sig.freq_hz)} [${detectedMod.toUpperCase()}${plHint}]:`, defaultLabel);
       if (label === null) return;
-      const activeMod =
-        state.discoveryListen.active && Math.abs(Number(state.discoveryListen.freq_hz) - Number(sig.freq_hz)) <= 2000
-          ? state.discoveryListen.modulation
-          : (document.getElementById('disc-mod').value || 'nfm');
       try {
         await api(`/api/discovery/signals/${id}/promote`, {
           method: 'POST',
           body: JSON.stringify({
             label: label.trim() || defaultLabel,
-            modulation: activeMod,
+            modulation: detectedMod,
+            bandwidth_hz: bwHz,
+            ctcss_hz: detectedPl,
           }),
         });
-        toast(`Added ${fmtMHz(sig.freq_hz)} (${activeMod.toUpperCase()}) to Channel Manager`);
+        toast(`Added ${fmtMHz(sig.freq_hz)} (${detectedMod.toUpperCase()}${plHint}) to Channel Manager`);
         await Promise.all([loadChannels(), loadDiscoveredSignals()]);
       } catch (err) {
         toast(err.message, true);
@@ -3907,23 +4012,28 @@ document.getElementById('btn-disc-listen-promote').addEventListener('click', asy
   const dl = state.discoveryListen;
   if (!dl.active || !dl.freq_hz) return;
   const sig = state.discoveredSignals.find((x) => Math.abs(Number(x.freq_hz) - Number(dl.freq_hz)) <= 2000);
+  const chosenMod = dl.detected_mode || (dl.modulation && dl.modulation !== 'auto' ? dl.modulation : null) || (sig && sig.detected_mode) || 'nfm';
+  const chosenPl = dl.detected_ctcss_hz || (sig && sig.detected_ctcss_hz) || null;
+  const bwMap = { wfm: 200000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+  const chosenBw = bwMap[chosenMod] || dl.bandwidth_hz || 12500;
+  const plHint = chosenPl ? ` · PL ${Number(chosenPl).toFixed(1)} Hz` : '';
   const defaultLabel = `Disc_${(dl.freq_hz / 1e6).toFixed(4)}`;
-  const label = prompt(`Channel label for ${fmtMHz(dl.freq_hz)}:`, defaultLabel);
+  const label = prompt(`Channel label for ${fmtMHz(dl.freq_hz)} [${chosenMod.toUpperCase()}${plHint}]:`, defaultLabel);
   if (label === null) return;
   try {
     if (sig) {
       await api(`/api/discovery/signals/${sig.id}/promote`, {
         method: 'POST',
-        body: JSON.stringify({ label: label.trim() || defaultLabel, modulation: dl.modulation || 'nfm' }),
+        body: JSON.stringify({ label: label.trim() || defaultLabel, modulation: chosenMod, bandwidth_hz: chosenBw, ctcss_hz: chosenPl }),
       });
     } else {
       await api('/api/channels', {
         method: 'POST',
-        body: JSON.stringify({ freq_hz: dl.freq_hz, label: label.trim() || defaultLabel, modulation: dl.modulation || 'nfm', bandwidth_hz: dl.bandwidth_hz || 12500 }),
+        body: JSON.stringify({ freq_hz: dl.freq_hz, label: label.trim() || defaultLabel, modulation: chosenMod, bandwidth_hz: chosenBw, ctcss_hz: chosenPl }),
       });
       await stopDiscoveryListen();
     }
-    toast(`Added ${fmtMHz(dl.freq_hz)} (${(dl.modulation || 'nfm').toUpperCase()}) to Channel Manager`);
+    toast(`Added ${fmtMHz(dl.freq_hz)} (${chosenMod.toUpperCase()}${plHint}) to Channel Manager`);
     await Promise.all([loadChannels(), loadDiscoveredSignals()]);
   } catch (err) {
     toast(err.message, true);
@@ -4158,6 +4268,17 @@ function connectWS() {
             const srcTag = msg.source === 'dsd-fme' ? ' · DSD Voice' : '';
             metaEl.textContent = `SNR ${Number(msg.snr_db || 0).toFixed(1)} dB · RSSI ${Number(msg.rssi_db || 0).toFixed(1)} dB${pl}${srcTag}`;
           }
+        }
+      } else if (msg.type === 'discovery_autodetect') {
+        if (state.discoveryListen.active && msg.freq_hz && Math.abs(Number(state.discoveryListen.freq_hz) - Number(msg.freq_hz)) <= 12500) {
+          state.discoveryListen = {
+            ...state.discoveryListen,
+            detected_mode: msg.detected_mode || null,
+            detected_detail: msg.detail || null,
+            detected_ctcss_hz: msg.ctcss_hz != null ? Number(msg.ctcss_hz) : state.discoveryListen.detected_ctcss_hz || null,
+            detected_confidence: msg.confidence != null ? Number(msg.confidence) : null,
+          };
+          renderDiscoveryListenBar();
         }
       } else if (msg.type === 'discovery_decode') {
         const wrap = document.getElementById('disc-listen-decode-wrap');

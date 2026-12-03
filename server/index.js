@@ -127,6 +127,26 @@ wss.on('connection', (ws, req) => {
           broadcastUI(msg);
         } else if (msg.type === 'discovery_audio' || msg.type === 'discovery_decode') {
           broadcastUI(msg);
+        } else if (msg.type === 'discovery_autodetect') {
+          if (latestDiscoveryListen.active && msg.freq_hz && Math.abs(latestDiscoveryListen.freq_hz - Number(msg.freq_hz)) <= 12500) {
+            latestDiscoveryListen = {
+              ...latestDiscoveryListen,
+              detected_mode: msg.detected_mode || null,
+              detected_detail: msg.detail || null,
+              detected_ctcss_hz: msg.ctcss_hz != null ? Number(msg.ctcss_hz) : null,
+              detected_confidence: msg.confidence != null ? Number(msg.confidence) : null,
+            };
+          }
+          if (msg.detected_mode && msg.freq_hz) {
+            const changed = db.updateDiscoveredDetection(msg.freq_hz, {
+              detected_mode: msg.detected_mode,
+              detected_detail: msg.detail,
+              detected_ctcss_hz: msg.ctcss_hz,
+              detected_confidence: msg.confidence,
+            });
+            if (changed > 0) broadcastUI({ type: 'discovery_updated' });
+          }
+          broadcastUI(msg);
         } else if (msg.type === 'discovery_listen_status') {
           latestDiscoveryListen = {
             active: Boolean(msg.active),
@@ -621,11 +641,20 @@ app.post('/api/discovery/signals/:id/promote', (req, res) => {
     if (!sig) return res.status(404).json({ error: 'Signal not found' });
     const body = req.body || {};
     const settings = db.getSettings();
+    const rawMod = (body.modulation && body.modulation !== 'auto')
+      ? body.modulation
+      : (sig.detected_mode || settings.discovery_modulation || 'nfm');
+    const defaultBwMap = { wfm: 200000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+    const defaultBw = defaultBwMap[String(rawMod).toLowerCase()] || sig.est_bandwidth_hz || 12500;
+    const ctcssVal = body.ctcss_hz !== undefined && body.ctcss_hz !== '' && body.ctcss_hz !== null
+      ? Number(body.ctcss_hz)
+      : (sig.detected_ctcss_hz ?? null);
     const channel = db.createChannel({
       freq_hz: sig.freq_hz,
       label: (body.label || '').trim() || `Disc_${(sig.freq_hz / 1e6).toFixed(4)}`,
-      modulation: body.modulation || settings.discovery_modulation || 'nfm',
-      bandwidth_hz: Number(body.bandwidth_hz || sig.est_bandwidth_hz || 12500),
+      modulation: rawMod,
+      bandwidth_hz: Number(body.bandwidth_hz || defaultBw),
+      ctcss_hz: ctcssVal,
       squelch_open_db: Number(body.squelch_open_db ?? 10.0),
       squelch_close_db: Number(body.squelch_close_db ?? 6.0),
       hangtime_ms: Number(body.hangtime_ms ?? 1200),

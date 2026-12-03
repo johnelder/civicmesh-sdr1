@@ -87,6 +87,10 @@ CREATE TABLE IF NOT EXISTS discovered_signals (
     device_id INTEGER DEFAULT NULL REFERENCES devices(id) ON DELETE SET NULL,
     status TEXT NOT NULL DEFAULT 'new',
     notes TEXT NOT NULL DEFAULT '',
+    detected_mode TEXT DEFAULT NULL,
+    detected_detail TEXT DEFAULT NULL,
+    detected_ctcss_hz REAL DEFAULT NULL,
+    detected_confidence INTEGER DEFAULT NULL,
     first_seen_at TEXT NOT NULL,
     last_seen_at TEXT NOT NULL
 );
@@ -221,6 +225,19 @@ class CivicMeshDB {
     }
     if (!chCols.has('ctcss_hz')) {
       this.db.exec('ALTER TABLE channels ADD COLUMN ctcss_hz REAL DEFAULT NULL');
+    }
+    const discCols = new Set(this.db.prepare('PRAGMA table_info(discovered_signals)').all().map((c) => c.name));
+    if (!discCols.has('detected_mode')) {
+      this.db.exec('ALTER TABLE discovered_signals ADD COLUMN detected_mode TEXT DEFAULT NULL');
+    }
+    if (!discCols.has('detected_detail')) {
+      this.db.exec('ALTER TABLE discovered_signals ADD COLUMN detected_detail TEXT DEFAULT NULL');
+    }
+    if (!discCols.has('detected_ctcss_hz')) {
+      this.db.exec('ALTER TABLE discovered_signals ADD COLUMN detected_ctcss_hz REAL DEFAULT NULL');
+    }
+    if (!discCols.has('detected_confidence')) {
+      this.db.exec('ALTER TABLE discovered_signals ADD COLUMN detected_confidence INTEGER DEFAULT NULL');
     }
     const insSetting = this.db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
     for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
@@ -617,6 +634,30 @@ class CivicMeshDB {
     return this.db
       .prepare('DELETE FROM discovered_signals WHERE ABS(freq_hz - ?) <= ?')
       .run(f, Math.round(Number(toleranceHz) || 6250)).changes;
+  }
+
+  updateDiscoveredDetection(freqHz, { detected_mode, detected_detail, detected_ctcss_hz, detected_confidence } = {}) {
+    const f = Math.round(Number(freqHz));
+    if (!Number.isFinite(f)) return 0;
+    const mode = detected_mode && VALID_MODULATIONS.includes(String(detected_mode).toLowerCase())
+      ? String(detected_mode).toLowerCase()
+      : null;
+    if (!mode) return 0;
+    const detail = detected_detail ? String(detected_detail).slice(0, 120) : null;
+    const ctcss = normalizeCtcss(detected_ctcss_hz);
+    const conf = Number.isFinite(Number(detected_confidence))
+      ? Math.max(0, Math.min(100, Math.round(Number(detected_confidence))))
+      : null;
+    return this.db
+      .prepare(
+        `UPDATE discovered_signals
+         SET detected_mode = ?,
+             detected_detail = COALESCE(?, detected_detail),
+             detected_ctcss_hz = COALESCE(?, detected_ctcss_hz),
+             detected_confidence = COALESCE(?, detected_confidence)
+         WHERE ABS(freq_hz - ?) <= 12500`
+      )
+      .run(mode, detail, ctcss, conf, f).changes;
   }
 
   getDiscoveredSignal(id) {

@@ -581,21 +581,29 @@
 
       <div class="card">
         <div class="card-header wrap">
-          <h2>Live Sweep FFT, Histogram &amp; Waterfall <span class="badge badge-muted" id="disc-sweep-status">Idle</span></h2>
+          <h2>Live Sweep FFT, Histogram &amp; Waterfall <span class="badge badge-muted"
+              id="disc-sweep-status">Idle</span></h2>
           <div class="disc-spectrum-tools">
+
+            <div class="disc-tool-group">
+              <button type="button" class="btn btn-secondary btn-sm disc-tool-btn active" id="btn-disc-toggle-hist"
+                title="Toggle DPX Persistence Histogram overlay">Histogram</button>
+              <button type="button" class="btn btn-secondary btn-sm disc-tool-btn active" id="btn-disc-toggle-wf"
+                title="Toggle live scrolling Waterfall spectrogram">Waterfall</button>
+              <button type="button" class="btn btn-secondary btn-sm disc-tool-btn active" id="btn-disc-toggle-auto"
+                title="Auto-scale dB range around noise floor">Auto dB</button>
+            </div>
+            <div class="disc-tool-group">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-disc-zoom-out"
+                title="Zoom out spectrum">−</button>
+              <span class="mono small muted" id="disc-zoom-lbl" style="min-width:34px;text-align:center">1.0×</span>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-disc-zoom-in"
+                title="Zoom in spectrum">+</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-disc-reset-hold"
+                title="Reset Max-Hold, Histogram, Waterfall &amp; Zoom">Reset</button>
+            </div>
             <span class="muted small mono" id="disc-sweep-meta">Assign a tuner to Discovery role and click Start
               Sweep.</span>
-            <div class="disc-tool-group">
-              <button type="button" class="btn btn-secondary btn-sm disc-tool-btn active" id="btn-disc-toggle-hist" title="Toggle DPX Persistence Histogram overlay">Histogram</button>
-              <button type="button" class="btn btn-secondary btn-sm disc-tool-btn active" id="btn-disc-toggle-wf" title="Toggle live scrolling Waterfall spectrogram">Waterfall</button>
-              <button type="button" class="btn btn-secondary btn-sm disc-tool-btn active" id="btn-disc-toggle-auto" title="Auto-scale dB range around noise floor">Auto dB</button>
-            </div>
-            <div class="disc-tool-group">
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-disc-zoom-out" title="Zoom out spectrum">−</button>
-              <span class="mono small muted" id="disc-zoom-lbl" style="min-width:34px;text-align:center">1.0×</span>
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-disc-zoom-in" title="Zoom in spectrum">+</button>
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-disc-reset-hold" title="Reset Max-Hold, Histogram, Waterfall &amp; Zoom">Reset</button>
-            </div>
           </div>
         </div>
         <div class="spectrum-wrap">
@@ -628,6 +636,7 @@
               <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
                 <strong class="mono" id="disc-listen-freq">—</strong>
                 <span class="badge badge-green" id="disc-listen-state">LIVE MONITOR</span>
+                <span class="badge badge-amber hidden" id="disc-listen-detected"></span>
                 <span class="muted small mono" id="disc-listen-meta">Waiting for audio...</span>
               </div>
               <div class="muted small" id="disc-listen-dev">Sweep paused while listening</div>
@@ -637,6 +646,7 @@
             <label class="disc-listen-inline">
               <span class="small muted">Decoder</span>
               <select id="disc-listen-mod">
+                <option value="auto" selected>Auto Detect (Smart ID)</option>
                 <option value="nfm">NFM (12.5 kHz)</option>
                 <option value="fm">FM (25 kHz)</option>
                 <option value="wfm">WFM (Broadcast FM 200 kHz)</option>
