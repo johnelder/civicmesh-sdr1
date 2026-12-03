@@ -74,6 +74,7 @@ DSD_FME_BIN = shutil.which("dsd-fme") or (
     "/usr/local/bin/dsd-fme" if os.path.exists("/usr/local/bin/dsd-fme") else None
 )
 DIGITAL_TEXT_MODES = {"pocsag", "aprs", "eas", "cw"}
+FSK_DATA_MODES = {"pocsag", "aprs", "eas"}
 DIGITAL_VOICE_MODES = {"dmr", "p25", "nxdn", "ysf", "dstar", "digital"}
 ANALOG_VOICE_MODES = {"nfm", "fm", "am", "usb", "lsb"}
 ANALOG_VOICE_FFMPEG_AF = (
@@ -83,6 +84,20 @@ ANALOG_VOICE_FFMPEG_AF = (
     "compand=attacks=0.01:decays=0.15:points=-80/-80|-38/-52|-28/-28|0/0:gain=0,"
     "afade=t=in:ss=0:d=0.06"
 )
+DIGITAL_VOICE_FFMPEG_AF = "highpass=f=280,lowpass=f=3200,afade=t=in:ss=0:d=0.05"
+
+
+def resolve_gate_policy(modulation: str) -> str:
+    """Map channel modulation to one of four RF gate policies:
+    'analog_voice', 'cw', 'fsk_data', or 'digital_voice'."""
+    m = (modulation or "nfm").lower()
+    if m in DIGITAL_VOICE_MODES:
+        return "digital_voice"
+    if m == "cw":
+        return "cw"
+    if m in FSK_DATA_MODES:
+        return "fsk_data"
+    return "analog_voice"
 
 # 38 Standard EIA CTCSS / PL Tones (Hz)
 CTCSS_TONES = np.array(
@@ -565,6 +580,43 @@ def attenuate_static_bursts(audio_16k: np.ndarray, sample_rate: int = AUDIO_RATE
     return np.clip(cleaned, -0.98, 0.98).astype(np.float32)
 
 
+def chunk_has_voice_energy(audio_16k: np.ndarray, sample_rate: int = AUDIO_RATE) -> bool:
+    """Fast speech-energy gate for STAGING: returns True when the chunk contains
+    genuine voice/tonal modulation in the 300-2500 Hz band rather than an unmodulated
+    dead carrier (silent quieting) or flat unsquelched white/FM hiss."""
+    if audio_16k.size < 128:
+        return False
+    x = audio_16k.astype(np.float64, copy=False)
+    rms = float(np.sqrt(np.mean(x * x) + 1e-12))
+    # Reject unmodulated dead carrier / silent quieting
+    if rms < 0.018:
+        return False
+
+    n_fft = min(512, x.size)
+    seg = x[:n_fft] * np.hanning(n_fft)
+    spec = np.abs(np.fft.rfft(seg)) ** 2
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / sample_rate)
+
+    voice_mask = (freqs >= 300.0) & (freqs <= 2500.0)
+    hiss_mask = (freqs >= 2500.0) & (freqs <= 4500.0)
+    band_mask = (freqs >= 300.0) & (freqs <= 3400.0)
+
+    e_voice = float(np.sum(spec[voice_mask])) + 1e-15
+    e_hiss = float(np.sum(spec[hiss_mask]))
+    hiss_ratio = e_hiss / e_voice
+
+    band_psd = spec[band_mask] + 1e-15
+    flatness = float(np.exp(np.mean(np.log(band_psd))) / (np.mean(band_psd) + 1e-15))
+
+    # Reject pure unsquelched FM white/triangular hiss
+    if flatness >= 0.42 or hiss_ratio >= 0.58:
+        return False
+
+    # Require meaningful voice-band RMS
+    voice_rms = math.sqrt(e_voice / max(1, int(np.sum(voice_mask)))) / (0.5 * n_fft + 1e-9)
+    return voice_rms >= 0.008
+
+
 def detect_cw_burst(audio_16k: np.ndarray, sample_rate: int = AUDIO_RATE) -> Tuple[bool, Dict[str, float]]:
     """
     Detect pure Morse / CW identifier tone bursts (e.g., WQHK56 at 700-1000 Hz)
@@ -669,6 +721,7 @@ class ChannelPipeline:
         self.freq_hz = int(channel["freq_hz"])
         self.label = str(channel["label"])
         self.modulation = (channel.get("modulation") or "nfm").lower()
+        self.gate_policy = resolve_gate_policy(self.modulation)
         self.bandwidth_hz = int(channel.get("bandwidth_hz") or 12500)
         self.squelch_open_db = float(channel.get("squelch_open_db") or 10.0)
         self.squelch_close_db = float(channel.get("squelch_close_db") or 6.0)
@@ -770,13 +823,23 @@ class ChannelPipeline:
         self.cal_end_mono: float = 0.0
         self.cal_samples: List[float] = []
 
-        self.squelch_open = False
+        # Three-state squelch / staging / recording machine: "idle" -> "staging" -> "recording"
+        self.state: str = "idle"
+        self.staging_chunks: List[np.ndarray] = []
+        self.staging_samples: int = 0
+        self.staging_elapsed_ms: float = 0.0
+        self.active_speech_ms: float = 0.0
         self.recording_chunks: List[np.ndarray] = []
-        self.recorded_samples = 0
-        self.hang_elapsed_ms = 0.0
+        self.recorded_samples: int = 0
+        self.hang_elapsed_ms: float = 0.0
         self.tx_started_utc: Optional[datetime] = None
         self.tx_peak_snr_db: float = 0.0
         self.tx_noise_floor_db: float = -100.0
+
+    @property
+    def squelch_open(self) -> bool:
+        """True whenever squelch is broken (STAGING or RECORDING)."""
+        return self.state != "idle"
 
     def effective_thresholds(self) -> Tuple[float, float]:
         eff_open = max(1.0, self.squelch_open_db + self.global_offset_db)
@@ -998,12 +1061,38 @@ class ChannelPipeline:
 
         completed_clip: Optional[Dict[str, Any]] = None
         eff_open_db, eff_close_db = self.effective_thresholds()
+        policy = self.gate_policy
 
-        if not self.squelch_open:
+        # Mode-aware gate policy parameters:
+        # - analog_voice: full 300-2500 Hz speech-vs-hiss energy gate + full min_tx_sec staging buffer
+        # - cw: 300-2500 Hz tone-vs-hiss check, shorter <=0.8s staging for short callsigns, >=1.2s hangtime
+        # - fsk_data (APRS/POCSAG/EAS): skip min-duration staging; trigger straight from squelch for short packets
+        # - digital_voice (DMR/P25/NXDN/YSF/D-STAR): never run raw discriminator through analog speech gate;
+        #   trigger straight from squelch and let dsd-fme gate on frame sync / NAC / Color Code lock
+        if policy == "analog_voice":
+            use_staging = True
+            use_speech_gate = True
+            stage_target_ms = self.min_tx_sec * 1000.0
+            effective_hang_ms = float(self.hangtime_ms)
+        elif policy == "cw":
+            use_staging = True
+            use_speech_gate = True
+            stage_target_ms = min(self.min_tx_sec * 1000.0, 800.0)
+            effective_hang_ms = float(max(self.hangtime_ms, 1200))
+        else:  # "fsk_data" or "digital_voice"
+            use_staging = False
+            use_speech_gate = False
+            stage_target_ms = 0.0
+            effective_hang_ms = float(self.hangtime_ms)
+
+        max_staging_ms = max(4500.0, stage_target_ms * 3.0)
+
+        if self.state == "idle":
             if self.snr_db >= eff_open_db:
-                # Open squelch and demodulate 500 ms pre-trigger IQ buffer + current IQ seamlessly!
-                self.squelch_open = True
+                self.state = "staging" if use_staging else "recording"
                 self.hang_elapsed_ms = 0.0
+                self.staging_elapsed_ms = 0.0
+                self.active_speech_ms = 0.0
                 self._reset_demod_state()
                 pre_iq = self._read_pre_iq()
                 pre_sec = pre_iq.size / self.fs_ch
@@ -1014,11 +1103,51 @@ class ChannelPipeline:
                 if combined_iq.size > 0:
                     self.prev_iq = combined_iq[0]
                 audio_16k = self._demodulate(combined_iq)
-                self.recording_chunks = [audio_16k]
-                self.recorded_samples = audio_16k.size
+
+                if not use_staging:
+                    # fsk_data & digital_voice: commit directly to RECORDING (decoder handles sync/preamble)
+                    self.recording_chunks = [audio_16k]
+                    self.recorded_samples = audio_16k.size
+                else:
+                    self.staging_chunks = [audio_16k]
+                    self.staging_samples = audio_16k.size
+                    self.staging_elapsed_ms = block_ms
+
+                    # Evaluate speech/tone energy on the live trigger chunk (not pre-roll noise)
+                    live_n = max(1, int(round(block_ms * AUDIO_RATE / 1000.0)))
+                    live_audio = audio_16k[-live_n:] if audio_16k.size >= live_n else audio_16k
+                    if (not use_speech_gate) or chunk_has_voice_energy(live_audio, AUDIO_RATE):
+                        self.active_speech_ms += block_ms
+
+                    if self.active_speech_ms >= stage_target_ms:
+                        self._promote_staging_to_recording()
             else:
                 self._push_pre_iq(iq)
-        else:
+
+        elif self.state == "staging":
+            audio_16k = self._demodulate(iq)
+            self._push_pre_iq(iq)
+            self.staging_chunks.append(audio_16k)
+            self.staging_samples += audio_16k.size
+            self.staging_elapsed_ms += block_ms
+            if self.snr_db > self.tx_peak_snr_db:
+                self.tx_peak_snr_db = self.snr_db
+
+            if self.snr_db >= eff_close_db:
+                self.hang_elapsed_ms = 0.0
+                if (not use_speech_gate) or chunk_has_voice_energy(audio_16k, AUDIO_RATE):
+                    self.active_speech_ms += block_ms
+            else:
+                self.hang_elapsed_ms += block_ms
+
+            # CW inter-character spaces need longer bridge during staging than voice kerchunks
+            stage_drop_hang_ms = min(effective_hang_ms, 800.0 if policy == "cw" else 350.0)
+            if self.active_speech_ms >= stage_target_ms:
+                self._promote_staging_to_recording()
+            elif self.hang_elapsed_ms >= stage_drop_hang_ms or self.staging_elapsed_ms >= max_staging_ms:
+                self._discard_staging()
+
+        else:  # self.state == "recording"
             audio_16k = self._demodulate(iq)
             self._push_pre_iq(iq)
             self.recording_chunks.append(audio_16k)
@@ -1032,18 +1161,43 @@ class ChannelPipeline:
                 self.hang_elapsed_ms += block_ms
 
             dur_sec = self.recorded_samples / AUDIO_RATE
-            if self.hang_elapsed_ms >= self.hangtime_ms or dur_sec >= self.max_tx_sec:
+            if self.hang_elapsed_ms >= effective_hang_ms or dur_sec >= self.max_tx_sec:
                 completed_clip = self._finalize_clip()
 
         return completed_clip
 
+    def _promote_staging_to_recording(self) -> None:
+        self.state = "recording"
+        self.recording_chunks = self.staging_chunks
+        self.recorded_samples = self.staging_samples
+        self.staging_chunks = []
+        self.staging_samples = 0
+
+    def _discard_staging(self) -> None:
+        self.state = "idle"
+        self.staging_chunks = []
+        self.staging_samples = 0
+        self.staging_elapsed_ms = 0.0
+        self.active_speech_ms = 0.0
+        self.hang_elapsed_ms = 0.0
+        self.tx_ctcss_votes = []
+        self.detected_ctcss_hz = None
+        self.digital_chunks_22k = []
+        self.digital_voice_chunks_48k = []
+
     def flush_active_clip(self) -> Optional[Dict[str, Any]]:
-        if self.squelch_open and self.recorded_samples > 0:
+        if self.state == "recording" and self.recorded_samples > 0:
             return self._finalize_clip()
+        if self.state == "staging":
+            self._discard_staging()
         return None
 
     def _finalize_clip(self) -> Optional[Dict[str, Any]]:
-        self.squelch_open = False
+        self.state = "idle"
+        self.staging_chunks = []
+        self.staging_samples = 0
+        self.staging_elapsed_ms = 0.0
+        self.active_speech_ms = 0.0
         if not self.recording_chunks:
             return None
 
@@ -1096,7 +1250,16 @@ class ChannelPipeline:
                 raw_48k = raw_48k[:-trim_48k]
 
         duration_sec = full_audio.size / AUDIO_RATE
-        if duration_sec < self.min_tx_sec:
+        # Mode-aware minimum clip floor so short APRS/POCSAG packets, CW callsigns, and digital frames are never dropped
+        if self.gate_policy == "fsk_data":
+            min_clip_sec = 0.20
+        elif self.gate_policy == "digital_voice":
+            min_clip_sec = 0.25
+        elif self.gate_policy == "cw":
+            min_clip_sec = min(self.min_tx_sec, 0.70)
+        else:
+            min_clip_sec = self.min_tx_sec
+        if duration_sec < min_clip_sec:
             return None
 
         # Normalize peak gently to -1 dBFS if signal is weak
@@ -1149,8 +1312,11 @@ class ChannelPipeline:
             "cal_remaining_sec": cal_rem,
             "ctcss_hz": self.ctcss_hz,
             "detected_ctcss_hz": self.detected_ctcss_hz,
-            "squelch_open": self.squelch_open,
-            "recording": self.squelch_open,
+            "gate_policy": self.gate_policy,
+            "squelch_state": self.state,
+            "staging": self.state == "staging",
+            "squelch_open": self.state == "recording",
+            "recording": self.state == "recording",
         }
 
 
@@ -1433,6 +1599,9 @@ class AudioClipWriter(threading.Thread):
             ]
             if is_analog_voice:
                 ff_cmd.extend(["-af", ANALOG_VOICE_FFMPEG_AF])
+            elif is_digital_voice and dv_voice_decoded:
+                # Apply gentle voice polish ONLY AFTER dsd-fme vocoder outputs clear PCM speech
+                ff_cmd.extend(["-af", DIGITAL_VOICE_FFMPEG_AF])
             ff_cmd.extend([
                 "-ac",
                 "1",
@@ -1935,31 +2104,59 @@ class TunerThread(threading.Thread):
             chunk_len = (chunk_len // 1024) * 1024
             iq_queue: queue.Queue = queue.Queue(maxsize=24)
             retune_req = threading.Event()
+            retune_done = threading.Event()
             retune_target = [cur_win.center_hz]
+            post_retune_flush_samples = int(actual_sr * 0.08)  # 80 ms PLL/AGC settling flush
+
+            def _drain_iq_queue() -> None:
+                while True:
+                    try:
+                        iq_queue.get_nowait()
+                    except queue.Empty:
+                        break
+
+            def _flush_settling_samples(buf: np.ndarray) -> None:
+                flushed = 0
+                deadline = time.monotonic() + 0.35
+                read_sz = min(32_768, chunk_len)
+                while flushed < post_retune_flush_samples and time.monotonic() < deadline and not self.stop_event.is_set():
+                    res = sdr.readStream(rx_stream, [buf], read_sz, timeoutUs=100_000)
+                    if res.ret > 0:
+                        flushed += int(res.ret)
 
             def _usb_reader():
                 local_buf = np.empty(chunk_len, dtype=np.complex64)
                 ovf_code = getattr(SoapySDR, "SOAPY_SDR_OVERFLOW", -4)
                 to_code = getattr(SoapySDR, "SOAPY_SDR_TIMEOUT", -1)
+                # Flush initial 80 ms startup transient before feeding channelizers
+                try:
+                    _flush_settling_samples(local_buf)
+                except Exception:
+                    pass
                 last_rx_mono = time.monotonic()
                 last_ret = 0
                 while not self.stop_event.is_set():
                     if retune_req.is_set():
                         try:
+                            _drain_iq_queue()
                             sdr.setFrequency(SOAPY_SDR_RX, 0, float(retune_target[0]))
-                            # Discard 1 brief settling read
-                            sdr.readStream(rx_stream, [local_buf], min(16_384, chunk_len), timeoutUs=100_000)
+                            _flush_settling_samples(local_buf)
+                            _drain_iq_queue()
+                            last_rx_mono = time.monotonic()
                         except Exception as exc:
                             log.warning("Device %d retune error: %s", self.device_id, exc)
-                        retune_req.clear()
+                        finally:
+                            retune_req.clear()
+                            retune_done.set()
                     sr_res = sdr.readStream(rx_stream, [local_buf], chunk_len, timeoutUs=500_000)
                     last_ret = int(sr_res.ret)
                     if sr_res.ret > 0:
                         last_rx_mono = time.monotonic()
-                        try:
-                            iq_queue.put_nowait(local_buf[: sr_res.ret].copy())
-                        except queue.Full:
-                            self.overflow_count += 1
+                        if not retune_req.is_set():
+                            try:
+                                iq_queue.put_nowait(local_buf[: sr_res.ret].copy())
+                            except queue.Full:
+                                self.overflow_count += 1
                     else:
                         if sr_res.ret == ovf_code:
                             self.overflow_count += 1
@@ -1998,16 +2195,21 @@ class TunerThread(threading.Thread):
                     with self.telemetry_lock:
                         self.latest_channels_telemetry = chz.get_telemetry()
 
-                    # Window-scan hopping only when multiple windows exist AND no channel is actively open
+                    # Window-scan hopping only when multiple windows exist AND no channel is staging/recording
                     if len(self.plan.windows) > 1:
                         any_open = any(p.squelch_open for p in chz.pipelines.values())
                         if not any_open and (time.monotonic() - window_started) >= self.dwell_sec:
-                            win_idx = (win_idx + 1) % len(self.plan.windows)
-                            cur_win = self.plan.windows[win_idx]
+                            next_idx = (win_idx + 1) % len(self.plan.windows)
+                            cur_win = self.plan.windows[next_idx]
                             retune_target[0] = cur_win.center_hz
+                            retune_done.clear()
+                            retune_req.set()
+                            # Synchronously wait for retune + 80 ms IQ flush so Window A samples never bleed into Window B!
+                            retune_done.wait(timeout=1.5)
+                            win_idx = next_idx
                             self.current_center_hz = cur_win.center_hz
                             self.current_window_idx = win_idx
-                            retune_req.set()
+                            channelizers[win_idx].overlap_tail[:] = 0
                             window_started = time.monotonic()
             finally:
                 self.stop_event.set()

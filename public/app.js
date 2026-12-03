@@ -584,6 +584,7 @@ function renderSignalBar() {
     const live = liveById.get(chId);
     const isMonitoring = Boolean(live);
     const isOpen = Boolean(live && live.squelch_open);
+    const isStaging = Boolean(live && live.staging && !isOpen);
 
     const snr = live ? Number(live.snr_db || 0) : null;
     const nf = live ? Number(live.noise_floor_db) : null;
@@ -719,12 +720,14 @@ function renderSignalBar() {
 
     const statusText = card.querySelector('.sig-status-text');
     const freqText = fmtMHz(ch.freq_hz);
-    const wantStatus = `${isOpen ? 'REC|' : ''}${freqText}`;
+    const wantStatus = `${isOpen ? 'REC|' : isStaging ? 'STG|' : ''}${freqText}`;
     if (statusText.dataset.state !== wantStatus) {
       statusText.dataset.state = wantStatus;
       statusText.innerHTML = isOpen
         ? `<span class="sig-freq">${freqText}</span> <span class="badge badge-green">REC</span>`
-        : `<span class="sig-freq">${freqText}</span>`;
+        : isStaging
+          ? `<span class="sig-freq">${freqText}</span> <span class="badge badge-amber" title="Staging — waiting for minimum voice duration">STG</span>`
+          : `<span class="sig-freq">${freqText}</span>`;
     }
 
     const tunerName = resolveTunerName(ch, live);
@@ -1021,6 +1024,7 @@ function renderSigZoomModal(liveById, resolveTunerName) {
 
   const badges = [];
   if (isOpen) badges.push('<span class="badge badge-green">REC</span>');
+  else if (live && live.staging) badges.push('<span class="badge badge-amber">STAGING</span>');
   else if (isMonitoring) badges.push('<span class="badge badge-muted">MONITORING</span>');
   else badges.push('<span class="badge badge-muted">SCANNING</span>');
   if (ch.group_name) {
