@@ -6,6 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>CivicMesh SDR Control Plane</title>
   <link rel="stylesheet" href="/styles.css" />
+  <script src="/theme-switcher.js" defer></script>
 </head>
 
 <body>
@@ -36,6 +37,8 @@
     <button class="tab" data-tab="channels">Channel Manager</button>
     <button class="tab" data-tab="discovery">Signal Discovery <span class="badge badge-blue hidden"
         id="tab-disc-badge">LIVE</span></button>
+    <button class="tab" data-tab="scheduler">Scheduler <span class="badge badge-green hidden"
+        id="tab-sched-badge">REC</span></button>
     <button class="tab" data-tab="settings">Whisper &amp; DSP Settings</button>
   </nav>
 
@@ -49,7 +52,9 @@
             <div class="muted small" id="active-window-summary">Waiting for DSP telemetry...</div>
             <div class="seg-toggle" id="sig-view-toggle" role="group" aria-label="Signal meter view">
               <button type="button" class="seg-btn active" data-view="bar">Bar</button>
-              <button type="button" class="seg-btn" data-view="graph">30s Graph</button>
+              <button type="button" class="seg-btn" data-view="30s">30s</button>
+              <button type="button" class="seg-btn" data-view="60s">60s</button>
+              <button type="button" class="seg-btn" data-view="5m">5m</button>
             </div>
           </div>
         </div>
@@ -221,13 +226,15 @@
           <table>
             <thead>
               <tr id="ch-thead-row">
-                <th style="width:32px"><input type="checkbox" id="select-all-ch" title="Select all visible channels" /></th>
+                <th style="width:32px"><input type="checkbox" id="select-all-ch" title="Select all visible channels" />
+                </th>
                 <th class="sortable" data-sort="enabled">Enabled <span class="sort-ind"></span></th>
                 <th class="sortable" data-sort="freq_hz">Frequency <span class="sort-ind"></span></th>
                 <th class="sortable" data-sort="label">Label <span class="sort-ind"></span></th>
                 <th class="sortable" data-sort="group_name">Group <span class="sort-ind"></span></th>
                 <th class="sortable" data-sort="modulation">Mod / BW <span class="sort-ind"></span></th>
-                <th class="sortable" data-sort="squelch_open_db">Squelch (Open/Close) <span class="sort-ind"></span></th>
+                <th class="sortable" data-sort="squelch_open_db">Squelch (Open/Close) <span class="sort-ind"></span>
+                </th>
                 <th class="sortable" data-sort="hangtime_ms">Hangtime <span class="sort-ind"></span></th>
                 <th class="sortable" data-sort="cw_filter">CW Filter <span class="sort-ind"></span></th>
                 <th>Actions</th>
@@ -246,7 +253,11 @@
             <button class="btn btn-secondary btn-sm" id="btn-import-ch-close" type="button">Close</button>
           </div>
           <p class="muted small" style="margin-bottom:12px">
-            Supports CSV exported from CivicMesh or any custom CSV with <code>freq_mhz</code> (or <code>freq_hz</code>) and <code>label</code> columns. Optional columns: <code>group_name</code> (or <code>group</code>), <code>modulation</code>, <code>bandwidth_hz</code>, <code>squelch_open_db</code>, <code>squelch_close_db</code>, <code>hangtime_ms</code>, <code>enabled</code>, <code>cw_filter</code>, <code>preferred_device_id</code>, <code>whisper_prompt</code>.
+            Supports CSV exported from CivicMesh or any custom CSV with <code>freq_mhz</code> (or <code>freq_hz</code>)
+            and <code>label</code> columns. Optional columns: <code>group_name</code> (or <code>group</code>),
+            <code>modulation</code>, <code>bandwidth_hz</code>, <code>squelch_open_db</code>,
+            <code>squelch_close_db</code>, <code>hangtime_ms</code>, <code>enabled</code>, <code>cw_filter</code>,
+            <code>preferred_device_id</code>, <code>whisper_prompt</code>.
           </p>
           <form id="import-ch-form" class="form-grid">
             <label class="full-span">
@@ -262,7 +273,8 @@
             </label>
             <label class="full-span">
               Or Paste CSV Data
-              <textarea id="import-ch-text" rows="6" placeholder="freq_mhz,label,modulation,bandwidth_hz,squelch_open_db,squelch_close_db,whisper_prompt"></textarea>
+              <textarea id="import-ch-text" rows="6"
+                placeholder="freq_mhz,label,modulation,bandwidth_hz,squelch_open_db,squelch_close_db,whisper_prompt"></textarea>
             </label>
             <div class="form-actions full-span">
               <button type="button" class="btn btn-secondary" id="btn-import-ch-cancel">Cancel</button>
@@ -344,7 +356,8 @@
                 <input type="checkbox" id="bulk-apply-group" />
                 <span>Group</span>
               </span>
-              <input type="text" id="bulk-group" list="ch-group-list" placeholder="Leave blank when checked to clear group" disabled />
+              <input type="text" id="bulk-group" list="ch-group-list"
+                placeholder="Leave blank when checked to clear group" disabled />
             </label>
             <label class="full-span">
               <span class="bulk-field-head">
@@ -504,7 +517,111 @@
       </div>
     </section>
 
-    <!-- TAB 5: SETTINGS -->
+    <!-- TAB 5: RECORDING SCHEDULER -->
+    <section class="tab-panel" id="tab-scheduler">
+      <div class="card">
+        <div class="card-header wrap">
+          <div>
+            <h2 id="sched-form-title">Schedule Dedicated Recording</h2>
+            <p class="muted small">At the scheduled local time, the selected SDR is taken over to continuously record a
+              preset channel, then automatically released back to standard operation after the duration or dead-air
+              timeout.</p>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <span class="badge badge-muted mono" id="sched-local-clock">Local Time: --:--:--</span>
+            <button class="btn btn-secondary btn-sm hidden" id="btn-sched-cancel-edit" type="button">Cancel
+              Edit</button>
+          </div>
+        </div>
+
+        <form id="sched-form" class="form-grid">
+          <input type="hidden" id="sched-id" />
+          <label>
+            Schedule Name
+            <input type="text" id="sched-name" placeholder="e.g. Sunday ARES Net" />
+          </label>
+          <label>
+            SDR Device to Take Over
+            <select id="sched-device" required></select>
+          </label>
+          <label>
+            Preset Channel
+            <select id="sched-channel" required></select>
+          </label>
+          <label>
+            Start Date &amp; Time (Local Time)
+            <input type="datetime-local" id="sched-start-local" required />
+          </label>
+          <label>
+            Quick Local Start Offset
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <button type="button" class="preset-chip sched-quick-time" data-mins="1">+1 min</button>
+              <button type="button" class="preset-chip sched-quick-time" data-mins="5">+5 min</button>
+              <button type="button" class="preset-chip sched-quick-time" data-mins="15">+15 min</button>
+              <button type="button" class="preset-chip sched-quick-time" data-mins="60">+1 hr</button>
+            </div>
+          </label>
+          <label>
+            Max Duration (minutes)
+            <input type="number" id="sched-duration-min" value="30" min="0.2" max="1440" step="0.1" required />
+          </label>
+          <label>
+            Stop on Dead Air (seconds, 0 = off)
+            <input type="number" id="sched-dead-air" value="60" min="0" max="7200" step="5" />
+          </label>
+          <label>
+            Recurrence
+            <select id="sched-recurrence">
+              <option value="once">Once</option>
+              <option value="daily">Daily</option>
+              <option value="weekly">Weekly</option>
+            </select>
+          </label>
+          <label class="checkbox-field">
+            <input type="checkbox" id="sched-transcribe" checked />
+            <span>Transcribe with Whisper when finished</span>
+          </label>
+          <label class="checkbox-field">
+            <input type="checkbox" id="sched-enabled" checked />
+            <span>Schedule Enabled</span>
+          </label>
+          <div class="form-actions full-span">
+            <button type="submit" class="btn btn-primary" id="btn-sched-save">Save Schedule</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="card">
+        <div class="card-header wrap">
+          <h2>Scheduled Recordings (<span id="sched-count">0</span>)</h2>
+          <span class="muted small">All times shown in your browser's local timezone.</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Enabled</th>
+                <th>Name</th>
+                <th>SDR Device</th>
+                <th>Preset Channel</th>
+                <th>Start Time (Local)</th>
+                <th>Max Dur / Dead Air</th>
+                <th>Repeat</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="sched-tbody">
+              <tr>
+                <td colspan="9" class="empty-state">No scheduled recordings yet. Create one above.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 6: SETTINGS -->
     <section class="tab-panel" id="tab-settings">
       <div class="card">
         <div class="card-header">

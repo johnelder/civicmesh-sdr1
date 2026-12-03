@@ -102,6 +102,28 @@ CREATE TABLE IF NOT EXISTS discovered_signals (
 CREATE INDEX IF NOT EXISTS idx_discovered_last_seen ON discovered_signals(last_seen_at DESC);
 CREATE INDEX IF NOT EXISTS idx_discovered_status ON discovered_signals(status);
 
+CREATE TABLE IF NOT EXISTS scheduled_recordings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL DEFAULT '',
+    device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    start_at TEXT NOT NULL,
+    duration_sec INTEGER NOT NULL DEFAULT 1800,
+    dead_air_sec INTEGER NOT NULL DEFAULT 0,
+    recurrence TEXT NOT NULL DEFAULT 'once',
+    transcribe INTEGER NOT NULL DEFAULT 1,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'scheduled',
+    last_run_at TEXT DEFAULT NULL,
+    last_filename TEXT DEFAULT NULL,
+    last_error TEXT DEFAULT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sched_start ON scheduled_recordings(start_at ASC);
+CREATE INDEX IF NOT EXISTS idx_sched_status ON scheduled_recordings(status);
+
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -480,3 +502,90 @@ class DBClient:
                 "SELECT freq_hz FROM discovered_signals WHERE status = 'ignored'"
             ).fetchall()
             return [int(r["freq_hz"]) for r in rows]
+
+    def get_due_schedules(self) -> List[Dict[str, Any]]:
+        now = utc_now_iso()
+        with self.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM scheduled_recordings
+                WHERE enabled = 1 AND status = 'scheduled' AND start_at <= ?
+                ORDER BY start_at ASC
+                """,
+                (now,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_schedule(self, sched_id: int) -> Optional[Dict[str, Any]]:
+        with self.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM scheduled_recordings WHERE id = ?", (int(sched_id),)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_device_by_id(self, device_id: int) -> Optional[Dict[str, Any]]:
+        with self.connection() as conn:
+            row = conn.execute("SELECT * FROM devices WHERE id = ?", (int(device_id),)).fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            try:
+                d["device_settings"] = json.loads(d.get("device_settings") or "{}")
+            except Exception:
+                d["device_settings"] = {}
+            return d
+
+    def get_channel_by_id(self, channel_id: int) -> Optional[Dict[str, Any]]:
+        with self.connection() as conn:
+            row = conn.execute("SELECT * FROM channels WHERE id = ?", (int(channel_id),)).fetchone()
+            return dict(row) if row else None
+
+    def update_schedule(
+        self,
+        sched_id: int,
+        status: Optional[str] = None,
+        start_at: Optional[str] = None,
+        last_run_at: Optional[str] = None,
+        last_filename: Optional[str] = None,
+        last_error: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        now = utc_now_iso()
+        sets = ["updated_at = ?"]
+        params: List[Any] = [now]
+        if status is not None:
+            sets.append("status = ?")
+            params.append(status)
+        if start_at is not None:
+            sets.append("start_at = ?")
+            params.append(start_at)
+        if last_run_at is not None:
+            sets.append("last_run_at = ?")
+            params.append(last_run_at)
+        if last_filename is not None:
+            sets.append("last_filename = ?")
+            params.append(last_filename)
+        if last_error is not None:
+            sets.append("last_error = ?")
+            params.append(last_error)
+        params.append(int(sched_id))
+        with self.connection() as conn:
+            conn.execute(
+                f"UPDATE scheduled_recordings SET {', '.join(sets)} WHERE id = ?",
+                params,
+            )
+            row = conn.execute(
+                "SELECT * FROM scheduled_recordings WHERE id = ?", (int(sched_id),)
+            ).fetchone()
+            return dict(row) if row else None
+
+    def reset_stale_active_schedules(self) -> None:
+        now = utc_now_iso()
+        with self.connection() as conn:
+            conn.execute(
+                """
+                UPDATE scheduled_recordings
+                SET status = 'scheduled', updated_at = ?
+                WHERE status = 'active'
+                """,
+                (now,),
+            )

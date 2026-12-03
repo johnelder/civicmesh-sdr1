@@ -1598,8 +1598,424 @@ class DiscoveryThread(threading.Thread):
             log.info("Discovery tuner %d (%s) stopped and hardware released", self.device_id, self.device_cfg["label"])
 
 
+class ScheduledRecorderThread(threading.Thread):
+    """Takes exclusive ownership of one SDR device to record a single preset channel
+    for duration_sec or until dead_air_sec of continuous dead air, then releases the SDR."""
+
+    def __init__(
+        self,
+        schedule: Dict[str, Any],
+        device_cfg: Dict[str, Any],
+        channel_cfg: Dict[str, Any],
+        db: DBClient,
+        settings: Dict[str, str],
+        event_callback=None,
+        on_finished=None,
+    ):
+        super().__init__(daemon=True, name=f"SchedRec-{schedule['id']}-Dev{device_cfg['id']}")
+        self.schedule = dict(schedule)
+        self.schedule_id = int(schedule["id"])
+        self.device_cfg = dict(device_cfg)
+        self.device_id = int(device_cfg["id"])
+        self.channel_cfg = dict(channel_cfg)
+        self.channel_id = int(channel_cfg["id"])
+        self.db = db
+        self.settings = dict(settings)
+        self.event_callback = event_callback
+        self.on_finished = on_finished
+
+        self.duration_sec = max(10.0, float(schedule.get("duration_sec") or 1800))
+        self.dead_air_sec = max(0.0, float(schedule.get("dead_air_sec") or 0))
+        self.transcribe = bool(int(schedule.get("transcribe") if schedule.get("transcribe") is not None else 1))
+
+        self.stop_event = threading.Event()
+        self.telemetry_lock = threading.Lock()
+        self.status = "starting"
+        self.last_error: Optional[str] = None
+        self.overflow_count = 0
+        self.current_center_hz = int(channel_cfg["freq_hz"]) + 25_000
+        self.started_mono = time.monotonic()
+        self.last_active_mono = self.started_mono
+        self.latest_channel_telemetry: Optional[Dict[str, Any]] = None
+
+    def stop(self) -> None:
+        self.stop_event.set()
+
+    def get_snapshot(self) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        now = time.monotonic()
+        elapsed = max(0.0, now - self.started_mono)
+        remaining = max(0.0, self.duration_sec - elapsed)
+        dead_air_elapsed = max(0.0, now - self.last_active_mono)
+        with self.telemetry_lock:
+            dev_info = {
+                "device_id": self.device_id,
+                "label": self.device_cfg["label"],
+                "driver": self.device_cfg["driver"],
+                "sample_rate": int(self.device_cfg["sample_rate"]),
+                "mode": "scheduled",
+                "status": self.status,
+                "center_hz": self.current_center_hz,
+                "window_count": 1,
+                "overflows": self.overflow_count,
+                "last_error": self.last_error,
+                "schedule_id": self.schedule_id,
+                "schedule_name": self.schedule.get("name") or self.channel_cfg["label"],
+                "elapsed_sec": round(elapsed, 1),
+                "remaining_sec": round(remaining, 1),
+                "dead_air_sec": self.dead_air_sec,
+                "dead_air_elapsed_sec": round(dead_air_elapsed, 1),
+            }
+            chs = [self.latest_channel_telemetry] if self.latest_channel_telemetry else []
+            return dev_info, chs
+
+    def run(self) -> None:
+        sdr = None
+        rx_stream = None
+        wav_file = None
+        raw_wav_path = None
+        stop_reason = "completed"
+        final_filename: Optional[str] = None
+        err_msg: Optional[str] = None
+        started_utc = datetime.now(timezone.utc)
+        total_audio_samples = 0
+        peak_snr_db = 0.0
+        last_noise_floor_db = -100.0
+        trim_tail_sec = 0.0
+
+        try:
+            sdr = _open_soapy_device(self.device_cfg)
+            actual_sr = int(round(sdr.getSampleRate(SOAPY_SDR_RX, 0)))
+            global_off = float(self.settings.get("squelch_global_offset_db", 0.0))
+
+            # Park +25 kHz off channel frequency to avoid Zero-IF DC spike
+            freq_hz = int(self.channel_cfg["freq_hz"])
+            self.current_center_hz = freq_hz + 25_000
+            sdr.setFrequency(SOAPY_SDR_RX, 0, float(self.current_center_hz))
+
+            chz = FFTChannelizer(
+                sample_rate=actual_sr,
+                center_hz=self.current_center_hz,
+                channels=[self.channel_cfg],
+                pre_trigger_ms=0,
+                min_tx_ms=100,
+                max_tx_sec=self.duration_sec + 60,
+                device_id=self.device_id,
+                global_offset_db=global_off,
+            )
+            pipe = chz.pipelines[self.channel_id]
+
+            local_dt = started_utc.astimezone()
+            safe_sched = sanitize_label(self.schedule.get("name") or "Sched")
+            safe_ch = sanitize_label(self.channel_cfg["label"])
+            base_name = f"SCHED_{safe_sched}_{safe_ch}_{local_dt.strftime('%Y%m%d_%H%M%S')}_{freq_hz}"
+            raw_wav_path = os.path.join(QUEUE_DIR, f".{base_name}.rec.wav")
+            wav_file = sf.SoundFile(raw_wav_path, mode="w", samplerate=AUDIO_RATE, channels=1, subtype="PCM_16")
+
+            rx_stream = sdr.setupStream(SOAPY_SDR_RX, SOAPY_SDR_CF32)
+            sdr.activateStream(rx_stream)
+
+            self.started_mono = time.monotonic()
+            self.last_active_mono = self.started_mono
+            self.status = "running"
+            self.last_error = None
+            self.db.update_device_status(
+                self.device_id,
+                "running",
+                self.current_center_hz,
+                {
+                    "mode": "scheduled",
+                    "schedule_id": self.schedule_id,
+                    "schedule_name": self.schedule.get("name") or self.channel_cfg["label"],
+                    "windows": [
+                        {
+                            "center_hz": self.current_center_hz,
+                            "min_freq_hz": freq_hz,
+                            "max_freq_hz": freq_hz,
+                            "span_hz": 0,
+                            "channel_count": 1,
+                            "channel_ids": [self.channel_id],
+                            "channel_labels": [self.channel_cfg["label"]],
+                        }
+                    ],
+                },
+                None,
+            )
+            log.info(
+                "Scheduled recording #%d (%s) took over device %d (%s) on %s (%.4f MHz) for up to %.0fs (dead_air=%.0fs)",
+                self.schedule_id,
+                self.schedule.get("name"),
+                self.device_id,
+                self.device_cfg["label"],
+                self.channel_cfg["label"],
+                freq_hz / 1e6,
+                self.duration_sec,
+                self.dead_air_sec,
+            )
+
+            chunk_len = min(262_144, max(16_384, int(actual_sr * 0.04)))
+            chunk_len = (chunk_len // 1024) * 1024
+            iq_queue: queue.Queue = queue.Queue(maxsize=24)
+
+            def _usb_reader():
+                local_buf = np.empty(chunk_len, dtype=np.complex64)
+                ovf_code = getattr(SoapySDR, "SOAPY_SDR_OVERFLOW", -4)
+                to_code = getattr(SoapySDR, "SOAPY_SDR_TIMEOUT", -1)
+                while not self.stop_event.is_set():
+                    sr_res = sdr.readStream(rx_stream, [local_buf], chunk_len, timeoutUs=500_000)
+                    if sr_res.ret > 0:
+                        try:
+                            iq_queue.put_nowait(local_buf[: sr_res.ret].copy())
+                        except queue.Full:
+                            self.overflow_count += 1
+                    elif sr_res.ret == ovf_code:
+                        self.overflow_count += 1
+                    elif sr_res.ret == to_code:
+                        continue
+                    else:
+                        time.sleep(0.02)
+
+            reader_thread = threading.Thread(
+                target=_usb_reader, daemon=True, name=f"SchedUSB-{self.device_id}"
+            )
+            reader_thread.start()
+
+            spec = chz.ch_specs[0]
+            signal_active = False
+            first_sample_init = False
+
+            try:
+                while not self.stop_event.is_set():
+                    now = time.monotonic()
+                    if (now - self.started_mono) >= self.duration_sec:
+                        stop_reason = "completed"
+                        break
+                    if self.dead_air_sec > 0 and (now - self.last_active_mono) >= self.dead_air_sec:
+                        stop_reason = "dead_air"
+                        trim_tail_sec = max(0.0, self.dead_air_sec - 2.0)
+                        break
+
+                    try:
+                        samples = iq_queue.get(timeout=0.25)
+                    except queue.Empty:
+                        continue
+
+                    # Run channelizer FFT directly to extract baseband IQ for this channel
+                    buf = np.concatenate((chz.overlap_tail, samples.astype(np.complex64, copy=False)))
+                    if buf.size < chz.n_fft:
+                        chz.overlap_tail = buf
+                        continue
+                    n_frames = (buf.size - chz.n_fft) // chz.hop_in + 1
+                    consumed = n_frames * chz.hop_in
+                    chz.overlap_tail = buf[consumed:].copy()
+                    itemsize = buf.strides[0]
+                    frames = np.lib.stride_tricks.as_strided(
+                        buf, shape=(n_frames, chz.n_fft), strides=(chz.hop_in * itemsize, itemsize)
+                    )
+                    spectrum = sp_fft.fft(frames, axis=1, workers=1)
+                    frame_idx = (chz.frame_mod4 + np.arange(n_frames, dtype=np.int64)) & 3
+                    chz.frame_mod4 = int((chz.frame_mod4 + n_frames) & 3)
+                    q_start = (chz.k_out - chz.hop_out) // 2
+                    q_end = q_start + chz.hop_out
+                    n_out = n_frames * chz.hop_out
+
+                    x_ch = spectrum[:, spec["bin_indices"]] * spec["h_mask"]
+                    b_mod4 = spec["b_k"] & 3
+                    if b_mod4 != 0:
+                        x_ch *= chz._phase4_lut[(b_mod4 * frame_idx) & 3][:, None]
+                    y_frames = sp_fft.ifft(x_ch, axis=1, workers=1)
+                    z = y_frames[:, q_start:q_end].reshape(-1)
+                    omega = spec["omega_res"]
+                    if abs(omega) > 1e-12:
+                        phases = spec["rotor_phase"] + omega * np.arange(n_out, dtype=np.float32)
+                        z = z * np.exp(1j * phases).astype(np.complex64)
+                        spec["rotor_phase"] = float((spec["rotor_phase"] + omega * n_out) % (2.0 * np.pi))
+
+                    if z.size == 0:
+                        continue
+
+                    # Track RSSI / rolling 25th-percentile noise floor / SNR for dead-air watchdog & telemetry
+                    power = float(np.mean(z.real * z.real + z.imag * z.imag))
+                    pipe.rssi_db = 10.0 * math.log10(power + 1e-12)
+                    if not signal_active or pipe.rssi_db < (pipe.noise_floor_db + 2.5):
+                        pipe.noise_history.append(pipe.rssi_db)
+                    pipe.noise_floor_db = (
+                        float(np.percentile(pipe.noise_history, 25))
+                        if len(pipe.noise_history) >= 3
+                        else pipe.rssi_db
+                    )
+                    pipe.snr_db = pipe.rssi_db - pipe.noise_floor_db
+                    last_noise_floor_db = pipe.noise_floor_db
+                    if pipe.snr_db > peak_snr_db:
+                        peak_snr_db = pipe.snr_db
+
+                    eff_open, eff_close = pipe.effective_thresholds()
+                    if not signal_active:
+                        if pipe.snr_db >= eff_open:
+                            signal_active = True
+                            self.last_active_mono = time.monotonic()
+                    else:
+                        if pipe.snr_db >= eff_close:
+                            self.last_active_mono = time.monotonic()
+                        else:
+                            signal_active = False
+
+                    pipe.squelch_open = True  # Always recording continuously during scheduled takeover!
+                    if not first_sample_init:
+                        pipe.prev_iq = z[0]
+                        first_sample_init = True
+                    audio_16k = pipe._demodulate(z)
+                    wav_file.write(audio_16k)
+                    total_audio_samples += audio_16k.size
+
+                    with self.telemetry_lock:
+                        self.latest_channel_telemetry = pipe.telemetry_dict()
+            finally:
+                self.stop_event.set()
+                reader_thread.join(timeout=2.0)
+
+            if self.stop_event.is_set() and stop_reason == "completed" and (time.monotonic() - self.started_mono) < (self.duration_sec - 1.0):
+                stop_reason = "cancelled"
+
+        except Exception as exc:
+            err_msg = str(exc)
+            stop_reason = "error"
+            log.error("Scheduled recording #%d failed: %s", self.schedule_id, err_msg)
+        finally:
+            if wav_file is not None:
+                try:
+                    wav_file.flush()
+                    wav_file.close()
+                except Exception:
+                    pass
+            if sdr is not None and rx_stream is not None:
+                try:
+                    sdr.deactivateStream(rx_stream)
+                except Exception:
+                    pass
+                try:
+                    sdr.closeStream(rx_stream)
+                except Exception:
+                    pass
+            rx_stream = None
+            if sdr is not None:
+                try:
+                    sdr.close()
+                except Exception:
+                    pass
+            sdr = None
+            gc.collect()
+            self.status = "stopped"
+
+        # Finalize MP3 recording & insert into Dispatch Feed
+        duration_recorded = total_audio_samples / float(AUDIO_RATE)
+        if raw_wav_path and os.path.exists(raw_wav_path) and duration_recorded >= 0.5:
+            effective_dur = max(1.0, duration_recorded - trim_tail_sec) if trim_tail_sec > 0 else duration_recorded
+            local_dt = started_utc.astimezone()
+            safe_sched = sanitize_label(self.schedule.get("name") or "Sched")
+            safe_ch = sanitize_label(self.channel_cfg["label"])
+            freq_hz = int(self.channel_cfg["freq_hz"])
+            base_name = f"SCHED_{safe_sched}_{safe_ch}_{local_dt.strftime('%Y%m%d_%H%M%S')}_{freq_hz}"
+            mp3_name = f"{base_name}.mp3"
+            mp3_path = os.path.join(RECORDINGS_DIR, mp3_name)
+            wav_queue_path = os.path.join(QUEUE_DIR, f"{base_name}.wav")
+            bitrate = f"{int(self.settings.get('audio_bitrate_kbps', 48))}k"
+
+            ff_cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", raw_wav_path]
+            if trim_tail_sec > 0 and effective_dur < duration_recorded:
+                ff_cmd.extend(["-t", f"{effective_dur:.2f}"])
+            ff_cmd.extend(["-ac", "1", "-ar", str(AUDIO_RATE), "-b:a", bitrate, mp3_path])
+
+            proc = subprocess.run(ff_cmd, capture_output=True, timeout=120, check=False)
+            if proc.returncode == 0 and os.path.exists(mp3_path):
+                final_filename = mp3_name
+                if self.transcribe:
+                    if trim_tail_sec > 0 and effective_dur < duration_recorded:
+                        subprocess.run(
+                            ["ffmpeg", "-y", "-loglevel", "error", "-i", raw_wav_path, "-t", f"{effective_dur:.2f}", "-ac", "1", "-ar", str(AUDIO_RATE), wav_queue_path],
+                            capture_output=True,
+                            timeout=120,
+                            check=False,
+                        )
+                        try:
+                            os.remove(raw_wav_path)
+                        except OSError:
+                            pass
+                    else:
+                        os.replace(raw_wav_path, wav_queue_path)
+                else:
+                    try:
+                        os.remove(raw_wav_path)
+                    except OSError:
+                        pass
+            else:
+                fallback_wav = f"{base_name}.wav"
+                os.replace(raw_wav_path, os.path.join(RECORDINGS_DIR, fallback_wav))
+                final_filename = fallback_wav
+
+            tx_status = "queued" if (self.transcribe and os.path.exists(wav_queue_path)) else "done"
+            init_txt = "" if tx_status == "queued" else f"[Scheduled recording ({stop_reason})]"
+            tx_id = self.db.insert_transcription(
+                channel_id=self.channel_id,
+                label=f"{self.channel_cfg['label']} [Sched]",
+                freq_hz=freq_hz,
+                started_at=started_utc.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+                duration_sec=effective_dur,
+                peak_snr_db=peak_snr_db,
+                noise_floor_db=last_noise_floor_db,
+                filename=final_filename,
+                status=tx_status,
+                transcript=init_txt,
+            )
+            if tx_status == "queued":
+                with open(wav_queue_path + ".json", "w", encoding="utf-8") as mf:
+                    json.dump(
+                        {
+                            "id": tx_id,
+                            "channel_id": self.channel_id,
+                            "label": self.channel_cfg["label"],
+                            "freq_hz": freq_hz,
+                            "filename": final_filename,
+                        },
+                        mf,
+                    )
+            if self.event_callback:
+                self.event_callback(
+                    {
+                        "type": "recording_created",
+                        "transcription": {
+                            "id": tx_id,
+                            "channel_id": self.channel_id,
+                            "label": f"{self.channel_cfg['label']} [Sched]",
+                            "freq_hz": freq_hz,
+                            "started_at": started_utc.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+                            "duration_sec": round(effective_dur, 2),
+                            "peak_snr_db": round(peak_snr_db, 2),
+                            "noise_floor_db": round(last_noise_floor_db, 2),
+                            "filename": final_filename,
+                            "status": tx_status,
+                            "transcript": init_txt,
+                        },
+                    }
+                )
+            log.info(
+                "Scheduled recording #%d saved %s (%.1fs, reason=%s)",
+                self.schedule_id,
+                final_filename,
+                effective_dur,
+                stop_reason,
+            )
+        elif raw_wav_path and os.path.exists(raw_wav_path):
+            try:
+                os.remove(raw_wav_path)
+            except OSError:
+                pass
+
+        if self.on_finished:
+            self.on_finished(self.schedule_id, self.device_id, stop_reason, final_filename, err_msg)
+
+
 class DSPManager:
-    """Coordinates device discovery, passband planning, live TunerThreads, DiscoveryThreads, and WS telemetry."""
+    """Coordinates device discovery, passband planning, live TunerThreads, DiscoveryThreads, ScheduledRecorders, and WS telemetry."""
 
     def __init__(self, db: DBClient, ws_url: str):
         self.db = db
@@ -1608,11 +2024,16 @@ class DSPManager:
         self.reconcile_lock = threading.Lock()
         self.tuners: Dict[int, TunerThread] = {}
         self.discovery_threads: Dict[int, DiscoveryThread] = {}
+        self.scheduled_recorders: Dict[int, ScheduledRecorderThread] = {}
         self.ws_outbound: Optional[asyncio.Queue] = None
         self.loop: Optional[asyncio.AbstractEventLoop] = None
         self.clip_writer = AudioClipWriter(db=self.db, event_callback=self.push_ws_event)
         self.clip_writer.start()
         self.running = True
+        self._sched_thread = threading.Thread(
+            target=self._scheduler_loop, daemon=True, name="ScheduleWatcher"
+        )
+        self._sched_thread.start()
 
     def push_ws_event(self, payload: Dict[str, Any]) -> None:
         if self.loop is not None and self.ws_outbound is not None:
@@ -1697,9 +2118,14 @@ class DSPManager:
 
     def stop_all_tuners(self) -> None:
         with self.lock:
-            threads = list(self.tuners.values()) + list(self.discovery_threads.values())
+            threads = (
+                list(self.tuners.values())
+                + list(self.discovery_threads.values())
+                + list(self.scheduled_recorders.values())
+            )
             self.tuners.clear()
             self.discovery_threads.clear()
+            self.scheduled_recorders.clear()
         for t in threads:
             t.stop()
         for t in threads:
@@ -1709,11 +2135,138 @@ class DSPManager:
         with self.lock:
             t = self.tuners.pop(device_id, None)
             dt = self.discovery_threads.pop(device_id, None)
-        for worker in (t, dt):
+            st = self.scheduled_recorders.pop(device_id, None)
+        for worker in (t, dt, st):
             if worker is not None:
                 worker.stop()
                 worker.join(timeout=4.0)
         self.db.update_device_status(device_id, "stopped", None, None, None)
+
+    def _scheduler_loop(self) -> None:
+        while self.running:
+            try:
+                self.check_due_schedules()
+            except Exception as exc:
+                log.error("Scheduler tick error: %s", exc)
+            time.sleep(1.0)
+
+    def check_due_schedules(self) -> None:
+        due_list = self.db.get_due_schedules()
+        if not due_list:
+            return
+        for sched in due_list:
+            dev_id = int(sched["device_id"])
+            sched_id = int(sched["id"])
+            with self.lock:
+                if dev_id in self.scheduled_recorders and self.scheduled_recorders[dev_id].is_alive():
+                    continue
+            self._launch_scheduled_recording(sched)
+
+    def _launch_scheduled_recording(self, sched: Dict[str, Any]) -> None:
+        sched_id = int(sched["id"])
+        dev_id = int(sched["device_id"])
+        ch_id = int(sched["channel_id"])
+
+        with self.reconcile_lock:
+            with self.lock:
+                if dev_id in self.scheduled_recorders and self.scheduled_recorders[dev_id].is_alive():
+                    return
+                # Preempt any existing TunerThread or DiscoveryThread on this device
+                existing_t = self.tuners.pop(dev_id, None)
+                existing_d = self.discovery_threads.pop(dev_id, None)
+
+            for w in (existing_t, existing_d):
+                if w is not None:
+                    w.stop()
+                    w.join(timeout=5.0)
+
+            dev_cfg = self.db.get_device_by_id(dev_id)
+            ch_cfg = self.db.get_channel_by_id(ch_id)
+            if not dev_cfg or not ch_cfg:
+                self.db.update_schedule(sched_id, status="error", last_error="Device or preset channel missing")
+                self.push_ws_event({"type": "schedule_updated", "schedule_id": sched_id})
+                return
+
+            settings = self.db.get_settings()
+            self.db.update_schedule(sched_id, status="active", last_run_at=utc_now_iso(), last_error=None)
+            rec = ScheduledRecorderThread(
+                schedule=sched,
+                device_cfg=dev_cfg,
+                channel_cfg=ch_cfg,
+                db=self.db,
+                settings=settings,
+                event_callback=self.push_ws_event,
+                on_finished=self._on_schedule_finished,
+            )
+            with self.lock:
+                self.scheduled_recorders[dev_id] = rec
+            rec.start()
+            self.push_ws_event({"type": "schedule_updated", "schedule_id": sched_id, "event": "started"})
+
+    def _on_schedule_finished(
+        self,
+        schedule_id: int,
+        device_id: int,
+        stop_reason: str,
+        filename: Optional[str],
+        error_msg: Optional[str],
+    ) -> None:
+        with self.lock:
+            cur = self.scheduled_recorders.get(device_id)
+            if cur is not None and cur.schedule_id == schedule_id:
+                self.scheduled_recorders.pop(device_id, None)
+
+        sched = self.db.get_schedule(schedule_id)
+        if sched:
+            rec_mode = (sched.get("recurrence") or "once").lower()
+            if stop_reason == "error":
+                self.db.update_schedule(schedule_id, status="error", last_filename=filename, last_error=error_msg)
+            elif rec_mode in ("daily", "weekly"):
+                try:
+                    base_dt = datetime.fromisoformat(sched["start_at"].replace("Z", "+00:00"))
+                except Exception:
+                    base_dt = datetime.now(timezone.utc)
+                delta = timedelta(days=1 if rec_mode == "daily" else 7)
+                now_utc = datetime.now(timezone.utc)
+                next_dt = base_dt + delta
+                while next_dt <= now_utc:
+                    next_dt += delta
+                next_iso = next_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+                self.db.update_schedule(
+                    schedule_id,
+                    status="scheduled",
+                    start_at=next_iso,
+                    last_filename=filename,
+                    last_error=None,
+                )
+            else:
+                final_st = "cancelled" if stop_reason == "cancelled" else "completed"
+                self.db.update_schedule(
+                    schedule_id,
+                    status=final_st,
+                    last_filename=filename,
+                    last_error=None,
+                )
+
+        # Immediately release device back to its standard operation!
+        log.info("Scheduled recording #%d finished (%s); returning device %d to standard operation", schedule_id, stop_reason, device_id)
+        try:
+            self.reload_plan()
+        except Exception as exc:
+            log.error("Failed restoring device %d after scheduled recording: %s", device_id, exc)
+        self.push_ws_event({"type": "schedule_updated", "schedule_id": schedule_id, "event": stop_reason})
+
+    def stop_schedule(self, schedule_id: int) -> bool:
+        target = None
+        with self.lock:
+            for rec in self.scheduled_recorders.values():
+                if rec.schedule_id == schedule_id:
+                    target = rec
+                    break
+        if target is not None:
+            target.stop()
+            return True
+        return False
 
     def reload_discovery_configs(self) -> None:
         with self.lock:
@@ -1804,10 +2357,17 @@ class DSPManager:
         channels = self.db.get_channels(enabled_only=True)
         ch_by_id = {int(c["id"]): c for c in channels}
 
+        # Exclude any device currently preempted by an active ScheduledRecorderThread!
+        with self.lock:
+            preempted_ids = {
+                did for did, st in self.scheduled_recorders.items() if st.is_alive()
+            }
+
+        available_devices = [d for d in devices if d["id"] not in preempted_ids]
         default_ratio = float(settings.get("usable_passband_ratio", 0.82))
         sdrplay_ratio = float(settings.get("sdrplay_passband_ratio", 0.92))
         plans, unassigned = build_tuner_plans(
-            devices=devices,
+            devices=available_devices,
             channels=channels,
             default_ratio=default_ratio,
             sdrplay_ratio=sdrplay_ratio,
@@ -1817,7 +2377,7 @@ class DSPManager:
         desired_sigs = {did: self._plan_topology_sig(p, settings) for did, p in desired_by_id.items()}
         desired_disc_by_id = {
             d["id"]: d
-            for d in devices
+            for d in available_devices
             if int(d.get("enabled") or 0) == 1 and (d.get("role") or "").lower() == "discovery"
         }
         desired_disc_sigs = {
@@ -1872,11 +2432,12 @@ class DSPManager:
         for t in to_stop:
             t.join(timeout=5.0)
 
-        # Mark disabled / standby devices as stopped
+        # Mark disabled / standby devices as stopped (skip devices currently owned by a scheduled recording!)
         for d in devices:
             if (
                 d["id"] not in desired_by_id
                 and d["id"] not in desired_disc_by_id
+                and d["id"] not in preempted_ids
                 and d.get("status") != "disconnected"
             ):
                 self.db.update_device_status(d["id"], "stopped", None, None, None)
@@ -1926,7 +2487,11 @@ class DSPManager:
         dev_list = []
         ch_list = []
         with self.lock:
-            threads = list(self.tuners.values()) + list(self.discovery_threads.values())
+            threads = (
+                list(self.tuners.values())
+                + list(self.discovery_threads.values())
+                + list(self.scheduled_recorders.values())
+            )
         for t in threads:
             d_info, chs = t.get_snapshot()
             dev_list.append(d_info)
@@ -1960,6 +2525,12 @@ class DSPManager:
         elif cmd == "calibrate_all_idle":
             dur = float(msg.get("duration_sec") or 60.0)
             await asyncio.to_thread(self.start_calibration, None, True, dur)
+        elif cmd == "check_schedules":
+            await asyncio.to_thread(self.check_due_schedules)
+        elif cmd == "stop_schedule":
+            sid = msg.get("schedule_id")
+            if sid is not None:
+                await asyncio.to_thread(self.stop_schedule, int(sid))
         elif cmd == "stop_device":
             did = msg.get("device_id")
             if did is not None:
@@ -2027,6 +2598,7 @@ def main() -> None:
     args = parser.parse_args()
 
     db = DBClient()
+    db.reset_stale_active_schedules()
     mgr = DSPManager(db=db, ws_url=args.ws_url)
 
     devices = mgr.discover_devices()

@@ -104,6 +104,8 @@ wss.on('connection', (ws, req) => {
           broadcastUI(msg);
         } else if (msg.type === 'calibration_complete') {
           broadcastUI({ ...msg, channels: db.listChannels() });
+        } else if (msg.type === 'schedule_updated') {
+          broadcastUI({ ...msg, schedules: db.listSchedules(), devices: db.listDevices() });
         } else if (msg.type === 'devices_discovered' || msg.type === 'plan_updated' || msg.type === 'device_stopped') {
           broadcastUI({ ...msg, devices: db.listDevices() });
         }
@@ -581,6 +583,52 @@ app.post('/api/discovery/stop/:deviceId', (req, res) => {
   sendToDSP({ cmd: 'reload_plan', device_id: id });
   broadcastUI({ type: 'devices_updated', devices: db.listDevices() });
   res.json({ ok: true, device: updated });
+});
+
+// ---- Scheduled Recordings ----
+app.get('/api/schedules', (_req, res) => {
+  res.json({ schedules: db.listSchedules() });
+});
+
+app.post('/api/schedules', (req, res) => {
+  try {
+    const schedule = db.createSchedule(req.body || {});
+    sendToDSP({ cmd: 'check_schedules' });
+    broadcastUI({ type: 'schedules_updated', schedules: db.listSchedules() });
+    res.status(201).json({ schedule });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.patch('/api/schedules/:id', (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const schedule = db.updateSchedule(id, req.body || {});
+    if (!schedule) return res.status(404).json({ error: 'Schedule not found' });
+    sendToDSP({ cmd: 'check_schedules' });
+    broadcastUI({ type: 'schedules_updated', schedules: db.listSchedules() });
+    res.json({ schedule });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/schedules/:id/stop', (req, res) => {
+  const id = Number(req.params.id);
+  const existing = db.getSchedule(id);
+  if (!existing) return res.status(404).json({ error: 'Schedule not found' });
+  sendToDSP({ cmd: 'stop_schedule', schedule_id: id });
+  res.json({ ok: true, schedule_id: id });
+});
+
+app.delete('/api/schedules/:id', (req, res) => {
+  const id = Number(req.params.id);
+  sendToDSP({ cmd: 'stop_schedule', schedule_id: id });
+  const ok = db.deleteSchedule(id);
+  if (!ok) return res.status(404).json({ error: 'Schedule not found' });
+  broadcastUI({ type: 'schedules_updated', schedules: db.listSchedules() });
+  res.json({ ok: true });
 });
 
 // ---- Settings ----

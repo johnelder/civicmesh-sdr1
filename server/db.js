@@ -93,6 +93,28 @@ CREATE TABLE IF NOT EXISTS discovered_signals (
 CREATE INDEX IF NOT EXISTS idx_discovered_last_seen ON discovered_signals(last_seen_at DESC);
 CREATE INDEX IF NOT EXISTS idx_discovered_status ON discovered_signals(status);
 
+CREATE TABLE IF NOT EXISTS scheduled_recordings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL DEFAULT '',
+    device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+    channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+    start_at TEXT NOT NULL,
+    duration_sec INTEGER NOT NULL DEFAULT 1800,
+    dead_air_sec INTEGER NOT NULL DEFAULT 0,
+    recurrence TEXT NOT NULL DEFAULT 'once',
+    transcribe INTEGER NOT NULL DEFAULT 1,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'scheduled',
+    last_run_at TEXT DEFAULT NULL,
+    last_filename TEXT DEFAULT NULL,
+    last_error TEXT DEFAULT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sched_start ON scheduled_recordings(start_at ASC);
+CREATE INDEX IF NOT EXISTS idx_sched_status ON scheduled_recordings(status);
+
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -588,6 +610,158 @@ class CivicMeshDB {
       return this.db.prepare("DELETE FROM discovered_signals WHERE status != 'ignored'").run().changes;
     }
     return this.db.prepare('DELETE FROM discovered_signals').run().changes;
+  }
+
+  // ---- Scheduled Recordings ----
+  listSchedules() {
+    return this.db
+      .prepare(`
+        SELECT s.*,
+               d.label AS device_label,
+               d.driver AS device_driver,
+               c.label AS channel_label,
+               c.freq_hz AS channel_freq_hz,
+               c.modulation AS channel_modulation,
+               c.group_name AS channel_group
+        FROM scheduled_recordings s
+        LEFT JOIN devices d ON d.id = s.device_id
+        LEFT JOIN channels c ON c.id = s.channel_id
+        ORDER BY
+          CASE s.status WHEN 'active' THEN 0 WHEN 'scheduled' THEN 1 ELSE 2 END,
+          s.start_at ASC
+      `)
+      .all();
+  }
+
+  getSchedule(id) {
+    return (
+      this.db
+        .prepare(`
+          SELECT s.*,
+                 d.label AS device_label,
+                 d.driver AS device_driver,
+                 c.label AS channel_label,
+                 c.freq_hz AS channel_freq_hz,
+                 c.modulation AS channel_modulation,
+                 c.group_name AS channel_group
+          FROM scheduled_recordings s
+          LEFT JOIN devices d ON d.id = s.device_id
+          LEFT JOIN channels c ON c.id = s.channel_id
+          WHERE s.id = ?
+        `)
+        .get(id) || null
+    );
+  }
+
+  createSchedule(data) {
+    const devId = Number(data.device_id);
+    const chId = Number(data.channel_id);
+    if (!this.getDevice(devId)) throw new Error('Selected SDR device not found');
+    const ch = this.getChannel(chId);
+    if (!ch) throw new Error('Selected preset channel not found');
+
+    const startDate = new Date(data.start_at);
+    if (Number.isNaN(startDate.getTime())) throw new Error('Invalid start_at date/time');
+
+    const name = String(data.name || '').trim() || `Scheduled ${ch.label}`;
+    const durationSec = Math.max(10, Math.min(86400, Math.round(Number(data.duration_sec || 1800))));
+    const deadAirSec = Math.max(0, Math.min(7200, Math.round(Number(data.dead_air_sec || 0))));
+    const recurrence = ['once', 'daily', 'weekly'].includes(String(data.recurrence || 'once').toLowerCase())
+      ? String(data.recurrence || 'once').toLowerCase()
+      : 'once';
+    const transcribe = data.transcribe === undefined ? 1 : data.transcribe ? 1 : 0;
+    const enabled = data.enabled === undefined ? 1 : data.enabled ? 1 : 0;
+    const now = nowIso();
+
+    const info = this.db
+      .prepare(`
+        INSERT INTO scheduled_recordings (
+          name, device_id, channel_id, start_at, duration_sec, dead_air_sec,
+          recurrence, transcribe, enabled, status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'scheduled', ?, ?)
+      `)
+      .run(
+        name,
+        devId,
+        chId,
+        startDate.toISOString(),
+        durationSec,
+        deadAirSec,
+        recurrence,
+        transcribe,
+        enabled,
+        now,
+        now
+      );
+    return this.getSchedule(info.lastInsertRowid);
+  }
+
+  updateSchedule(id, patch) {
+    const existing = this.getSchedule(id);
+    if (!existing) return null;
+
+    const sets = [];
+    const params = [];
+    if (patch.name !== undefined) {
+      sets.push('name = ?');
+      params.push(String(patch.name).trim());
+    }
+    if (patch.device_id !== undefined) {
+      const devId = Number(patch.device_id);
+      if (!this.getDevice(devId)) throw new Error('Selected SDR device not found');
+      sets.push('device_id = ?');
+      params.push(devId);
+    }
+    if (patch.channel_id !== undefined) {
+      const chId = Number(patch.channel_id);
+      if (!this.getChannel(chId)) throw new Error('Selected preset channel not found');
+      sets.push('channel_id = ?');
+      params.push(chId);
+    }
+    if (patch.start_at !== undefined) {
+      const d = new Date(patch.start_at);
+      if (Number.isNaN(d.getTime())) throw new Error('Invalid start_at date/time');
+      sets.push('start_at = ?');
+      params.push(d.toISOString());
+      if (existing.status === 'completed' || existing.status === 'cancelled' || existing.status === 'error') {
+        sets.push("status = 'scheduled'");
+      }
+    }
+    if (patch.duration_sec !== undefined) {
+      sets.push('duration_sec = ?');
+      params.push(Math.max(10, Math.min(86400, Math.round(Number(patch.duration_sec)))));
+    }
+    if (patch.dead_air_sec !== undefined) {
+      sets.push('dead_air_sec = ?');
+      params.push(Math.max(0, Math.min(7200, Math.round(Number(patch.dead_air_sec)))));
+    }
+    if (patch.recurrence !== undefined) {
+      const rec = String(patch.recurrence).toLowerCase();
+      sets.push('recurrence = ?');
+      params.push(['once', 'daily', 'weekly'].includes(rec) ? rec : 'once');
+    }
+    if (patch.transcribe !== undefined) {
+      sets.push('transcribe = ?');
+      params.push(patch.transcribe ? 1 : 0);
+    }
+    if (patch.enabled !== undefined) {
+      sets.push('enabled = ?');
+      params.push(patch.enabled ? 1 : 0);
+    }
+    if (patch.status !== undefined && ['scheduled', 'active', 'completed', 'cancelled', 'error'].includes(patch.status)) {
+      sets.push('status = ?');
+      params.push(patch.status);
+    }
+
+    if (!sets.length) return existing;
+    sets.push('updated_at = ?');
+    params.push(nowIso(), id);
+    this.db.prepare(`UPDATE scheduled_recordings SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+    return this.getSchedule(id);
+  }
+
+  deleteSchedule(id) {
+    return this.db.prepare('DELETE FROM scheduled_recordings WHERE id = ?').run(id).changes > 0;
   }
 
   // ---- Settings ----

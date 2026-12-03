@@ -8,10 +8,15 @@ const state = {
   models: [],
   workers: { dsp: {}, stt: {} },
   telemetry: { devices: [], channels: [] },
-  sigViewMode: localStorage.getItem('civicmesh_sig_view') === 'graph' ? 'graph' : 'bar',
+  sigViewMode: (() => {
+    const saved = localStorage.getItem('civicmesh_sig_view');
+    if (saved === 'graph') return '30s';
+    return ['bar', '30s', '60s', '5m'].includes(saved) ? saved : 'bar';
+  })(),
   sigHistory: new Map(), // channel_id -> [{ t, snr, open }]
   discovery: { active: false, bins_db: [], max_hold_db: [] },
   discoveredSignals: [],
+  schedules: [],
   localMaxHold: null,
   selectedTxIds: new Set(),
   selectedChIds: new Set(),
@@ -105,11 +110,20 @@ function renderHeader() {
 
 // ---- Rendering: Live Signal Bar ----
 const sigSquelchTimers = new Map();
-const SIG_HISTORY_MS = 30000;
+const SIG_HISTORY_MAX_MS = 300000; // Always retain 5 minutes so switching 30s/60s/5m is instant
+const SIG_VIEW_WINDOWS = {
+  '30s': { ms: 30000, label: '-30s', divs: 3 },
+  '60s': { ms: 60000, label: '-60s', divs: 3 },
+  '5m': { ms: 300000, label: '-5m', divs: 5 },
+};
+
+function isSigGraphMode() {
+  return state.sigViewMode !== 'bar';
+}
 
 function recordSignalHistory(enabledChannels, liveById) {
   const now = Date.now();
-  const cutoff = now - SIG_HISTORY_MS - 2000;
+  const cutoff = now - SIG_HISTORY_MAX_MS - 3000;
   for (const ch of enabledChannels) {
     const chId = Number(ch.id);
     const live = liveById.get(chId);
@@ -132,6 +146,9 @@ function recordSignalHistory(enabledChannels, liveById) {
 function drawSigCardGraph(card, chId, closeDb, openDb) {
   const canvas = card.querySelector('.sig-graph');
   if (!canvas) return;
+  const winCfg = SIG_VIEW_WINDOWS[state.sigViewMode] || SIG_VIEW_WINDOWS['30s'];
+  const winMs = winCfg.ms;
+
   const rect = canvas.getBoundingClientRect();
   const cssW = Math.max(160, rect.width || 240);
   const cssH = 68;
@@ -157,7 +174,7 @@ function drawSigCardGraph(card, chId, closeDb, openDb) {
     return padT + plotH * (1 - clamped / maxSnr);
   };
 
-  // Faint horizontal dB guide lines (10, 20, 30 dB) + vertical 10s ticks
+  // Faint horizontal dB guide lines (10, 20, 30 dB) + vertical time ticks
   ctx.strokeStyle = 'rgba(51, 65, 85, 0.35)';
   ctx.lineWidth = 1;
   for (const db of [10, 20, 30]) {
@@ -167,8 +184,8 @@ function drawSigCardGraph(card, chId, closeDb, openDb) {
     ctx.lineTo(cssW, y);
     ctx.stroke();
   }
-  for (const frac of [1 / 3, 2 / 3]) {
-    const x = frac * cssW;
+  for (let d = 1; d < winCfg.divs; d++) {
+    const x = (d / winCfg.divs) * cssW;
     ctx.beginPath();
     ctx.moveTo(x, 0);
     ctx.lineTo(x, cssH);
@@ -201,17 +218,17 @@ function drawSigCardGraph(card, chId, closeDb, openDb) {
   ctx.stroke();
   ctx.restore();
 
-  // Rolling 30-second SNR trace
+  // Rolling SNR trace (peak-preserving downsampling when > cssW points, e.g. 5m window)
   const hist = state.sigHistory.get(chId) || [];
   const now = Date.now();
-  const tStart = now - SIG_HISTORY_MS;
+  const tStart = now - winMs;
 
   if (hist.length > 0) {
-    // Split into contiguous monitored segments (gaps when window_scan hops away)
     const segments = [];
     let cur = [];
     for (const pt of hist) {
-      if (pt.snr === null || pt.t < tStart - 500) {
+      if (pt.t < tStart - 1000) continue;
+      if (pt.snr === null) {
         if (cur.length) {
           segments.push(cur);
           cur = [];
@@ -222,19 +239,37 @@ function drawSigCardGraph(card, chId, closeDb, openDb) {
     }
     if (cur.length) segments.push(cur);
 
-    for (const seg of segments) {
+    // Peak-preserve downsample long segments into pixel columns so brief bursts stay visible at 5m
+    const maxPts = Math.max(120, Math.round(cssW));
+    const downsampleSeg = (seg) => {
+      if (seg.length <= maxPts) return seg;
+      const buckets = new Map();
+      for (const pt of seg) {
+        const col = Math.max(0, Math.min(maxPts - 1, Math.floor(((pt.t - tStart) / winMs) * maxPts)));
+        const ex = buckets.get(col);
+        if (!ex || pt.snr > ex.snr) {
+          buckets.set(col, { t: pt.t, snr: pt.snr, open: ex ? (ex.open || pt.open) : pt.open });
+        } else if (pt.open) {
+          ex.open = true;
+        }
+      }
+      return [...buckets.entries()].sort((a, b) => a[0] - b[0]).map((e) => e[1]);
+    };
+
+    for (const rawSeg of segments) {
+      const seg = downsampleSeg(rawSeg);
       if (!seg.length) continue;
 
       // Area fill
       ctx.beginPath();
       seg.forEach((pt, idx) => {
-        const x = ((pt.t - tStart) / SIG_HISTORY_MS) * cssW;
+        const x = ((pt.t - tStart) / winMs) * cssW;
         const y = snrToY(pt.snr);
         if (idx === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       });
-      const lastX = ((seg[seg.length - 1].t - tStart) / SIG_HISTORY_MS) * cssW;
-      const firstX = ((seg[0].t - tStart) / SIG_HISTORY_MS) * cssW;
+      const lastX = ((seg[seg.length - 1].t - tStart) / winMs) * cssW;
+      const firstX = ((seg[0].t - tStart) / winMs) * cssW;
       ctx.lineTo(lastX, cssH - padB);
       ctx.lineTo(firstX, cssH - padB);
       ctx.closePath();
@@ -245,13 +280,13 @@ function drawSigCardGraph(card, chId, closeDb, openDb) {
       ctx.fill();
 
       // Stroke line colored green while squelch open, cyan otherwise
-      ctx.lineWidth = 1.6;
+      ctx.lineWidth = 1.5;
       for (let i = 1; i < seg.length; i++) {
         const p0 = seg[i - 1];
         const p1 = seg[i];
         ctx.beginPath();
-        ctx.moveTo(((p0.t - tStart) / SIG_HISTORY_MS) * cssW, snrToY(p0.snr));
-        ctx.lineTo(((p1.t - tStart) / SIG_HISTORY_MS) * cssW, snrToY(p1.snr));
+        ctx.moveTo(((p0.t - tStart) / winMs) * cssW, snrToY(p0.snr));
+        ctx.lineTo(((p1.t - tStart) / winMs) * cssW, snrToY(p1.snr));
         ctx.strokeStyle = p1.open ? '#22c55e' : '#38bdf8';
         ctx.stroke();
       }
@@ -259,7 +294,7 @@ function drawSigCardGraph(card, chId, closeDb, openDb) {
       // Leading live point dot if recent (<1s)
       const tail = seg[seg.length - 1];
       if (now - tail.t < 1000) {
-        const tx = ((tail.t - tStart) / SIG_HISTORY_MS) * cssW;
+        const tx = ((tail.t - tStart) / winMs) * cssW;
         const ty = snrToY(tail.snr);
         ctx.beginPath();
         ctx.arc(tx, ty, 2.5, 0, Math.PI * 2);
@@ -273,7 +308,7 @@ function drawSigCardGraph(card, chId, closeDb, openDb) {
   ctx.fillStyle = 'rgba(143, 163, 192, 0.55)';
   ctx.font = '9px ui-monospace, monospace';
   ctx.fillText('35dB', cssW - 26, 11);
-  ctx.fillText('-30s', 3, cssH - 3);
+  ctx.fillText(winCfg.label, 3, cssH - 3);
 
   ctx.restore();
 }
@@ -312,7 +347,7 @@ function updateSigCardMarkers(card, closeDb, openDb, offsetDb = getGlobalOffsetD
   card.querySelector('.sq-close-val').textContent = `${closeDb.toFixed(1)}${trimTag}`;
   card.querySelector('.sq-open-val').textContent = `${openDb.toFixed(1)}${trimTag}`;
 
-  if (state.sigViewMode === 'graph') {
+  if (isSigGraphMode()) {
     const chId = Number(card.dataset.sigChId);
     drawSigCardGraph(card, chId, effClose, effOpen);
   }
@@ -355,6 +390,11 @@ function renderSignalBar() {
   if (devList.length > 0) {
     summary.textContent = devList
       .map((d) => {
+        if (d.mode === 'scheduled') {
+          const rem = fmtDurCompact(d.remaining_sec || 0);
+          const da = d.dead_air_sec > 0 ? `, dead air ${Math.round(d.dead_air_elapsed_sec || 0)}/${Math.round(d.dead_air_sec)}s` : '';
+          return `${d.label}: SCHEDULED "${d.schedule_name || ''}" (${rem} left${da})`;
+        }
         const hopInfo = d.mode === 'window_scan' && d.dwell_ms ? `, ${d.dwell_ms}ms/hop` : '';
         const ovfInfo = d.overflows ? `, OVF:${d.overflows}` : '';
         return `${d.label}: ${d.mode} @ ${fmtMHz(d.center_hz)} (${(d.sample_rate / 1e6).toFixed(2)} MS/s${hopInfo}${ovfInfo})`;
@@ -372,7 +412,7 @@ function renderSignalBar() {
 
   // Always show ALL enabled channels in steady order (cards never pop in/out during window scans!)
   const enabledChannels = state.channels.filter((c) => Boolean(c.enabled));
-  grid.classList.toggle('graph-mode', state.sigViewMode === 'graph');
+  grid.classList.toggle('graph-mode', isSigGraphMode());
 
   if (enabledChannels.length === 0) {
     grid.innerHTML = '<div class="empty-state">No enabled channels. Enable channels in Channel Manager.</div>';
@@ -534,7 +574,7 @@ function renderSignalBar() {
       card.querySelector('.sq-open-slider').value = String(openDb);
       card.querySelector('.sq-close-slider').value = String(closeDb);
       updateSigCardMarkers(card, closeDb, openDb, offsetDb);
-    } else if (state.sigViewMode === 'graph') {
+    } else if (isSigGraphMode()) {
       const { effClose, effOpen } = effectiveThresholds(activeClose, activeOpen, offsetDb);
       drawSigCardGraph(card, chId, effClose, effOpen);
     }
@@ -776,6 +816,17 @@ function renderTunerDeck() {
     if (activeDisc) discDevSel.value = String(activeDisc.id);
     else if (prevDisc && state.devices.some((d) => String(d.id) === prevDisc)) discDevSel.value = prevDisc;
   }
+
+  const schedDevSel = document.getElementById('sched-device');
+  if (schedDevSel) {
+    const prevS = schedDevSel.value;
+    schedDevSel.innerHTML = state.devices.length
+      ? state.devices
+          .map((d) => `<option value="${d.id}">${esc(d.label)} (${esc(d.driver)})</option>`)
+          .join('')
+      : '<option value="">No SDR devices found</option>';
+    if (prevS && state.devices.some((d) => String(d.id) === prevS)) schedDevSel.value = prevS;
+  }
 }
 
 // ---- Rendering: Channel Manager ----
@@ -987,6 +1038,23 @@ function renderChannels() {
     '<option value="">All Channels</option>' +
     uniqueLabels.map((l) => `<option value="${esc(l)}">${esc(l)}</option>`).join('');
   filterSel.value = prev;
+
+  // Update Preset Channel dropdown in Scheduler
+  const schedChSel = document.getElementById('sched-channel');
+  if (schedChSel) {
+    const prevCh = schedChSel.value;
+    const sorted = [...state.channels].sort((a, b) => Number(a.freq_hz) - Number(b.freq_hz));
+    schedChSel.innerHTML = sorted.length
+      ? sorted
+          .map(
+            (c) =>
+              `<option value="${c.id}">${esc(c.label)} — ${fmtMHz(c.freq_hz)}${c.group_name ? ` [${esc(c.group_name)}]` : ''}</option>`
+          )
+          .join('')
+      : '<option value="">Add preset channels in Channel Manager first</option>';
+    if (prevCh && sorted.some((c) => String(c.id) === prevCh)) schedChSel.value = prevCh;
+  }
+
   updateBulkChBtn(visible);
 }
 
@@ -1426,6 +1494,190 @@ async function loadDiscoveredSignals() {
   }
   renderDiscoveredSignals();
   drawDiscoverySpectrum();
+}
+
+// ---- Rendering & Helpers: Recording Scheduler (Local Time) ----
+function fmtDurCompact(sec) {
+  const s = Math.max(0, Math.round(Number(sec || 0)));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m`;
+  if (m > 0) return `${m}m ${String(r).padStart(2, '0')}s`;
+  return `${r}s`;
+}
+
+function toLocalDateTimeInputValue(dateObj) {
+  const d = dateObj instanceof Date ? dateObj : new Date(dateObj);
+  if (Number.isNaN(d.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function setSchedQuickMinutes(mins) {
+  const target = new Date(Date.now() + Number(mins) * 60000);
+  document.getElementById('sched-start-local').value = toLocalDateTimeInputValue(target);
+}
+
+function resetScheduleForm() {
+  document.getElementById('sched-form-title').textContent = 'Schedule Dedicated Recording';
+  document.getElementById('btn-sched-cancel-edit').classList.add('hidden');
+  document.getElementById('sched-id').value = '';
+  document.getElementById('sched-name').value = '';
+  document.getElementById('sched-duration-min').value = '30';
+  document.getElementById('sched-dead-air').value = '60';
+  document.getElementById('sched-recurrence').value = 'once';
+  document.getElementById('sched-transcribe').checked = true;
+  document.getElementById('sched-enabled').checked = true;
+  setSchedQuickMinutes(5);
+}
+
+function renderSchedules() {
+  const tbody = document.getElementById('sched-tbody');
+  const countEl = document.getElementById('sched-count');
+  const tabBadge = document.getElementById('tab-sched-badge');
+  if (countEl) countEl.textContent = String(state.schedules.length);
+
+  const anyActive = state.schedules.some((s) => s.status === 'active');
+  if (tabBadge) tabBadge.classList.toggle('hidden', !anyActive);
+
+  if (!state.schedules.length) {
+    tbody.innerHTML = '<tr><td colspan="9" class="empty-state">No scheduled recordings yet. Create one above.</td></tr>';
+    return;
+  }
+
+  const activeTelemBySched = new Map();
+  for (const d of (state.telemetry && state.telemetry.devices) || []) {
+    if (d.mode === 'scheduled' && d.schedule_id) {
+      activeTelemBySched.set(Number(d.schedule_id), d);
+    }
+  }
+
+  const badgeFor = (s) => {
+    if (s.status === 'active') return '<span class="badge badge-green">Active · REC</span>';
+    if (s.status === 'scheduled') return '<span class="badge badge-blue">Scheduled</span>';
+    if (s.status === 'completed') return '<span class="badge badge-muted">Completed</span>';
+    if (s.status === 'cancelled') return '<span class="badge badge-amber">Stopped</span>';
+    return '<span class="badge badge-red">Error</span>';
+  };
+
+  const nowMs = Date.now();
+  tbody.innerHTML = state.schedules
+    .map((s) => {
+      const liveDev = activeTelemBySched.get(Number(s.id));
+      const startDate = new Date(s.start_at);
+      const startLocal = Number.isNaN(startDate.getTime())
+        ? s.start_at
+        : startDate.toLocaleString(undefined, {
+            month: 'short',
+            day: '2-digit',
+            hour: '2-digit',
+            minute: '2-digit',
+          });
+
+      let subTime = '';
+      if (s.status === 'active' && liveDev) {
+        const daTxt = liveDev.dead_air_sec > 0 ? ` · Dead air ${Math.round(liveDev.dead_air_elapsed_sec || 0)}/${Math.round(liveDev.dead_air_sec)}s` : '';
+        subTime = `<div class="small mono" style="color:#4ade80">${fmtDurCompact(liveDev.remaining_sec)} remaining${daTxt}</div>`;
+      } else if (s.status === 'scheduled' && s.enabled && startDate.getTime() > nowMs) {
+        subTime = `<div class="small mono muted">Starts in ${fmtDurCompact((startDate.getTime() - nowMs) / 1000)}</div>`;
+      }
+
+      const lastFileHtml = s.last_filename
+        ? `<div class="small mono muted" style="margin-top:3px"><a href="/recordings/${encodeURIComponent(s.last_filename)}" target="_blank" style="color:var(--accent)">${esc(s.last_filename)}</a></div>`
+        : '';
+      const errHtml = s.last_error ? `<div class="small" style="color:#f87171">${esc(s.last_error)}</div>` : '';
+
+      return `
+      <tr data-sched-id="${s.id}">
+        <td><input type="checkbox" class="sched-toggle-en" ${s.enabled ? 'checked' : ''} /></td>
+        <td>
+          <strong>${esc(s.name || 'Scheduled Recording')}</strong>
+          ${lastFileHtml}
+          ${errHtml}
+        </td>
+        <td>${esc(s.device_label || `Device #${s.device_id}`)}</td>
+        <td>
+          <strong>${esc(s.channel_label || `Channel #${s.channel_id}`)}</strong>
+          <div class="small mono muted">${fmtMHz(s.channel_freq_hz)}</div>
+        </td>
+        <td class="mono small">
+          ${esc(startLocal)}
+          ${subTime}
+        </td>
+        <td class="mono small">
+          Max ${fmtDurCompact(s.duration_sec)}
+          <div class="muted">Dead air: ${s.dead_air_sec > 0 ? `${s.dead_air_sec}s` : 'Off'}</div>
+        </td>
+        <td><span class="badge badge-muted">${esc(s.recurrence)}</span></td>
+        <td>${badgeFor(s)}</td>
+        <td style="white-space:nowrap">
+          ${s.status === 'active' ? '<button class="btn btn-danger btn-sm btn-sched-stop">Stop Now</button>' : ''}
+          <button class="btn btn-secondary btn-sm btn-sched-edit">Edit</button>
+          <button class="btn btn-danger btn-sm btn-sched-del">Delete</button>
+        </td>
+      </tr>`;
+    })
+    .join('');
+
+  tbody.querySelectorAll('tr[data-sched-id]').forEach((row) => {
+    const id = Number(row.dataset.schedId);
+    const sched = state.schedules.find((x) => x.id === id);
+
+    row.querySelector('.sched-toggle-en').addEventListener('change', async (e) => {
+      try {
+        await api(`/api/schedules/${id}`, { method: 'PATCH', body: JSON.stringify({ enabled: e.target.checked ? 1 : 0 }) });
+        await loadSchedules();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+
+    const stopBtn = row.querySelector('.btn-sched-stop');
+    if (stopBtn) {
+      stopBtn.addEventListener('click', async () => {
+        try {
+          await api(`/api/schedules/${id}/stop`, { method: 'POST' });
+          toast('Stopping scheduled recording & releasing SDR back to normal operation...');
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+    }
+
+    row.querySelector('.btn-sched-edit').addEventListener('click', () => {
+      document.getElementById('sched-form-title').textContent = `Edit Schedule: ${sched.name}`;
+      document.getElementById('btn-sched-cancel-edit').classList.remove('hidden');
+      document.getElementById('sched-id').value = sched.id;
+      document.getElementById('sched-name').value = sched.name || '';
+      document.getElementById('sched-device').value = String(sched.device_id);
+      document.getElementById('sched-channel').value = String(sched.channel_id);
+      document.getElementById('sched-start-local').value = toLocalDateTimeInputValue(sched.start_at);
+      document.getElementById('sched-duration-min').value = String(Number((sched.duration_sec / 60).toFixed(2)));
+      document.getElementById('sched-dead-air').value = String(sched.dead_air_sec || 0);
+      document.getElementById('sched-recurrence').value = sched.recurrence || 'once';
+      document.getElementById('sched-transcribe').checked = Boolean(sched.transcribe);
+      document.getElementById('sched-enabled').checked = Boolean(sched.enabled);
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    });
+
+    row.querySelector('.btn-sched-del').addEventListener('click', async () => {
+      if (!confirm(`Delete schedule "${sched.name}"?`)) return;
+      try {
+        await api(`/api/schedules/${id}`, { method: 'DELETE' });
+        toast('Deleted schedule');
+        await loadSchedules();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+  });
+}
+
+async function loadSchedules() {
+  const data = await api('/api/schedules');
+  state.schedules = data.schedules || [];
+  renderSchedules();
 }
 
 // ---- Data Loaders ----
@@ -1919,77 +2171,88 @@ document.getElementById('btn-disc-clear-all').addEventListener('click', async ()
 
 window.addEventListener('resize', () => {
   drawDiscoverySpectrum();
-  if (state.sigViewMode === 'graph') renderSignalBar();
+  if (isSigGraphMode()) renderSignalBar();
 });
 
-// ---- Signal Bar / 30s Graph View Toggle ----
+// ---- Signal Bar / 30s / 60s / 5m Graph View Toggle ----
 function syncSigViewToggle() {
   document.querySelectorAll('#sig-view-toggle .seg-btn').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.view === state.sigViewMode);
   });
   const grid = document.getElementById('signal-grid');
-  if (grid) grid.classList.toggle('graph-mode', state.sigViewMode === 'graph');
+  if (grid) grid.classList.toggle('graph-mode', isSigGraphMode());
 }
 
 document.querySelectorAll('#sig-view-toggle .seg-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
-    state.sigViewMode = btn.dataset.view === 'graph' ? 'graph' : 'bar';
+    const v = btn.dataset.view;
+    state.sigViewMode = ['bar', '30s', '60s', '5m'].includes(v) ? v : 'bar';
     localStorage.setItem('civicmesh_sig_view', state.sigViewMode);
     syncSigViewToggle();
-
-// ---- Master Squelch Offset & Calibrate All Idle Controls ----
-let globalOffsetTimer = null;
-function saveGlobalOffset(val, immediate = false) {
-  const n = Math.max(-3, Math.min(6, Number(val || 0)));
-  state.settings.squelch_global_offset_db = n.toFixed(1);
-  syncGlobalOffsetControl(n);
-  renderSignalBar();
-  if (globalOffsetTimer) clearTimeout(globalOffsetTimer);
-  const commit = async () => {
-    globalOffsetTimer = null;
-    try {
-      await api('/api/settings', {
-        method: 'PATCH',
-        body: JSON.stringify({ squelch_global_offset_db: n.toFixed(1) }),
-      });
-    } catch (err) {
-      toast(err.message, true);
-    }
-  };
-  if (immediate) commit();
-  else globalOffsetTimer = setTimeout(commit, 180);
-}
-
-const globalOffsetSlider = document.getElementById('global-sq-offset');
-if (globalOffsetSlider) {
-  globalOffsetSlider.addEventListener('input', (e) => saveGlobalOffset(e.target.value, false));
-  globalOffsetSlider.addEventListener('change', (e) => saveGlobalOffset(e.target.value, true));
-}
-const globalResetBtn = document.getElementById('btn-global-sq-reset');
-if (globalResetBtn) {
-  globalResetBtn.addEventListener('click', () => {
-    saveGlobalOffset(0, true);
-    toast('Global squelch offset reset to 0.0 dB');
-  });
-}
-const calAllBtn = document.getElementById('btn-calibrate-all');
-if (calAllBtn) {
-  calAllBtn.addEventListener('click', async () => {
-    try {
-      await api('/api/channels/calibrate-all', {
-        method: 'POST',
-        body: JSON.stringify({ duration_sec: 60 }),
-      });
-      toast('Started 60s squelch calibration on all idle channels');
-    } catch (err) {
-      toast(err.message, true);
-    }
-  });
-}
     requestAnimationFrame(renderSignalBar);
   });
 });
 syncSigViewToggle();
+
+// ---- Recording Scheduler Form & Live Local Clock ----
+function updateLocalClock() {
+  const el = document.getElementById('sched-local-clock');
+  if (!el) return;
+  const now = new Date();
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+  el.textContent = `Local: ${now.toLocaleTimeString()} ${tz ? `(${tz})` : ''}`;
+  if (document.getElementById('tab-scheduler')?.classList.contains('active') && state.schedules.length) {
+    renderSchedules();
+  }
+}
+setInterval(updateLocalClock, 1000);
+updateLocalClock();
+resetScheduleForm();
+
+document.querySelectorAll('.sched-quick-time').forEach((btn) => {
+  btn.addEventListener('click', () => setSchedQuickMinutes(Number(btn.dataset.mins)));
+});
+document.getElementById('btn-sched-cancel-edit').addEventListener('click', resetScheduleForm);
+
+document.getElementById('sched-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const localVal = document.getElementById('sched-start-local').value;
+  const startDate = new Date(localVal);
+  if (!localVal || Number.isNaN(startDate.getTime())) {
+    toast('Enter a valid local start date & time', true);
+    return;
+  }
+  const durMin = Number(document.getElementById('sched-duration-min').value);
+  if (!Number.isFinite(durMin) || durMin <= 0) {
+    toast('Enter a valid duration in minutes', true);
+    return;
+  }
+  const payload = {
+    name: document.getElementById('sched-name').value.trim(),
+    device_id: Number(document.getElementById('sched-device').value),
+    channel_id: Number(document.getElementById('sched-channel').value),
+    start_at: startDate.toISOString(),
+    duration_sec: Math.round(durMin * 60),
+    dead_air_sec: Math.max(0, Math.round(Number(document.getElementById('sched-dead-air').value || 0))),
+    recurrence: document.getElementById('sched-recurrence').value,
+    transcribe: document.getElementById('sched-transcribe').checked ? 1 : 0,
+    enabled: document.getElementById('sched-enabled').checked ? 1 : 0,
+  };
+  const id = document.getElementById('sched-id').value;
+  try {
+    if (id) {
+      await api(`/api/schedules/${id}`, { method: 'PATCH', body: JSON.stringify(payload) });
+      toast('Schedule updated');
+    } else {
+      await api('/api/schedules', { method: 'POST', body: JSON.stringify(payload) });
+      toast(`Scheduled recording for ${startDate.toLocaleString()}`);
+    }
+    resetScheduleForm();
+    await loadSchedules();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
 
 // ---- Master Squelch Offset & Calibrate All Idle Controls ----
 let globalOffsetTimer = null;
@@ -2078,6 +2341,21 @@ function connectWS() {
         drawDiscoverySpectrum();
       } else if (msg.type === 'discovery_hit' || msg.type === 'discovery_updated') {
         loadDiscoveredSignals();
+      } else if (msg.type === 'schedules_updated' || msg.type === 'schedule_updated') {
+        if (msg.schedules) {
+          state.schedules = msg.schedules;
+          renderSchedules();
+        } else {
+          loadSchedules();
+        }
+        if (msg.devices) {
+          state.devices = msg.devices;
+          renderTunerDeck();
+          renderHeader();
+        }
+        if (msg.event === 'started') toast('Scheduled recording started — SDR taken over');
+        else if (msg.event === 'dead_air') toast('Scheduled recording stopped on dead air — SDR restored');
+        else if (msg.event === 'completed') toast('Scheduled recording completed — SDR restored');
       } else if (msg.type === 'workers_status') {
         state.workers = msg.workers || state.workers;
         renderHeader();
@@ -2136,6 +2414,6 @@ function connectWS() {
 
 // ---- Boot ----
 (async function init() {
-  await Promise.all([loadDevices(), loadChannels(), loadTranscriptions(), loadSettings(), loadDiscoveredSignals()]);
+  await Promise.all([loadDevices(), loadChannels(), loadTranscriptions(), loadSettings(), loadDiscoveredSignals(), loadSchedules()]);
   connectWS();
 })();
