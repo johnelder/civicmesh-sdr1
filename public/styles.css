@@ -353,6 +353,13 @@ body {
   min-width: 0;
 }
 
+.sig-status-slot {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .sig-label {
   font-weight: 600;
   font-size: 0.88rem;
@@ -772,4 +779,102 @@ tbody tr:hover {
 .bulk-field-head input[type="checkbox"] {
   width: auto;
   accent-color: var(--accent);
+}
+
+/* Signal Discovery */
+.preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.preset-chip {
+  background: var(--surface-alt);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 0.76rem;
+  cursor: pointer;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+.preset-chip:hover {
+  border-color: var(--accent);
+  background: #1d2d48;
+}
+.spectrum-wrap {
+  width: 100%;
+  background: #080d17;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  padding: 4px;
+}
+#discovery-canvas {
+  display: block;
+  width: 100%;
+  height: 220px;
+}
+.spectrum-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin-top: 8px;
+}
+.leg-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  margin-right: 5px;
+  vertical-align: middle;
+}
+
+/* Signal Discovery */
+.preset-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.preset-chip {
+  background: var(--surface-alt);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 0.76rem;
+  cursor: pointer;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+.preset-chip:hover {
+  border-color: var(--accent);
+  background: #1d2d48;
+}
+.spectrum-wrap {
+  width: 100%;
+  background: #080d17;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  padding: 4px;
+}
+#discovery-canvas {
+  display: block;
+  width: 100%;
+  height: 220px;
+}
+.spectrum-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  margin-top: 8px;
+}
+.leg-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  margin-right: 5px;
+  vertical-align: middle;
 }

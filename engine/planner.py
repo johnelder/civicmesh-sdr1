@@ -223,7 +223,8 @@ def build_tuner_plans(
     """
     active_devices = [
         d for d in devices
-        if int(d.get("enabled") or 0) == 1 and (d.get("role") or "multichannel") != "standby"
+        if int(d.get("enabled") or 0) == 1
+        and (d.get("role") or "multichannel") not in ("standby", "discovery")
     ]
     enabled_channels = [c for c in channels if int(c.get("enabled") or 0) == 1]
 

@@ -73,6 +73,24 @@ CREATE INDEX IF NOT EXISTS idx_transcriptions_started ON transcriptions(started_
 CREATE INDEX IF NOT EXISTS idx_transcriptions_status ON transcriptions(status);
 CREATE INDEX IF NOT EXISTS idx_transcriptions_freq ON transcriptions(freq_hz);
 
+CREATE TABLE IF NOT EXISTS discovered_signals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    freq_hz INTEGER NOT NULL UNIQUE,
+    hit_count INTEGER NOT NULL DEFAULT 1,
+    peak_snr_db REAL NOT NULL DEFAULT 0.0,
+    last_snr_db REAL NOT NULL DEFAULT 0.0,
+    noise_floor_db REAL NOT NULL DEFAULT -100.0,
+    est_bandwidth_hz INTEGER NOT NULL DEFAULT 12500,
+    device_id INTEGER DEFAULT NULL REFERENCES devices(id) ON DELETE SET NULL,
+    status TEXT NOT NULL DEFAULT 'new',
+    notes TEXT NOT NULL DEFAULT '',
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_discovered_last_seen ON discovered_signals(last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_discovered_status ON discovered_signals(status);
+
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -93,6 +111,13 @@ const DEFAULT_SETTINGS = {
   usable_passband_ratio: '0.82',
   sdrplay_passband_ratio: '0.92',
   window_dwell_ms: '1500',
+  discovery_start_hz: '150000000',
+  discovery_end_hz: '174000000',
+  discovery_step_hz: '12500',
+  discovery_threshold_db: '12.0',
+  discovery_dwell_ms: '350',
+  discovery_modulation: 'nfm',
+  discovery_ignore_known: '1',
 };
 
 const SEED_CHANNELS = [
@@ -415,6 +440,74 @@ class CivicMeshDB {
       .prepare(`DELETE FROM transcriptions WHERE id IN (${placeholders})`)
       .run(...numIds);
     return info.changes;
+  }
+
+  // ---- Discovery Signals ----
+  listDiscoveredSignals({ status = '', sort = 'last_seen', limit = 250 } = {}) {
+    const where = [];
+    const params = [];
+    if (status && status !== 'all') {
+      where.push('status = ?');
+      params.push(status);
+    }
+    const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    const orderMap = {
+      last_seen: 'last_seen_at DESC',
+      hits: 'hit_count DESC, peak_snr_db DESC',
+      snr: 'peak_snr_db DESC, hit_count DESC',
+      freq: 'freq_hz ASC',
+    };
+    const orderSql = orderMap[sort] || 'last_seen_at DESC';
+    const safeLimit = Math.max(1, Math.min(1000, Number(limit) || 250));
+
+    const signals = this.db
+      .prepare(`SELECT * FROM discovered_signals ${whereSql} ORDER BY ${orderSql} LIMIT ?`)
+      .all(...params, safeLimit);
+
+    // Annotate whether frequency matches any configured channel (+/- 6.25 kHz)
+    const chs = this.listChannels();
+    return signals.map((s) => {
+      const match = chs.find((c) => Math.abs(c.freq_hz - s.freq_hz) <= 6250);
+      return {
+        ...s,
+        known_channel_id: match ? match.id : null,
+        known_channel_label: match ? match.label : null,
+      };
+    });
+  }
+
+  getDiscoveredSignal(id) {
+    return this.db.prepare('SELECT * FROM discovered_signals WHERE id = ?').get(id) || null;
+  }
+
+  updateDiscoveredSignal(id, patch) {
+    const existing = this.getDiscoveredSignal(id);
+    if (!existing) return null;
+    const sets = [];
+    const params = [];
+    if (patch.status !== undefined && ['new', 'promoted', 'ignored'].includes(patch.status)) {
+      sets.push('status = ?');
+      params.push(patch.status);
+    }
+    if (patch.notes !== undefined) {
+      sets.push('notes = ?');
+      params.push(String(patch.notes));
+    }
+    if (!sets.length) return existing;
+    params.push(id);
+    this.db.prepare(`UPDATE discovered_signals SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+    return this.getDiscoveredSignal(id);
+  }
+
+  deleteDiscoveredSignal(id) {
+    return this.db.prepare('DELETE FROM discovered_signals WHERE id = ?').run(id).changes > 0;
+  }
+
+  clearDiscoveredSignals({ keepIgnored = true } = {}) {
+    if (keepIgnored) {
+      return this.db.prepare("DELETE FROM discovered_signals WHERE status != 'ignored'").run().changes;
+    }
+    return this.db.prepare('DELETE FROM discovered_signals').run().changes;
   }
 
   // ---- Settings ----

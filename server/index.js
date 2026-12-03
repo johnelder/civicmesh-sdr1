@@ -34,6 +34,7 @@ const uiClients = new Set();
 let dspSocket = null;
 let sttSocket = null;
 let latestTelemetry = { timestamp: null, devices: [], channels: [] };
+let latestDiscovery = { timestamp: null, active: false, devices: [], spectrum: null };
 
 function broadcastUI(payload) {
   const raw = JSON.stringify(payload);
@@ -96,6 +97,11 @@ wss.on('connection', (ws, req) => {
           broadcastUI(msg);
         } else if (msg.type === 'recording_created') {
           broadcastUI(msg);
+        } else if (msg.type === 'discovery_spectrum') {
+          latestDiscovery = msg;
+          broadcastUI(msg);
+        } else if (msg.type === 'discovery_hit') {
+          broadcastUI(msg);
         } else if (msg.type === 'devices_discovered' || msg.type === 'plan_updated' || msg.type === 'device_stopped') {
           broadcastUI({ ...msg, devices: db.listDevices() });
         }
@@ -143,6 +149,7 @@ wss.on('connection', (ws, req) => {
         type: 'init',
         workers: supervisor.getStatus(),
         telemetry: latestTelemetry,
+        discovery: latestDiscovery,
         stats: db.getStats(),
       })
     );
@@ -319,6 +326,109 @@ app.get('/api/transcriptions/export', (req, res) => {
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', 'attachment; filename="civicmesh-transcripts.csv"');
   res.send(lines.join('\n'));
+});
+
+// ---- Discovery ----
+app.get('/api/discovery/signals', (req, res) => {
+  const { status = '', sort = 'last_seen', limit = 250 } = req.query;
+  res.json({
+    signals: db.listDiscoveredSignals({ status, sort, limit }),
+    discovery: latestDiscovery,
+  });
+});
+
+app.patch('/api/discovery/signals/:id', (req, res) => {
+  const id = Number(req.params.id);
+  const updated = db.updateDiscoveredSignal(id, req.body || {});
+  if (!updated) return res.status(404).json({ error: 'Signal not found' });
+  sendToDSP({ cmd: 'update_discovery' });
+  broadcastUI({ type: 'discovery_updated' });
+  res.json({ signal: updated });
+});
+
+app.post('/api/discovery/signals/:id/promote', (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const sig = db.getDiscoveredSignal(id);
+    if (!sig) return res.status(404).json({ error: 'Signal not found' });
+    const body = req.body || {};
+    const settings = db.getSettings();
+    const channel = db.createChannel({
+      freq_hz: sig.freq_hz,
+      label: (body.label || '').trim() || `Disc_${(sig.freq_hz / 1e6).toFixed(4)}`,
+      modulation: body.modulation || settings.discovery_modulation || 'nfm',
+      bandwidth_hz: Number(body.bandwidth_hz || sig.est_bandwidth_hz || 12500),
+      squelch_open_db: Number(body.squelch_open_db ?? 10.0),
+      squelch_close_db: Number(body.squelch_close_db ?? 6.0),
+      hangtime_ms: Number(body.hangtime_ms ?? 1200),
+      enabled: body.enabled === undefined ? 1 : body.enabled ? 1 : 0,
+      cw_filter: body.cw_filter === undefined ? 1 : body.cw_filter ? 1 : 0,
+    });
+    const updatedSig = db.updateDiscoveredSignal(id, { status: 'promoted' });
+    sendToDSP({ cmd: 'update_channels' });
+    broadcastUI({ type: 'channels_updated', channels: db.listChannels() });
+    broadcastUI({ type: 'discovery_updated' });
+    res.status(201).json({ channel, signal: updatedSig });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/discovery/signals/:id', (req, res) => {
+  const id = Number(req.params.id);
+  const ok = db.deleteDiscoveredSignal(id);
+  if (!ok) return res.status(404).json({ error: 'Signal not found' });
+  broadcastUI({ type: 'discovery_updated' });
+  res.json({ ok: true });
+});
+
+app.post('/api/discovery/clear', (req, res) => {
+  const keepIgnored = req.body && req.body.keep_ignored === false ? false : true;
+  const deleted = db.clearDiscoveredSignals({ keepIgnored });
+  broadcastUI({ type: 'discovery_updated' });
+  res.json({ ok: true, deleted });
+});
+
+app.post('/api/discovery/config', (req, res) => {
+  const allowed = [
+    'discovery_start_hz',
+    'discovery_end_hz',
+    'discovery_step_hz',
+    'discovery_threshold_db',
+    'discovery_dwell_ms',
+    'discovery_modulation',
+    'discovery_ignore_known',
+  ];
+  const patch = {};
+  for (const k of allowed) {
+    if (req.body && req.body[k] !== undefined) patch[k] = String(req.body[k]);
+  }
+  const settings = db.updateSettings(patch);
+  sendToDSP({ cmd: 'update_discovery' });
+  broadcastUI({ type: 'settings_updated', settings });
+  res.json({ ok: true, settings });
+});
+
+app.post('/api/discovery/start/:deviceId', (req, res) => {
+  const id = Number(req.params.deviceId);
+  const dev = db.getDevice(id);
+  if (!dev) return res.status(404).json({ error: 'Device not found' });
+  const updated = db.updateDevice(id, { enabled: 1, role: 'discovery' });
+  sendToDSP({ cmd: 'reload_plan', device_id: id });
+  broadcastUI({ type: 'devices_updated', devices: db.listDevices() });
+  res.json({ ok: true, device: updated });
+});
+
+app.post('/api/discovery/stop/:deviceId', (req, res) => {
+  const id = Number(req.params.deviceId);
+  const dev = db.getDevice(id);
+  if (!dev) return res.status(404).json({ error: 'Device not found' });
+  const targetRole = (req.body && req.body.role) || 'multichannel';
+  const keepEnabled = Boolean(req.body && req.body.keep_enabled);
+  const updated = db.updateDevice(id, { enabled: keepEnabled ? 1 : 0, role: targetRole });
+  sendToDSP({ cmd: 'reload_plan', device_id: id });
+  broadcastUI({ type: 'devices_updated', devices: db.listDevices() });
+  res.json({ ok: true, device: updated });
 });
 
 // ---- Settings ----

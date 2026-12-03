@@ -8,6 +8,9 @@ const state = {
   models: [],
   workers: { dsp: {}, stt: {} },
   telemetry: { devices: [], channels: [] },
+  discovery: { active: false, bins_db: [], max_hold_db: [] },
+  discoveredSignals: [],
+  localMaxHold: null,
   selectedTxIds: new Set(),
   selectedChIds: new Set(),
 };
@@ -64,6 +67,9 @@ document.querySelectorAll('.tab').forEach((btn) => {
     document.querySelectorAll('.tab-panel').forEach((p) => p.classList.remove('active'));
     btn.classList.add('active');
     document.getElementById(`tab-${btn.dataset.tab}`).classList.add('active');
+    if (btn.dataset.tab === 'discovery') {
+      requestAnimationFrame(drawDiscoverySpectrum);
+    }
   });
 });
 
@@ -151,7 +157,11 @@ function renderSignalBar() {
   const summary = document.getElementById('active-window-summary');
   if (devList.length > 0) {
     summary.textContent = devList
-      .map((d) => `${d.label}: ${d.mode} @ ${fmtMHz(d.center_hz)} (${(d.sample_rate / 1e6).toFixed(2)} MS/s${d.overflows ? `, OVF:${d.overflows}` : ''})`)
+      .map((d) => {
+        const hopInfo = d.mode === 'window_scan' && d.dwell_ms ? `, ${d.dwell_ms}ms/hop` : '';
+        const ovfInfo = d.overflows ? `, OVF:${d.overflows}` : '';
+        return `${d.label}: ${d.mode} @ ${fmtMHz(d.center_hz)} (${(d.sample_rate / 1e6).toFixed(2)} MS/s${hopInfo}${ovfInfo})`;
+      })
       .join('  |  ');
   } else {
     summary.textContent = 'No running tuners.';
@@ -283,12 +293,13 @@ function renderSignalBar() {
     }
 
     const statusSlot = card.querySelector('.sig-status-slot');
-    const wantStatus = isOpen ? 'REC' : fmtMHz(ch.freq_hz);
+    const freqText = fmtMHz(ch.freq_hz);
+    const wantStatus = `${isOpen ? 'REC|' : ''}${freqText}`;
     if (statusSlot.dataset.state !== wantStatus) {
       statusSlot.dataset.state = wantStatus;
       statusSlot.innerHTML = isOpen
-        ? '<span class="badge badge-green">REC</span>'
-        : `<span class="sig-freq">${fmtMHz(ch.freq_hz)}</span>`;
+        ? `<span class="sig-freq">${freqText}</span> <span class="badge badge-green">REC</span>`
+        : `<span class="sig-freq">${freqText}</span>`;
     }
 
     const fillEl = card.querySelector('.sig-fill');
@@ -338,6 +349,9 @@ function renderTunerDeck() {
       } else if (d.assigned_center_hz) {
         winText = `Center ${fmtMHz(d.assigned_center_hz)}`;
       }
+      const ds = d.device_settings || {};
+      const dwellMs = Number(ds.window_dwell_ms ?? state.settings.window_dwell_ms ?? 1500);
+      const hopsPerSec = (1000 / Math.max(150, dwellMs)).toFixed(1);
       const errHtml = d.last_error ? `<div class="small" style="color:#f87171">${esc(d.last_error)}</div>` : '';
       return `
         <div class="tuner-card ${esc(d.status)}" data-device-id="${d.id}">
@@ -383,6 +397,10 @@ function renderTunerDeck() {
               <input type="checkbox" class="dev-agc" ${d.agc ? 'checked' : ''} style="width:auto" />
               <span>Hardware AGC</span>
             </label>
+            <label class="full-span">
+              Window Hop Dwell: <strong class="dev-dwell-lbl">${dwellMs} ms (${hopsPerSec} hops/s)</strong>
+              <input type="range" class="dev-dwell" min="150" max="5000" step="50" value="${Math.min(5000, Math.max(150, dwellMs))}" />
+            </label>
           </div>
           <div class="tuner-footer">
             <label class="switch">
@@ -402,9 +420,31 @@ function renderTunerDeck() {
   // Bind Tuner Card events
   grid.querySelectorAll('.tuner-card').forEach((card) => {
     const id = Number(card.dataset.deviceId);
+    const devObj = state.devices.find((x) => x.id === id) || {};
     const gainInput = card.querySelector('.dev-gain');
     gainInput.addEventListener('input', () => {
       card.querySelector('.dev-gain-lbl').textContent = gainInput.value;
+    });
+
+    const dwellInput = card.querySelector('.dev-dwell');
+    const dwellLbl = card.querySelector('.dev-dwell-lbl');
+    dwellInput.addEventListener('input', () => {
+      const ms = Number(dwellInput.value);
+      dwellLbl.textContent = `${ms} ms (${(1000 / Math.max(150, ms)).toFixed(1)} hops/s)`;
+    });
+    dwellInput.addEventListener('change', async () => {
+      const ms = Number(dwellInput.value);
+      const mergedSettings = { ...(devObj.device_settings || {}), window_dwell_ms: ms };
+      try {
+        await api(`/api/devices/${id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ device_settings: mergedSettings }),
+        });
+        devObj.device_settings = mergedSettings;
+        toast(`Window hop dwell updated live: ${ms} ms`);
+      } catch (err) {
+        toast(err.message, true);
+      }
     });
 
     card.querySelector('.dev-enabled').addEventListener('change', async (e) => {
@@ -424,6 +464,8 @@ function renderTunerDeck() {
 
     card.querySelector('.btn-dev-save').addEventListener('click', async () => {
       try {
+        const ms = Number(dwellInput.value);
+        const mergedSettings = { ...(devObj.device_settings || {}), window_dwell_ms: ms };
         await api(`/api/devices/${id}`, {
           method: 'PATCH',
           body: JSON.stringify({
@@ -433,6 +475,7 @@ function renderTunerDeck() {
             gain: Number(card.querySelector('.dev-gain').value),
             antenna: card.querySelector('.dev-antenna').value.trim(),
             agc: card.querySelector('.dev-agc').checked ? 1 : 0,
+            device_settings: mergedSettings,
           }),
         });
         toast('Tuner settings applied live');
@@ -481,6 +524,22 @@ function renderTunerDeck() {
       '<option value="">Auto-Assign (Planner)</option>' +
       devOpts;
     bulkPrefSel.value = prevBulk;
+  }
+
+  const discDevSel = document.getElementById('disc-device-select');
+  if (discDevSel) {
+    const prevDisc = discDevSel.value;
+    const activeDisc = state.devices.find((d) => d.role === 'discovery' && d.enabled);
+    discDevSel.innerHTML = state.devices.length
+      ? state.devices
+          .map(
+            (d) =>
+              `<option value="${d.id}">${esc(d.label)} [${esc(d.role)}${d.status === 'running' ? ' · running' : ''}]</option>`
+          )
+          .join('')
+      : '<option value="">No SDR devices found</option>';
+    if (activeDisc) discDevSel.value = String(activeDisc.id);
+    else if (prevDisc && state.devices.some((d) => String(d.id) === prevDisc)) discDevSel.value = prevDisc;
   }
 }
 
@@ -692,6 +751,274 @@ function renderSettings() {
   document.getElementById('set-passband-ratio').value = s.usable_passband_ratio || '0.82';
   document.getElementById('set-sdrplay-ratio').value = s.sdrplay_passband_ratio || '0.92';
   document.getElementById('set-dwell-ms').value = s.window_dwell_ms || '1500';
+
+  // Populate Discovery config form
+  const startMhz = (Number(s.discovery_start_hz || 150000000) / 1e6).toFixed(3);
+  const endMhz = (Number(s.discovery_end_hz || 174000000) / 1e6).toFixed(3);
+  const thresh = Number(s.discovery_threshold_db || 12.0);
+  document.getElementById('disc-start-mhz').value = startMhz;
+  document.getElementById('disc-end-mhz').value = endMhz;
+  document.getElementById('disc-step-hz').value = String(s.discovery_step_hz || '12500');
+  document.getElementById('disc-thresh-db').value = String(thresh);
+  document.getElementById('disc-thresh-val').textContent = thresh.toFixed(1);
+  document.getElementById('disc-dwell-ms').value = String(s.discovery_dwell_ms || '350');
+  document.getElementById('disc-mod').value = s.discovery_modulation || 'nfm';
+  document.getElementById('disc-ignore-known').checked = String(s.discovery_ignore_known ?? '1') === '1';
+}
+
+// ---- Rendering: Signal Discovery ----
+function drawDiscoverySpectrum() {
+  const canvas = document.getElementById('discovery-canvas');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  const cssW = Math.max(320, rect.width || 900);
+  const cssH = 220;
+  if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+  }
+  ctx.save();
+  ctx.scale(dpr, dpr);
+
+  // Background
+  ctx.fillStyle = '#080d17';
+  ctx.fillRect(0, 0, cssW, cssH);
+
+  const disc = state.discovery || {};
+  const badge = document.getElementById('disc-sweep-status');
+  const tabBadge = document.getElementById('tab-disc-badge');
+  const metaEl = document.getElementById('disc-sweep-meta');
+
+  if (disc.active) {
+    badge.className = 'badge badge-green';
+    badge.textContent = 'SWEEPING';
+    tabBadge.classList.remove('hidden');
+    metaEl.textContent =
+      `${disc.device_label || 'SDR'} · ${fmtMHz(disc.current_center_hz)} (Hop ${(disc.hop_index ?? 0) + 1}/${disc.hop_count || 1} · ${disc.progress_pct || 0}%) · NF ${disc.noise_floor_db ?? '—'} dB`;
+  } else {
+    badge.className = 'badge badge-muted';
+    badge.textContent = 'Idle';
+    tabBadge.classList.add('hidden');
+    metaEl.textContent = 'Assign a tuner above and click Start Sweep to begin scanning.';
+  }
+
+  const padL = 44;
+  const padR = 14;
+  const padT = 14;
+  const padB = 24;
+  const plotW = cssW - padL - padR;
+  const plotH = cssH - padT - padB;
+
+  const bins = Array.isArray(disc.bins_db) && disc.bins_db.length ? disc.bins_db : null;
+  const rawMaxHold = Array.isArray(disc.max_hold_db) && disc.max_hold_db.length ? disc.max_hold_db : null;
+  const maxHold = state.localMaxHold && state.localMaxHold.length === (bins ? bins.length : 0) ? state.localMaxHold : rawMaxHold;
+
+  const minDb = -110;
+  const maxDb = -10;
+  const dbToY = (db) => {
+    const clamped = Math.max(minDb, Math.min(maxDb, db));
+    return padT + plotH * (1 - (clamped - minDb) / (maxDb - minDb));
+  };
+
+  // Gridlines
+  ctx.strokeStyle = 'rgba(51, 65, 85, 0.45)';
+  ctx.lineWidth = 1;
+  ctx.fillStyle = '#64748b';
+  ctx.font = '11px ui-monospace, monospace';
+  for (let db = -100; db <= -20; db += 20) {
+    const y = dbToY(db);
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(cssW - padR, y);
+    ctx.stroke();
+    ctx.fillText(`${db}`, 6, y + 4);
+  }
+
+  const startHz = Number(disc.start_hz || state.settings.discovery_start_hz || 150000000);
+  const endHz = Number(disc.end_hz || state.settings.discovery_end_hz || 174000000);
+  const spanHz = Math.max(1, endHz - startHz);
+  for (let i = 0; i <= 5; i++) {
+    const frac = i / 5;
+    const x = padL + frac * plotW;
+    ctx.beginPath();
+    ctx.moveTo(x, padT);
+    ctx.lineTo(x, padT + plotH);
+    ctx.stroke();
+    const mhz = ((startHz + frac * spanHz) / 1e6).toFixed(2);
+    ctx.fillText(`${mhz}`, Math.min(cssW - 48, Math.max(padL, x - 18)), cssH - 6);
+  }
+
+  if (!bins) {
+    ctx.fillStyle = '#64748b';
+    ctx.font = '13px sans-serif';
+    ctx.fillText('No sweep spectrum data yet — click "Start Sweep" above', padL + 20, padT + plotH / 2);
+    ctx.restore();
+    return;
+  }
+
+  // Max-hold trace (amber)
+  if (maxHold && maxHold.length === bins.length) {
+    ctx.beginPath();
+    for (let i = 0; i < maxHold.length; i++) {
+      const x = padL + (i / (maxHold.length - 1)) * plotW;
+      const y = dbToY(maxHold[i]);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = 'rgba(245, 158, 11, 0.78)';
+    ctx.lineWidth = 1.25;
+    ctx.stroke();
+  }
+
+  // Live trace (cyan) + fill
+  ctx.beginPath();
+  for (let i = 0; i < bins.length; i++) {
+    const x = padL + (i / (bins.length - 1)) * plotW;
+    const y = dbToY(bins[i]);
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.strokeStyle = '#38bdf8';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  ctx.lineTo(padL + plotW, padT + plotH);
+  ctx.lineTo(padL, padT + plotH);
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(56, 189, 248, 0.14)';
+  ctx.fill();
+
+  // Detection threshold line (dashed red)
+  if (disc.noise_floor_db != null && disc.threshold_db != null) {
+    const ty = dbToY(Number(disc.noise_floor_db) + Number(disc.threshold_db));
+    ctx.save();
+    ctx.setLineDash([5, 4]);
+    ctx.strokeStyle = '#f87171';
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.moveTo(padL, ty);
+    ctx.lineTo(padL + plotW, ty);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Active sweep cursor (green)
+  if (disc.active && disc.current_center_hz) {
+    const frac = Math.max(0, Math.min(1, (Number(disc.current_center_hz) - startHz) / spanHz));
+    const cx = padL + frac * plotW;
+    ctx.strokeStyle = '#22c55e';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(cx, padT);
+    ctx.lineTo(cx, padT + plotH);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+}
+
+function renderDiscoveredSignals() {
+  const tbody = document.getElementById('disc-tbody');
+  document.getElementById('disc-count').textContent = String(state.discoveredSignals.length);
+
+  if (!state.discoveredSignals.length) {
+    tbody.innerHTML = '<tr><td colspan="7" class="empty-state">No signals match this filter yet. Start a Discovery sweep above.</td></tr>';
+    return;
+  }
+
+  const badgeFor = (s) => {
+    if (s.status === 'promoted') return '<span class="badge badge-green">Promoted</span>';
+    if (s.status === 'ignored') return '<span class="badge badge-muted">Ignored</span>';
+    if (s.known_channel_label) return `<span class="badge badge-blue">Known: ${esc(s.known_channel_label)}</span>`;
+    return '<span class="badge badge-amber">New</span>';
+  };
+
+  tbody.innerHTML = state.discoveredSignals
+    .map(
+      (s) => `
+    <tr data-sig-id="${s.id}">
+      <td class="mono"><strong>${fmtMHz(s.freq_hz)}</strong></td>
+      <td>${badgeFor(s)}</td>
+      <td class="mono">${s.hit_count}</td>
+      <td class="mono">
+        <span class="badge ${s.peak_snr_db >= 18 ? 'badge-green' : 'badge-amber'}">${Number(s.peak_snr_db).toFixed(1)} dB</span>
+        <span class="muted small"> / ${Number(s.last_snr_db).toFixed(1)}</span>
+      </td>
+      <td class="mono">${(Number(s.est_bandwidth_hz || 12500) / 1000).toFixed(1)} kHz</td>
+      <td class="small mono">${esc(fmtTime(s.last_seen_at))}</td>
+      <td style="white-space:nowrap">
+        ${s.status !== 'promoted' && !s.known_channel_id ? '<button class="btn btn-primary btn-sm btn-disc-promote">+ Add Channel</button>' : ''}
+        <button class="btn btn-secondary btn-sm btn-disc-ignore">${s.status === 'ignored' ? 'Unignore' : 'Ignore'}</button>
+        <button class="btn btn-danger btn-sm btn-disc-del">Delete</button>
+      </td>
+    </tr>`
+    )
+    .join('');
+
+  tbody.querySelectorAll('tr[data-sig-id]').forEach((row) => {
+    const id = Number(row.dataset.sigId);
+    const sig = state.discoveredSignals.find((x) => x.id === id);
+
+    const promoteBtn = row.querySelector('.btn-disc-promote');
+    if (promoteBtn) {
+      promoteBtn.addEventListener('click', async () => {
+        const defaultLabel = `Disc_${(sig.freq_hz / 1e6).toFixed(4)}`;
+        const label = prompt(`Channel label for ${fmtMHz(sig.freq_hz)}:`, defaultLabel);
+        if (label === null) return;
+        try {
+          await api(`/api/discovery/signals/${id}/promote`, {
+            method: 'POST',
+            body: JSON.stringify({
+              label: label.trim() || defaultLabel,
+              modulation: document.getElementById('disc-mod').value || 'nfm',
+            }),
+          });
+          toast(`Promoted ${fmtMHz(sig.freq_hz)} to Channel Manager!`);
+          await Promise.all([loadChannels(), loadDiscoveredSignals()]);
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
+    }
+
+    row.querySelector('.btn-disc-ignore').addEventListener('click', async () => {
+      const nextStatus = sig.status === 'ignored' ? 'new' : 'ignored';
+      try {
+        await api(`/api/discovery/signals/${id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ status: nextStatus }),
+        });
+        toast(nextStatus === 'ignored' ? `Locked out ${fmtMHz(sig.freq_hz)}` : `Restored ${fmtMHz(sig.freq_hz)}`);
+        await loadDiscoveredSignals();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+
+    row.querySelector('.btn-disc-del').addEventListener('click', async () => {
+      try {
+        await api(`/api/discovery/signals/${id}`, { method: 'DELETE' });
+        await loadDiscoveredSignals();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+  });
+}
+
+async function loadDiscoveredSignals() {
+  const status = document.getElementById('disc-filter-status').value;
+  const sort = document.getElementById('disc-sort').value;
+  const params = new URLSearchParams({ status, sort, limit: '250' });
+  const data = await api(`/api/discovery/signals?${params.toString()}`);
+  state.discoveredSignals = data.signals || [];
+  if (data.discovery && !state.discovery.bins_db?.length) {
+    state.discovery = data.discovery;
+  }
+  renderDiscoveredSignals();
+  drawDiscoverySpectrum();
 }
 
 // ---- Data Loaders ----
@@ -980,6 +1307,105 @@ function buildExportUrl(fmt) {
 document.getElementById('btn-export-csv').addEventListener('click', () => { window.location.href = buildExportUrl('csv'); });
 document.getElementById('btn-export-json').addEventListener('click', () => { window.location.href = buildExportUrl('json'); });
 
+// ---- Signal Discovery Controls ----
+document.getElementById('disc-thresh-db').addEventListener('input', (e) => {
+  document.getElementById('disc-thresh-val').textContent = Number(e.target.value).toFixed(1);
+});
+
+document.querySelectorAll('#disc-presets .preset-chip').forEach((chip) => {
+  chip.addEventListener('click', () => {
+    document.getElementById('disc-start-mhz').value = chip.dataset.start;
+    document.getElementById('disc-end-mhz').value = chip.dataset.end;
+    document.getElementById('disc-step-hz').value = chip.dataset.step;
+    document.getElementById('disc-mod').value = chip.dataset.mod;
+    toast(`Preset loaded: ${chip.textContent} — click Apply Sweep Settings`);
+  });
+});
+
+document.getElementById('disc-config-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const startHz = Math.round(Number(document.getElementById('disc-start-mhz').value) * 1e6);
+  const endHz = Math.round(Number(document.getElementById('disc-end-mhz').value) * 1e6);
+  if (!Number.isFinite(startHz) || !Number.isFinite(endHz) || endHz <= startHz) {
+    toast('End frequency must be greater than Start frequency', true);
+    return;
+  }
+  try {
+    const res = await api('/api/discovery/config', {
+      method: 'POST',
+      body: JSON.stringify({
+        discovery_start_hz: startHz,
+        discovery_end_hz: endHz,
+        discovery_step_hz: Number(document.getElementById('disc-step-hz').value),
+        discovery_threshold_db: Number(document.getElementById('disc-thresh-db').value),
+        discovery_dwell_ms: Number(document.getElementById('disc-dwell-ms').value),
+        discovery_modulation: document.getElementById('disc-mod').value,
+        discovery_ignore_known: document.getElementById('disc-ignore-known').checked ? '1' : '0',
+      }),
+    });
+    state.settings = res.settings;
+    state.localMaxHold = null;
+    toast('Discovery sweep settings applied live');
+    drawDiscoverySpectrum();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+document.getElementById('btn-disc-start').addEventListener('click', async () => {
+  const devId = document.getElementById('disc-device-select').value;
+  if (!devId) return toast('No SDR device selected', true);
+  try {
+    await api(`/api/discovery/start/${devId}`, { method: 'POST' });
+    state.localMaxHold = null;
+    toast('Started Discovery sweep on selected SDR');
+    await loadDevices();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+document.getElementById('btn-disc-stop').addEventListener('click', async () => {
+  const devId = document.getElementById('disc-device-select').value;
+  if (!devId) return toast('No SDR device selected', true);
+  try {
+    await api(`/api/discovery/stop/${devId}`, {
+      method: 'POST',
+      body: JSON.stringify({ role: 'multichannel', keep_enabled: true }),
+    });
+    toast('Stopped Discovery sweep and returned SDR to multichannel mode');
+    await loadDevices();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+document.getElementById('btn-disc-reset-hold').addEventListener('click', () => {
+  if (state.discovery && Array.isArray(state.discovery.bins_db)) {
+    state.localMaxHold = [...state.discovery.bins_db];
+    drawDiscoverySpectrum();
+  }
+});
+
+document.getElementById('disc-filter-status').addEventListener('change', loadDiscoveredSignals);
+document.getElementById('disc-sort').addEventListener('change', loadDiscoveredSignals);
+
+document.getElementById('btn-disc-clear').addEventListener('click', async () => {
+  if (!confirm('Clear discovered signal hits (keeping ignored lockouts)?')) return;
+  await api('/api/discovery/clear', { method: 'POST', body: JSON.stringify({ keep_ignored: true }) });
+  toast('Cleared discovered hits');
+  await loadDiscoveredSignals();
+});
+
+document.getElementById('btn-disc-clear-all').addEventListener('click', async () => {
+  if (!confirm('Clear ALL discovered signals including ignored lockouts?')) return;
+  await api('/api/discovery/clear', { method: 'POST', body: JSON.stringify({ keep_ignored: false }) });
+  toast('Cleared all discovered signals');
+  await loadDiscoveredSignals();
+});
+
+window.addEventListener('resize', drawDiscoverySpectrum);
+
 // ---- Live WebSocket Connection ----
 function connectWS() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
@@ -996,11 +1422,27 @@ function connectWS() {
       if (msg.type === 'init') {
         state.workers = msg.workers || state.workers;
         state.telemetry = msg.telemetry || state.telemetry;
+        if (msg.discovery) state.discovery = msg.discovery;
         renderHeader();
         renderSignalBar();
+        drawDiscoverySpectrum();
       } else if (msg.type === 'telemetry') {
         state.telemetry = msg;
         renderSignalBar();
+      } else if (msg.type === 'discovery_spectrum') {
+        state.discovery = msg;
+        if (Array.isArray(msg.bins_db) && msg.bins_db.length) {
+          if (!state.localMaxHold || state.localMaxHold.length !== msg.bins_db.length) {
+            state.localMaxHold = Array.isArray(msg.max_hold_db) ? [...msg.max_hold_db] : [...msg.bins_db];
+          } else {
+            for (let i = 0; i < msg.bins_db.length; i++) {
+              if (msg.bins_db[i] > state.localMaxHold[i]) state.localMaxHold[i] = msg.bins_db[i];
+            }
+          }
+        }
+        drawDiscoverySpectrum();
+      } else if (msg.type === 'discovery_hit' || msg.type === 'discovery_updated') {
+        loadDiscoveredSignals();
       } else if (msg.type === 'workers_status') {
         state.workers = msg.workers || state.workers;
         renderHeader();
@@ -1044,6 +1486,6 @@ function connectWS() {
 
 // ---- Boot ----
 (async function init() {
-  await Promise.all([loadDevices(), loadChannels(), loadTranscriptions(), loadSettings()]);
+  await Promise.all([loadDevices(), loadChannels(), loadTranscriptions(), loadSettings(), loadDiscoveredSignals()]);
   connectWS();
 })();

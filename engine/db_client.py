@@ -82,6 +82,24 @@ CREATE INDEX IF NOT EXISTS idx_transcriptions_started ON transcriptions(started_
 CREATE INDEX IF NOT EXISTS idx_transcriptions_status ON transcriptions(status);
 CREATE INDEX IF NOT EXISTS idx_transcriptions_freq ON transcriptions(freq_hz);
 
+CREATE TABLE IF NOT EXISTS discovered_signals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    freq_hz INTEGER NOT NULL UNIQUE,
+    hit_count INTEGER NOT NULL DEFAULT 1,
+    peak_snr_db REAL NOT NULL DEFAULT 0.0,
+    last_snr_db REAL NOT NULL DEFAULT 0.0,
+    noise_floor_db REAL NOT NULL DEFAULT -100.0,
+    est_bandwidth_hz INTEGER NOT NULL DEFAULT 12500,
+    device_id INTEGER DEFAULT NULL REFERENCES devices(id) ON DELETE SET NULL,
+    status TEXT NOT NULL DEFAULT 'new',
+    notes TEXT NOT NULL DEFAULT '',
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_discovered_last_seen ON discovered_signals(last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_discovered_status ON discovered_signals(status);
+
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -105,6 +123,13 @@ DEFAULT_SETTINGS = {
     "usable_passband_ratio": "0.82",
     "sdrplay_passband_ratio": "0.92",
     "window_dwell_ms": "1500",
+    "discovery_start_hz": "150000000",
+    "discovery_end_hz": "174000000",
+    "discovery_step_hz": "12500",
+    "discovery_threshold_db": "12.0",
+    "discovery_dwell_ms": "350",
+    "discovery_modulation": "nfm",
+    "discovery_ignore_known": "1",
 }
 
 
@@ -356,3 +381,61 @@ class DBClient:
                 "SELECT * FROM transcriptions WHERE id = ?", (tx_id,)
             ).fetchone()
             return dict(row) if row else None
+
+    def upsert_discovered_signal(
+        self,
+        freq_hz: int,
+        snr_db: float,
+        noise_floor_db: float,
+        est_bandwidth_hz: int,
+        device_id: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        now = utc_now_iso()
+        freq_i = int(freq_hz)
+        snr_f = round(float(snr_db), 2)
+        nf_f = round(float(noise_floor_db), 2)
+        bw_i = int(est_bandwidth_hz)
+        with self.connection() as conn:
+            existing = conn.execute(
+                "SELECT * FROM discovered_signals WHERE freq_hz = ?", (freq_i,)
+            ).fetchone()
+            if existing:
+                peak_snr = max(float(existing["peak_snr_db"]), snr_f)
+                conn.execute(
+                    """
+                    UPDATE discovered_signals
+                    SET hit_count = hit_count + 1,
+                        peak_snr_db = ?,
+                        last_snr_db = ?,
+                        noise_floor_db = ?,
+                        est_bandwidth_hz = ?,
+                        device_id = COALESCE(?, device_id),
+                        last_seen_at = ?
+                    WHERE id = ?
+                    """,
+                    (peak_snr, snr_f, nf_f, bw_i, device_id, now, existing["id"]),
+                )
+                row = conn.execute(
+                    "SELECT * FROM discovered_signals WHERE id = ?", (existing["id"],)
+                ).fetchone()
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO discovered_signals (
+                        freq_hz, hit_count, peak_snr_db, last_snr_db, noise_floor_db,
+                        est_bandwidth_hz, device_id, status, notes, first_seen_at, last_seen_at
+                    ) VALUES (?, 1, ?, ?, ?, ?, ?, 'new', '', ?, ?)
+                    """,
+                    (freq_i, snr_f, snr_f, nf_f, bw_i, device_id, now, now),
+                )
+                row = conn.execute(
+                    "SELECT * FROM discovered_signals WHERE freq_hz = ?", (freq_i,)
+                ).fetchone()
+            return dict(row)
+
+    def get_ignored_discovery_freqs(self) -> List[int]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT freq_hz FROM discovered_signals WHERE status = 'ignored'"
+            ).fetchall()
+            return [int(r["freq_hz"]) for r in rows]

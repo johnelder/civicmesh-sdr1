@@ -785,6 +785,158 @@ class AudioClipWriter(threading.Thread):
             )
 
 
+def analyze_discovery_spectrum(
+    iq: np.ndarray,
+    sample_rate: int,
+    center_hz: int,
+    step_hz: int = 12500,
+    threshold_db: float = 12.0,
+    usable_ratio: float = 0.78,
+) -> Tuple[List[Dict[str, Any]], float, np.ndarray, np.ndarray]:
+    """
+    Compute averaged FFT PSD of a wideband IQ dwell block and detect active
+    RF emissions exceeding local noise floor + threshold_db.
+    Returns (hits, median_noise_floor_db, usable_freqs_hz, usable_psd_db).
+    """
+    n_fft = 2048 if sample_rate <= 2_600_000 else 4096
+    if iq.size < n_fft:
+        return [], -100.0, np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float32)
+
+    n_blocks = iq.size // n_fft
+    trimmed = iq[: n_blocks * n_fft].reshape(n_blocks, n_fft)
+    win = np.hanning(n_fft).astype(np.float32)
+    win_norm = float(np.sum(win * win))
+    spec = sp_fft.fft(trimmed * win[None, :], axis=1, workers=1)
+    psd = np.mean(spec.real * spec.real + spec.imag * spec.imag, axis=0) / (win_norm * n_fft + 1e-12)
+    psd_shift = np.fft.fftshift(psd)
+    psd_db = (10.0 * np.log10(psd_shift + 1e-13)).astype(np.float32)
+
+    freqs_off = np.fft.fftshift(np.fft.fftfreq(n_fft, d=1.0 / sample_rate))
+    half_usable = 0.5 * sample_rate * max(0.5, min(0.9, usable_ratio))
+    usable_mask = np.abs(freqs_off) <= half_usable
+    u_off = freqs_off[usable_mask]
+    u_db = psd_db[usable_mask]
+    u_freqs = center_hz + u_off
+
+    if u_db.size < 16:
+        return [], -100.0, u_freqs, u_db
+
+    # Mask Zero-IF DC spike (+/- 18 kHz) by interpolating across neighbors
+    dc_mask = np.abs(u_off) <= 18_000.0
+    if np.any(dc_mask) and np.any(~dc_mask):
+        clean_median = float(np.percentile(u_db[~dc_mask], 35))
+        u_db = u_db.copy()
+        u_db[dc_mask] = clean_median
+
+    # Estimate local noise floor across sub-segments to resist passband tilt
+    n_seg = max(1, min(8, u_db.size // 64))
+    seg_len = u_db.size // n_seg
+    local_nf = np.empty_like(u_db)
+    for i in range(n_seg):
+        s0 = i * seg_len
+        s1 = u_db.size if i == n_seg - 1 else (i + 1) * seg_len
+        local_nf[s0:s1] = float(np.percentile(u_db[s0:s1], 30))
+
+    med_nf = float(np.median(local_nf))
+    snr_arr = u_db - local_nf
+    above = snr_arr >= float(threshold_db)
+
+    hits: List[Dict[str, Any]] = []
+    if np.any(above):
+        bin_hz = sample_rate / float(n_fft)
+        # Group contiguous bins above threshold into individual emissions
+        idx_above = np.where(above)[0]
+        groups: List[List[int]] = [[int(idx_above[0])]]
+        gap_bins = max(2, int(round(max(6250, step_hz) / bin_hz)))
+        for idx in idx_above[1:]:
+            if int(idx) - groups[-1][-1] <= gap_bins:
+                groups[-1].append(int(idx))
+            else:
+                groups.append([int(idx)])
+
+        seen_snapped = {}
+        for g in groups:
+            g_arr = np.asarray(g, dtype=np.int64)
+            pk_local = g_arr[int(np.argmax(snr_arr[g_arr]))]
+            raw_freq = float(u_freqs[pk_local])
+            snapped = int(round(raw_freq / step_hz) * step_hz)
+            pk_snr = float(snr_arr[pk_local])
+            pk_nf = float(local_nf[pk_local])
+            est_bw = int(max(6250, min(25000, round((g_arr[-1] - g_arr[0] + 1) * bin_hz / 6250) * 6250)))
+            if snapped not in seen_snapped or pk_snr > seen_snapped[snapped]["snr_db"]:
+                seen_snapped[snapped] = {
+                    "freq_hz": snapped,
+                    "snr_db": round(pk_snr, 2),
+                    "noise_floor_db": round(pk_nf, 2),
+                    "est_bandwidth_hz": est_bw,
+                }
+        hits = list(seen_snapped.values())
+
+    return hits, med_nf, u_freqs, u_db
+
+
+def _open_soapy_device(device_cfg: Dict[str, Any]):
+    """Shared safe SoapySDR opener used by both TunerThread and DiscoveryThread."""
+    if SoapySDR is None:
+        raise RuntimeError(f"SoapySDR Python bindings unavailable: {_SOAPY_IMPORT_ERR}")
+
+    args: Dict[str, str] = {"driver": str(device_cfg["driver"])}
+    serial = str(device_cfg.get("serial") or "").strip()
+    if serial and serial != "default":
+        args["serial"] = serial
+
+    ds = device_cfg.get("device_settings") or {}
+    if isinstance(ds, dict):
+        for k in ("device_id", "index", "tuner", "mode"):
+            if k in ds and ds[k] not in (None, ""):
+                args[k] = str(ds[k])
+
+    args_str = ",".join(f"{k}={v}" for k, v in args.items())
+    log.info("Opening SoapySDR device %s with args: %s", device_cfg.get("id"), args_str)
+    sdr = SoapySDR.Device(args_str)
+    if isinstance(ds, dict):
+        for k in ("if_mode", "rfnotch_ctrl", "dabnotch_ctrl", "rfgain_sel"):
+            if k in ds and ds[k] not in (None, ""):
+                try:
+                    sdr.writeSetting(k, str(ds[k]))
+                except Exception:
+                    pass
+
+    sample_rate = float(device_cfg.get("sample_rate") or 2_048_000)
+    sdr.setSampleRate(SOAPY_SDR_RX, 0, sample_rate)
+    try:
+        sdr.setBandwidth(SOAPY_SDR_RX, 0, sample_rate)
+    except Exception:
+        pass
+
+    antenna = str(device_cfg.get("antenna") or "").strip()
+    if antenna:
+        try:
+            sdr.setAntenna(SOAPY_SDR_RX, 0, antenna)
+        except Exception as exc:
+            log.warning("Device %s setAntenna(%s) ignored: %s", device_cfg.get("id"), antenna, exc)
+
+    agc = bool(int(device_cfg.get("agc") or 0))
+    try:
+        sdr.setGainMode(SOAPY_SDR_RX, 0, agc)
+    except Exception:
+        pass
+
+    if not agc and device_cfg.get("gain") is not None:
+        try:
+            sdr.setGain(SOAPY_SDR_RX, 0, float(device_cfg["gain"]))
+        except Exception as exc:
+            log.warning("Device %s setGain ignored: %s", device_cfg.get("id"), exc)
+
+    if isinstance(ds, dict) and ds.get("ppm"):
+        try:
+            sdr.setFrequencyCorrection(SOAPY_SDR_RX, 0, float(ds["ppm"]))
+        except Exception:
+            pass
+
+    return sdr
+
+
 class TunerThread(threading.Thread):
     """Owns one physical SoapySDR handle, runs FFTChannelizer, and releases cleanly on stop."""
 
@@ -811,6 +963,23 @@ class TunerThread(threading.Thread):
         self.current_center_hz: Optional[int] = None
         self.current_window_idx = 0
         self.channelizers: List[FFTChannelizer] = []
+        self.dwell_sec = self._resolve_dwell_sec(self.device_cfg, self.settings)
+
+    @staticmethod
+    def _resolve_dwell_sec(device_cfg: Dict[str, Any], settings: Dict[str, str]) -> float:
+        ds = device_cfg.get("device_settings") or {}
+        raw = ds.get("window_dwell_ms") if isinstance(ds, dict) else None
+        if raw in (None, ""):
+            raw = settings.get("window_dwell_ms", 1500)
+        try:
+            ms = float(raw)
+        except (TypeError, ValueError):
+            ms = 1500.0
+        return max(0.15, min(15.0, ms / 1000.0))
+
+    def update_dwell(self, device_cfg: Dict[str, Any], settings: Dict[str, str]) -> None:
+        self.device_cfg["device_settings"] = dict(device_cfg.get("device_settings") or {})
+        self.dwell_sec = self._resolve_dwell_sec(device_cfg, settings)
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -837,6 +1006,7 @@ class TunerThread(threading.Thread):
                 "status": self.status,
                 "center_hz": self.current_center_hz,
                 "window_count": len(self.plan.windows),
+                "dwell_ms": int(round(self.dwell_sec * 1000)),
                 "overflows": self.overflow_count,
                 "last_error": self.last_error,
             }
@@ -844,67 +1014,7 @@ class TunerThread(threading.Thread):
             return dev_info, chs
 
     def _open_sdr(self):
-        if SoapySDR is None:
-            raise RuntimeError(f"SoapySDR Python bindings unavailable: {_SOAPY_IMPORT_ERR}")
-
-        args: Dict[str, str] = {"driver": str(self.device_cfg["driver"])}
-        serial = str(self.device_cfg.get("serial") or "").strip()
-        if serial and serial != "default":
-            args["serial"] = serial
-
-        ds = self.device_cfg.get("device_settings") or {}
-        if isinstance(ds, dict):
-            for k in ("device_id", "index", "tuner", "mode"):
-                if k in ds and ds[k] not in (None, ""):
-                    args[k] = str(ds[k])
-
-        # Pass comma-separated kwargs string (reliable across all SoapySDR SWIG builds)
-        args_str = ",".join(f"{k}={v}" for k, v in args.items())
-        log.info("Opening SoapySDR device %d with args: %s", self.device_id, args_str)
-        sdr = SoapySDR.Device(args_str)
-        if isinstance(ds, dict):
-            for k in ("if_mode", "rfnotch_ctrl", "dabnotch_ctrl", "rfgain_sel"):
-                if k in ds and ds[k] not in (None, ""):
-                    try:
-                        sdr.writeSetting(k, str(ds[k]))
-                    except Exception:
-                        pass
-        sample_rate = float(self.device_cfg.get("sample_rate") or 2_048_000)
-        sdr.setSampleRate(SOAPY_SDR_RX, 0, sample_rate)
-
-        # Driver-appropriate IF bandwidth
-        try:
-            sdr.setBandwidth(SOAPY_SDR_RX, 0, sample_rate)
-        except Exception:
-            pass
-
-        antenna = str(self.device_cfg.get("antenna") or "").strip()
-        if antenna:
-            try:
-                sdr.setAntenna(SOAPY_SDR_RX, 0, antenna)
-            except Exception as exc:
-                log.warning("Device %d setAntenna(%s) ignored: %s", self.device_id, antenna, exc)
-
-        agc = bool(int(self.device_cfg.get("agc") or 0))
-        try:
-            sdr.setGainMode(SOAPY_SDR_RX, 0, agc)
-        except Exception:
-            pass
-
-        if not agc and self.device_cfg.get("gain") is not None:
-            try:
-                sdr.setGain(SOAPY_SDR_RX, 0, float(self.device_cfg["gain"]))
-            except Exception as exc:
-                log.warning("Device %d setGain ignored: %s", self.device_id, exc)
-
-        # Apply optional PPM frequency correction
-        if isinstance(ds, dict) and ds.get("ppm"):
-            try:
-                sdr.setFrequencyCorrection(SOAPY_SDR_RX, 0, float(ds["ppm"]))
-            except Exception:
-                pass
-
-        return sdr
+        return _open_soapy_device(self.device_cfg)
 
     def run(self) -> None:
         if not self.plan.windows:
@@ -922,7 +1032,7 @@ class TunerThread(threading.Thread):
             pre_ms = int(self.settings.get("pre_trigger_ms", 500))
             min_ms = int(self.settings.get("min_transmission_ms", 450))
             max_sec = float(self.settings.get("max_transmission_sec", 180))
-            dwell_sec = max(0.3, float(self.settings.get("window_dwell_ms", 1500)) / 1000.0)
+            self.dwell_sec = self._resolve_dwell_sec(self.device_cfg, self.settings)
 
             for win in self.plan.windows:
                 channelizers.append(
@@ -1022,7 +1132,7 @@ class TunerThread(threading.Thread):
                     # Window-scan hopping only when multiple windows exist AND no channel is actively open
                     if len(self.plan.windows) > 1:
                         any_open = any(p.squelch_open for p in chz.pipelines.values())
-                        if not any_open and (time.monotonic() - window_started) >= dwell_sec:
+                        if not any_open and (time.monotonic() - window_started) >= self.dwell_sec:
                             win_idx = (win_idx + 1) % len(self.plan.windows)
                             cur_win = self.plan.windows[win_idx]
                             retune_target[0] = cur_win.center_hz
@@ -1076,8 +1186,314 @@ class TunerThread(threading.Thread):
             log.info("Tuner %d (%s) stopped and hardware released", self.device_id, self.device_cfg["label"])
 
 
+class DiscoveryThread(threading.Thread):
+    """Sweeps a configured frequency range on a discovery-role SDR, detects unknown signals,
+    and streams live stitched spectrum & peak hits over WebSocket."""
+
+    NUM_SPECTRUM_BINS = 320
+
+    def __init__(self, device_cfg: Dict[str, Any], db: DBClient, event_callback=None):
+        super().__init__(daemon=True, name=f"Discovery-{device_cfg['id']}")
+        self.device_cfg = dict(device_cfg)
+        self.device_id = int(device_cfg["id"])
+        self.db = db
+        self.event_callback = event_callback
+        self.stop_event = threading.Event()
+        self.cfg_lock = threading.Lock()
+        self.status = "starting"
+        self.last_error: Optional[str] = None
+        self.current_center_hz: Optional[int] = None
+        self.overflow_count = 0
+        self.sweep_bins = np.full(self.NUM_SPECTRUM_BINS, -110.0, dtype=np.float32)
+        self.max_hold_bins = np.full(self.NUM_SPECTRUM_BINS, -110.0, dtype=np.float32)
+        self.cfg: Dict[str, Any] = {}
+        self.known_freqs: List[int] = []
+        self.ignored_freqs: set = set()
+        self.reload_config(reset_traces=True)
+
+    def stop(self) -> None:
+        self.stop_event.set()
+
+    def reload_config(self, reset_traces: bool = False) -> None:
+        settings = self.db.get_settings()
+        start_hz = max(1_000_000, int(float(settings.get("discovery_start_hz", 150_000_000))))
+        end_hz = max(start_hz + 50_000, int(float(settings.get("discovery_end_hz", 174_000_000))))
+        step_hz = max(2500, int(float(settings.get("discovery_step_hz", 12_500))))
+        thresh_db = max(3.0, min(40.0, float(settings.get("discovery_threshold_db", 12.0))))
+        dwell_ms = max(100, min(5000, int(float(settings.get("discovery_dwell_ms", 350)))))
+        ignore_known = str(settings.get("discovery_ignore_known", "1")) == "1"
+
+        known = [int(c["freq_hz"]) for c in self.db.get_channels(enabled_only=False)]
+        ignored = set(self.db.get_ignored_discovery_freqs())
+
+        with self.cfg_lock:
+            range_changed = (
+                self.cfg.get("start_hz") != start_hz or self.cfg.get("end_hz") != end_hz
+            )
+            self.cfg = {
+                "start_hz": start_hz,
+                "end_hz": end_hz,
+                "step_hz": step_hz,
+                "threshold_db": thresh_db,
+                "dwell_ms": dwell_ms,
+                "ignore_known": ignore_known,
+            }
+            self.known_freqs = known
+            self.ignored_freqs = ignored
+            if reset_traces or range_changed:
+                self.sweep_bins[:] = -110.0
+                self.max_hold_bins[:] = -110.0
+
+    def get_snapshot(self) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+        with self.cfg_lock:
+            c = dict(self.cfg)
+        dev_info = {
+            "device_id": self.device_id,
+            "label": self.device_cfg["label"],
+            "driver": self.device_cfg["driver"],
+            "sample_rate": int(self.device_cfg["sample_rate"]),
+            "mode": "discovery",
+            "status": self.status,
+            "center_hz": self.current_center_hz,
+            "window_count": 1,
+            "overflows": self.overflow_count,
+            "last_error": self.last_error,
+            "discovery_range": [c.get("start_hz"), c.get("end_hz")],
+        }
+        return dev_info, []
+
+    def _build_hop_centers(self, start_hz: int, end_hz: int, usable_bw: int) -> List[int]:
+        span = end_hz - start_hz
+        if span <= usable_bw:
+            return [(start_hz + end_hz) // 2]
+        hop_step = max(100_000, int(usable_bw * 0.90))
+        centers: List[int] = []
+        pos = start_hz + usable_bw // 2
+        while pos - usable_bw // 2 < end_hz:
+            c = min(pos, end_hz - usable_bw // 2) if (pos + usable_bw // 2 > end_hz and centers) else pos
+            if not centers or c != centers[-1]:
+                centers.append(int(c))
+            if pos + usable_bw // 2 >= end_hz:
+                break
+            pos += hop_step
+        return centers
+
+    def run(self) -> None:
+        sdr = None
+        rx_stream = None
+        try:
+            sdr = _open_soapy_device(self.device_cfg)
+            actual_sr = int(round(sdr.getSampleRate(SOAPY_SDR_RX, 0)))
+            usable_ratio = 0.80 if (self.device_cfg.get("driver") or "").lower() == "sdrplay" else 0.76
+            usable_bw = int(actual_sr * usable_ratio)
+
+            rx_stream = sdr.setupStream(SOAPY_SDR_RX, SOAPY_SDR_CF32)
+            sdr.activateStream(rx_stream)
+            self.status = "running"
+            self.last_error = None
+
+            with self.cfg_lock:
+                c0 = dict(self.cfg)
+            self.db.update_device_status(
+                self.device_id,
+                "running",
+                c0["start_hz"],
+                {
+                    "mode": "discovery",
+                    "windows": [
+                        {
+                            "center_hz": (c0["start_hz"] + c0["end_hz"]) // 2,
+                            "min_freq_hz": c0["start_hz"],
+                            "max_freq_hz": c0["end_hz"],
+                            "span_hz": c0["end_hz"] - c0["start_hz"],
+                            "channel_count": 0,
+                        }
+                    ],
+                },
+                None,
+            )
+            log.info(
+                "Discovery tuner %d (%s) sweeping %.3f-%.3f MHz @ %.2f MS/s",
+                self.device_id,
+                self.device_cfg["label"],
+                c0["start_hz"] / 1e6,
+                c0["end_hz"] / 1e6,
+                actual_sr / 1e6,
+            )
+
+            hop_idx = 0
+            settle_buf = np.empty(min(32_768, max(8192, int(actual_sr * 0.015))), dtype=np.complex64)
+            read_chunk = min(131_072, max(16_384, int(actual_sr * 0.05)))
+            local_buf = np.empty(read_chunk, dtype=np.complex64)
+
+            while not self.stop_event.is_set():
+                with self.cfg_lock:
+                    cfg = dict(self.cfg)
+                    known_freqs = list(self.known_freqs)
+                    ignored_freqs = set(self.ignored_freqs)
+
+                start_hz = cfg["start_hz"]
+                end_hz = cfg["end_hz"]
+                step_hz = cfg["step_hz"]
+                thresh_db = cfg["threshold_db"]
+                dwell_sec = cfg["dwell_ms"] / 1000.0
+                ignore_known = cfg["ignore_known"]
+
+                centers = self._build_hop_centers(start_hz, end_hz, usable_bw)
+                hop_idx = hop_idx % len(centers)
+                center_hz = centers[hop_idx]
+                self.current_center_hz = center_hz
+
+                sdr.setFrequency(SOAPY_SDR_RX, 0, float(center_hz))
+                # Discard brief PLL settling buffer
+                sdr.readStream(rx_stream, [settle_buf], len(settle_buf), timeoutUs=150_000)
+
+                # Capture dwell_ms of IQ samples (capped to ~200 ms worth of samples for fast FFT on Celeron)
+                target_samples = min(int(actual_sr * min(dwell_sec, 0.18)), int(actual_sr * dwell_sec))
+                target_samples = max(8192, target_samples)
+                collected: List[np.ndarray] = []
+                got = 0
+                t_start = time.monotonic()
+                while got < target_samples and not self.stop_event.is_set():
+                    want = min(read_chunk, target_samples - got)
+                    sr_res = sdr.readStream(rx_stream, [local_buf], want, timeoutUs=250_000)
+                    if sr_res.ret > 0:
+                        collected.append(local_buf[: sr_res.ret].copy())
+                        got += sr_res.ret
+                    elif sr_res.ret == getattr(SoapySDR, "SOAPY_SDR_OVERFLOW", -4):
+                        self.overflow_count += 1
+                    elif time.monotonic() - t_start > dwell_sec + 0.5:
+                        break
+
+                if self.stop_event.is_set() or not collected:
+                    break
+
+                iq = np.concatenate(collected) if len(collected) > 1 else collected[0]
+                hits, med_nf, u_freqs, u_db = analyze_discovery_spectrum(
+                    iq=iq,
+                    sample_rate=actual_sr,
+                    center_hz=center_hz,
+                    step_hz=step_hz,
+                    threshold_db=thresh_db,
+                    usable_ratio=usable_ratio,
+                )
+
+                # Stitch PSD into fixed-grid sweep spectrum + max-hold
+                if u_freqs.size > 0 and end_hz > start_hz:
+                    in_range = (u_freqs >= start_hz) & (u_freqs <= end_hz)
+                    if np.any(in_range):
+                        f_in = u_freqs[in_range]
+                        d_in = u_db[in_range]
+                        bin_ids = np.clip(
+                            ((f_in - start_hz) / float(end_hz - start_hz) * (self.NUM_SPECTRUM_BINS - 1)).astype(np.int64),
+                            0,
+                            self.NUM_SPECTRUM_BINS - 1,
+                        )
+                        with self.cfg_lock:
+                            # Peak-preserve downsampling into canvas bins
+                            touched = np.unique(bin_ids)
+                            for b in touched:
+                                val = float(np.max(d_in[bin_ids == b]))
+                                self.sweep_bins[b] = val
+                                if val > self.max_hold_bins[b]:
+                                    self.max_hold_bins[b] = val
+                            bins_snapshot = [round(float(x), 1) for x in self.sweep_bins]
+                            max_snapshot = [round(float(x), 1) for x in self.max_hold_bins]
+                    else:
+                        with self.cfg_lock:
+                            bins_snapshot = [round(float(x), 1) for x in self.sweep_bins]
+                            max_snapshot = [round(float(x), 1) for x in self.max_hold_bins]
+                else:
+                    bins_snapshot = []
+                    max_snapshot = []
+
+                # Persist & broadcast discovered hits within [start_hz, end_hz]
+                for h in hits:
+                    f_hz = int(h["freq_hz"])
+                    if f_hz < start_hz or f_hz > end_hz:
+                        continue
+                    if f_hz in ignored_freqs:
+                        continue
+                    if ignore_known and any(abs(kf - f_hz) <= max(6250, step_hz // 2) for kf in known_freqs):
+                        continue
+                    row = self.db.upsert_discovered_signal(
+                        freq_hz=f_hz,
+                        snr_db=h["snr_db"],
+                        noise_floor_db=h["noise_floor_db"],
+                        est_bandwidth_hz=h["est_bandwidth_hz"],
+                        device_id=self.device_id,
+                    )
+                    if self.event_callback:
+                        self.event_callback({"type": "discovery_hit", "signal": row})
+
+                # Push live spectrum frame to UI
+                if self.event_callback:
+                    self.event_callback(
+                        {
+                            "type": "discovery_spectrum",
+                            "timestamp": utc_now_iso(),
+                            "active": True,
+                            "device_id": self.device_id,
+                            "device_label": self.device_cfg["label"],
+                            "start_hz": start_hz,
+                            "end_hz": end_hz,
+                            "current_center_hz": center_hz,
+                            "hop_index": hop_idx,
+                            "hop_count": len(centers),
+                            "progress_pct": round(((hop_idx + 1) / len(centers)) * 100.0, 1),
+                            "noise_floor_db": round(med_nf, 1),
+                            "threshold_db": thresh_db,
+                            "bins_db": bins_snapshot,
+                            "max_hold_db": max_snapshot,
+                        }
+                    )
+
+                # Honor remaining dwell pacing if FFT finished early
+                elapsed = time.monotonic() - t_start
+                if elapsed < dwell_sec and not self.stop_event.is_set():
+                    self.stop_event.wait(min(0.5, dwell_sec - elapsed))
+
+                hop_idx = (hop_idx + 1) % len(centers)
+
+        except Exception as exc:
+            err_msg = str(exc)
+            lower = err_msg.lower()
+            is_busy = any(
+                tok in lower
+                for tok in ("busy", "claim", "open", "in use", "access", "locked", "sdrplay_api", "fail")
+            )
+            self.status = "busy" if is_busy else "stopped"
+            self.last_error = err_msg
+            log.error("Discovery device %d (%s) unavailable (%s): %s", self.device_id, self.device_cfg["label"], self.status, err_msg)
+            self.db.update_device_status(self.device_id, self.status, None, None, err_msg)
+        finally:
+            if sdr is not None and rx_stream is not None:
+                try:
+                    sdr.deactivateStream(rx_stream)
+                except Exception:
+                    pass
+                try:
+                    sdr.closeStream(rx_stream)
+                except Exception:
+                    pass
+            rx_stream = None
+            if sdr is not None:
+                try:
+                    sdr.close()
+                except Exception:
+                    pass
+            sdr = None
+            gc.collect()
+            if self.status == "running":
+                self.status = "stopped"
+                self.db.update_device_status(self.device_id, "stopped", None, None, None)
+            if self.event_callback:
+                self.event_callback({"type": "discovery_spectrum", "timestamp": utc_now_iso(), "active": False, "device_id": self.device_id})
+            log.info("Discovery tuner %d (%s) stopped and hardware released", self.device_id, self.device_cfg["label"])
+
+
 class DSPManager:
-    """Coordinates device discovery, passband planning, live TunerThreads, and WS telemetry."""
+    """Coordinates device discovery, passband planning, live TunerThreads, DiscoveryThreads, and WS telemetry."""
 
     def __init__(self, db: DBClient, ws_url: str):
         self.db = db
@@ -1085,6 +1501,7 @@ class DSPManager:
         self.lock = threading.Lock()
         self.reconcile_lock = threading.Lock()
         self.tuners: Dict[int, TunerThread] = {}
+        self.discovery_threads: Dict[int, DiscoveryThread] = {}
         self.ws_outbound: Optional[asyncio.Queue] = None
         self.loop: Optional[asyncio.AbstractEventLoop] = None
         self.clip_writer = AudioClipWriter(db=self.db, event_callback=self.push_ws_event)
@@ -1174,8 +1591,9 @@ class DSPManager:
 
     def stop_all_tuners(self) -> None:
         with self.lock:
-            threads = list(self.tuners.values())
+            threads = list(self.tuners.values()) + list(self.discovery_threads.values())
             self.tuners.clear()
+            self.discovery_threads.clear()
         for t in threads:
             t.stop()
         for t in threads:
@@ -1184,10 +1602,18 @@ class DSPManager:
     def stop_device(self, device_id: int) -> None:
         with self.lock:
             t = self.tuners.pop(device_id, None)
-        if t is not None:
-            t.stop()
-            t.join(timeout=4.0)
+            dt = self.discovery_threads.pop(device_id, None)
+        for worker in (t, dt):
+            if worker is not None:
+                worker.stop()
+                worker.join(timeout=4.0)
         self.db.update_device_status(device_id, "stopped", None, None, None)
+
+    def reload_discovery_configs(self) -> None:
+        with self.lock:
+            dts = list(self.discovery_threads.values())
+        for dt in dts:
+            dt.reload_config(reset_traces=False)
 
     def reload_plan(self) -> Dict[str, Any]:
         """Recompute multi-tuner passband plans from SQLite and reconcile running TunerThreads."""
@@ -1197,17 +1623,18 @@ class DSPManager:
     @staticmethod
     def _plan_topology_sig(plan: TunerPlan, settings: Dict[str, str]) -> str:
         d = plan.device
+        ds_hw = dict(d.get("device_settings") or {})
+        ds_hw.pop("window_dwell_ms", None)  # Hot-patched in-place without reopening SDR
         sig = {
             "sr": int(d.get("sample_rate") or 0),
             "gain": float(d.get("gain") or 0),
             "agc": int(d.get("agc") or 0),
             "antenna": str(d.get("antenna") or ""),
-            "ds": d.get("device_settings") or {},
+            "ds": ds_hw,
             "mode": plan.mode,
             "pre": str(settings.get("pre_trigger_ms", "500")),
             "min_tx": str(settings.get("min_transmission_ms", "450")),
             "max_tx": str(settings.get("max_transmission_sec", "180")),
-            "dwell": str(settings.get("window_dwell_ms", "1500")),
             "windows": [
                 {
                     "center": w.center_hz,
@@ -1238,8 +1665,28 @@ class DSPManager:
 
         desired_by_id = {p.device["id"]: p for p in plans}
         desired_sigs = {did: self._plan_topology_sig(p, settings) for did, p in desired_by_id.items()}
-        to_stop: List[TunerThread] = []
+        desired_disc_by_id = {
+            d["id"]: d
+            for d in devices
+            if int(d.get("enabled") or 0) == 1 and (d.get("role") or "").lower() == "discovery"
+        }
+        desired_disc_sigs = {
+            did: json.dumps(
+                {
+                    "sr": int(d.get("sample_rate") or 0),
+                    "gain": float(d.get("gain") or 0),
+                    "agc": int(d.get("agc") or 0),
+                    "antenna": str(d.get("antenna") or ""),
+                    "ds": d.get("device_settings") or {},
+                },
+                sort_keys=True,
+            )
+            for did, d in desired_disc_by_id.items()
+        }
+
+        to_stop: List[threading.Thread] = []
         keep_ids = set()
+        keep_disc_ids = set()
 
         with self.lock:
             for did in list(self.tuners.keys()):
@@ -1250,11 +1697,24 @@ class DSPManager:
                     and t.status == "running"
                     and getattr(t, "_topology_sig", None) == desired_sigs[did]
                 ):
-                    # Topology unchanged: hot-patch squelch/hangtime/CW/label in-place with zero audio drop!
                     t.hot_update_channels(ch_by_id)
+                    t.update_dwell(desired_by_id[did].device, settings)
                     keep_ids.add(did)
                 else:
                     to_stop.append(self.tuners.pop(did))
+
+            for did in list(self.discovery_threads.keys()):
+                dt = self.discovery_threads[did]
+                if (
+                    did in desired_disc_by_id
+                    and dt.is_alive()
+                    and dt.status == "running"
+                    and getattr(dt, "_hw_sig", None) == desired_disc_sigs[did]
+                ):
+                    dt.reload_config(reset_traces=False)
+                    keep_disc_ids.add(did)
+                else:
+                    to_stop.append(self.discovery_threads.pop(did))
 
         for t in to_stop:
             t.stop()
@@ -1263,7 +1723,11 @@ class DSPManager:
 
         # Mark disabled / standby devices as stopped
         for d in devices:
-            if d["id"] not in desired_by_id and d.get("status") != "disconnected":
+            if (
+                d["id"] not in desired_by_id
+                and d["id"] not in desired_disc_by_id
+                and d.get("status") != "disconnected"
+            ):
                 self.db.update_device_status(d["id"], "stopped", None, None, None)
 
         # Launch new TunerThreads only for added or topology-changed plans
@@ -1279,14 +1743,24 @@ class DSPManager:
                 self.tuners[did] = t
                 t.start()
 
+            for did, dev_cfg in desired_disc_by_id.items():
+                if did in keep_disc_ids:
+                    continue
+                dt = DiscoveryThread(device_cfg=dev_cfg, db=self.db, event_callback=self.push_ws_event)
+                dt._hw_sig = desired_disc_sigs[did]
+                self.discovery_threads[did] = dt
+                dt.start()
+
         summary = {
             "plans": [p.to_dict() for p in plans],
+            "discovery_devices": list(desired_disc_by_id.keys()),
             "unassigned_count": len(unassigned),
         }
         log.info(
-            "Reloaded DSP plan: %d active tuner plan(s) (%d hot-patched in-place), %d unassigned ch",
+            "Reloaded DSP plan: %d active tuner(s) (%d hot-patched), %d discovery tuner(s), %d unassigned ch",
             len(plans),
             len(keep_ids),
+            len(desired_disc_by_id),
             len(unassigned),
         )
         return summary
@@ -1295,7 +1769,7 @@ class DSPManager:
         dev_list = []
         ch_list = []
         with self.lock:
-            threads = list(self.tuners.values())
+            threads = list(self.tuners.values()) + list(self.discovery_threads.values())
         for t in threads:
             d_info, chs = t.get_snapshot()
             dev_list.append(d_info)
@@ -1315,9 +1789,12 @@ class DSPManager:
             self.push_ws_event({"type": "devices_discovered", "devices": devices})
             plan = await asyncio.to_thread(self.reload_plan)
             self.push_ws_event({"type": "plan_updated", "plan": plan})
+        elif cmd == "update_discovery":
+            await asyncio.to_thread(self.reload_discovery_configs)
         elif cmd in ("reload_plan", "update_channels", "update_settings", "start_device", "toggle_device"):
             plan = await asyncio.to_thread(self.reload_plan)
             self.push_ws_event({"type": "plan_updated", "plan": plan})
+            await asyncio.to_thread(self.reload_discovery_configs)
         elif cmd == "stop_device":
             did = msg.get("device_id")
             if did is not None:
