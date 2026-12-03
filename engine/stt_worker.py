@@ -103,6 +103,16 @@ def load_audio_16k(audio_path: str) -> np.ndarray:
     return np.frombuffer(proc.stdout, dtype=np.float32).copy()
 
 
+def build_effective_prompt(system_prompt: str, channel_prompt: str) -> str:
+    """Combine the global system Whisper prompt with an optional per-channel prompt."""
+    sys_p = (system_prompt or "").strip()
+    ch_p = (channel_prompt or "").strip()
+    if sys_p and ch_p:
+        sep = " " if sys_p[-1] in ".,;:!?\n" else ", "
+        return f"{sys_p}{sep}{ch_p}"
+    return ch_p or sys_p
+
+
 def detect_compute(requested_device: str, requested_type: str) -> Tuple[str, str]:
     req = (requested_device or "auto").lower()
     ctype = (requested_type or "").lower()
@@ -311,23 +321,49 @@ class STTWorker:
         model_name = settings.get("whisper_model", "small.en")
         compute_dev = settings.get("whisper_compute_device", "auto")
         compute_type = settings.get("whisper_compute_type", "int8")
-        initial_prompt = settings.get("whisper_initial_prompt", "")
+        system_prompt = settings.get("whisper_initial_prompt", "")
         remote_url = settings.get("whisper_remote_url", "")
 
         base = os.path.basename(wav_path)
         self.current_job = base
         t0 = time.monotonic()
 
+        channel_id: Optional[int] = None
+        freq_hz: Optional[int] = None
+        if os.path.exists(meta_path):
+            try:
+                with open(meta_path, "r", encoding="utf-8") as mf:
+                    meta = json.load(mf)
+                    if meta.get("channel_id") is not None:
+                        channel_id = int(meta["channel_id"])
+                    if meta.get("freq_hz") is not None:
+                        freq_hz = int(meta["freq_hz"])
+            except Exception:
+                pass
+
         # If sidecar was absent, try matching DB row by filename stem
         if tx_id is None:
             stem = os.path.splitext(base)[0]
             with self.db.connection() as conn:
                 row = conn.execute(
-                    "SELECT id FROM transcriptions WHERE filename LIKE ? ORDER BY id DESC LIMIT 1",
+                    "SELECT id, channel_id, freq_hz FROM transcriptions WHERE filename LIKE ? ORDER BY id DESC LIMIT 1",
                     (f"{stem}.%",),
                 ).fetchone()
                 if row:
                     tx_id = int(row["id"])
+                    channel_id = row["channel_id"]
+                    freq_hz = row["freq_hz"]
+        elif channel_id is None:
+            with self.db.connection() as conn:
+                row = conn.execute(
+                    "SELECT channel_id, freq_hz FROM transcriptions WHERE id = ?", (tx_id,)
+                ).fetchone()
+                if row:
+                    channel_id = row["channel_id"]
+                    freq_hz = row["freq_hz"]
+
+        channel_prompt = self.db.get_channel_prompt(channel_id, freq_hz)
+        initial_prompt = build_effective_prompt(system_prompt, channel_prompt)
 
         if tx_id is not None:
             self.db.update_transcription(tx_id, status="processing")
@@ -389,6 +425,11 @@ class STTWorker:
             return self.db.update_transcription(tx_id, status="error", transcript="[Audio file missing]")
 
         settings = self.db.get_settings()
+        channel_prompt = self.db.get_channel_prompt(row["channel_id"], row["freq_hz"])
+        effective_prompt = build_effective_prompt(
+            settings.get("whisper_initial_prompt", ""),
+            channel_prompt,
+        )
         self.db.update_transcription(tx_id, status="processing")
         self.current_job = row["filename"]
         try:
@@ -397,7 +438,7 @@ class STTWorker:
                 model_name=settings.get("whisper_model", "small.en"),
                 compute_device=settings.get("whisper_compute_device", "auto"),
                 compute_type=settings.get("whisper_compute_type", "int8"),
-                initial_prompt=settings.get("whisper_initial_prompt", ""),
+                initial_prompt=effective_prompt,
                 remote_url=settings.get("whisper_remote_url", ""),
             )
             final_text = text if text else "[No speech detected]"

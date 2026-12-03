@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS channels (
     enabled INTEGER NOT NULL DEFAULT 1,
     preferred_device_id INTEGER DEFAULT NULL REFERENCES devices(id) ON DELETE SET NULL,
     cw_filter INTEGER NOT NULL DEFAULT 1,
+    whisper_prompt TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -167,6 +168,10 @@ class DBClient:
     def init_schema(self) -> None:
         with self.connection() as conn:
             conn.executescript(SCHEMA_SQL)
+            # Safe auto-migration for existing databases
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(channels)").fetchall()}
+            if "whisper_prompt" not in cols:
+                conn.execute("ALTER TABLE channels ADD COLUMN whisper_prompt TEXT NOT NULL DEFAULT ''")
             for k, v in DEFAULT_SETTINGS.items():
                 conn.execute(
                     "INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)",
@@ -301,6 +306,23 @@ class DBClient:
         q += " ORDER BY freq_hz ASC"
         with self.connection() as conn:
             return [dict(r) for r in conn.execute(q).fetchall()]
+
+    def get_channel_prompt(self, channel_id: Optional[int], freq_hz: Optional[int] = None) -> str:
+        with self.connection() as conn:
+            if channel_id is not None:
+                row = conn.execute(
+                    "SELECT whisper_prompt FROM channels WHERE id = ?", (int(channel_id),)
+                ).fetchone()
+                if row and row["whisper_prompt"]:
+                    return str(row["whisper_prompt"]).strip()
+            if freq_hz is not None:
+                row = conn.execute(
+                    "SELECT whisper_prompt FROM channels WHERE freq_hz = ? AND whisper_prompt != '' LIMIT 1",
+                    (int(freq_hz),),
+                ).fetchone()
+                if row and row["whisper_prompt"]:
+                    return str(row["whisper_prompt"]).strip()
+        return ""
 
     def insert_transcription(
         self,

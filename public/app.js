@@ -761,7 +761,10 @@ function renderChannels() {
         <td><input type="checkbox" class="ch-sel" ${state.selectedChIds.has(c.id) ? 'checked' : ''} /></td>
         <td><input type="checkbox" class="ch-toggle-en" ${c.enabled ? 'checked' : ''} /></td>
         <td class="mono">${fmtMHz(c.freq_hz)}</td>
-        <td><strong>${esc(c.label)}</strong></td>
+        <td>
+          <strong>${esc(c.label)}</strong>
+          ${c.whisper_prompt ? `<div class="small muted" title="${esc(c.whisper_prompt)}" style="max-width:260px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Prompt: ${esc(c.whisper_prompt)}</div>` : ''}
+        </td>
         <td>${esc(c.modulation.toUpperCase())} / ${(c.bandwidth_hz / 1000).toFixed(1)} kHz</td>
         <td class="mono">${Number(c.squelch_open_db).toFixed(1)} / ${Number(c.squelch_close_db).toFixed(1)} dB</td>
         <td class="mono">${c.hangtime_ms} ms</td>
@@ -820,6 +823,7 @@ function renderChannels() {
       document.getElementById('ch-pref-dev').value = ch.preferred_device_id || '';
       document.getElementById('ch-cw').checked = Boolean(ch.cw_filter);
       document.getElementById('ch-enabled').checked = Boolean(ch.enabled);
+      document.getElementById('ch-whisper-prompt').value = ch.whisper_prompt || '';
       window.scrollTo({ top: 0, behavior: 'smooth' });
     });
 
@@ -1329,6 +1333,7 @@ function resetChannelForm() {
   document.getElementById('ch-hang').value = '1200';
   document.getElementById('ch-cw').checked = true;
   document.getElementById('ch-enabled').checked = true;
+  document.getElementById('ch-whisper-prompt').value = '';
 }
 
 document.getElementById('btn-ch-cancel').addEventListener('click', resetChannelForm);
@@ -1356,6 +1361,9 @@ function openBulkChModal() {
   document.getElementById('bulk-sq-close').value = '6.0';
   document.getElementById('bulk-sq-close-val').textContent = '6.0';
   document.getElementById('bulk-pref-dev').value = '__keep__';
+  document.getElementById('bulk-apply-prompt').checked = false;
+  document.getElementById('bulk-whisper-prompt').disabled = true;
+  document.getElementById('bulk-whisper-prompt').value = '';
   bulkModal.classList.remove('hidden');
 }
 
@@ -1375,6 +1383,9 @@ document.getElementById('bulk-apply-sq-open').addEventListener('change', (e) => 
 });
 document.getElementById('bulk-apply-sq-close').addEventListener('change', (e) => {
   document.getElementById('bulk-sq-close').disabled = !e.target.checked;
+});
+document.getElementById('bulk-apply-prompt').addEventListener('change', (e) => {
+  document.getElementById('bulk-whisper-prompt').disabled = !e.target.checked;
 });
 document.getElementById('bulk-sq-open').addEventListener('input', (e) => {
   document.getElementById('bulk-sq-open-val').textContent = Number(e.target.value).toFixed(1);
@@ -1407,6 +1418,9 @@ document.getElementById('bulk-ch-form').addEventListener('submit', async (e) => 
   if (cwVal !== '') patch.cw_filter = Number(cwVal);
   const enVal = document.getElementById('bulk-enabled').value;
   if (enVal !== '') patch.enabled = Number(enVal);
+  if (document.getElementById('bulk-apply-prompt').checked) {
+    patch.whisper_prompt = document.getElementById('bulk-whisper-prompt').value.trim();
+  }
 
   if (Object.keys(patch).length === 0) {
     toast('Select or enter at least one field to update', true);
@@ -1445,6 +1459,7 @@ document.getElementById('channel-form').addEventListener('submit', async (e) => 
     preferred_device_id: document.getElementById('ch-pref-dev').value || null,
     cw_filter: document.getElementById('ch-cw').checked ? 1 : 0,
     enabled: document.getElementById('ch-enabled').checked ? 1 : 0,
+    whisper_prompt: document.getElementById('ch-whisper-prompt').value.trim(),
   };
 
   const id = document.getElementById('ch-id').value;

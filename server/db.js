@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS channels (
     enabled INTEGER NOT NULL DEFAULT 1,
     preferred_device_id INTEGER DEFAULT NULL REFERENCES devices(id) ON DELETE SET NULL,
     cw_filter INTEGER NOT NULL DEFAULT 1,
+    whisper_prompt TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -167,6 +168,11 @@ class CivicMeshDB {
 
   init() {
     this.db.exec(SCHEMA_SQL);
+    // Safe auto-migration for existing databases
+    const chCols = new Set(this.db.prepare('PRAGMA table_info(channels)').all().map((c) => c.name));
+    if (!chCols.has('whisper_prompt')) {
+      this.db.exec("ALTER TABLE channels ADD COLUMN whisper_prompt TEXT NOT NULL DEFAULT ''");
+    }
     const insSetting = this.db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
     for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
       insSetting.run(k, String(v));
@@ -290,16 +296,17 @@ class CivicMeshDB {
     const enabled = data.enabled === undefined ? 1 : data.enabled ? 1 : 0;
     const prefDev = data.preferred_device_id ? Number(data.preferred_device_id) : null;
     const cwFilter = data.cw_filter === undefined ? 1 : data.cw_filter ? 1 : 0;
+    const whisperPrompt = String(data.whisper_prompt || '').trim();
 
     const info = this.db
       .prepare(`
         INSERT INTO channels (
           freq_hz, label, modulation, bandwidth_hz,
           squelch_open_db, squelch_close_db, hangtime_ms,
-          enabled, preferred_device_id, cw_filter, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          enabled, preferred_device_id, cw_filter, whisper_prompt, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
-      .run(freqHz, label, modulation, bandwidthHz, sqOpen, sqClose, hangMs, enabled, prefDev, cwFilter, now, now);
+      .run(freqHz, label, modulation, bandwidthHz, sqOpen, sqClose, hangMs, enabled, prefDev, cwFilter, whisperPrompt, now, now);
 
     return this.getChannel(info.lastInsertRowid);
   }
@@ -319,6 +326,7 @@ class CivicMeshDB {
       enabled: (v) => (v ? 1 : 0),
       preferred_device_id: (v) => (v === null || v === '' ? null : Number(v)),
       cw_filter: (v) => (v ? 1 : 0),
+      whisper_prompt: (v) => String(v ?? '').trim(),
     };
 
     const sets = [];
@@ -350,6 +358,7 @@ class CivicMeshDB {
       enabled: (v) => (v ? 1 : 0),
       preferred_device_id: (v) => (v === null || v === '' ? null : Number(v)),
       cw_filter: (v) => (v ? 1 : 0),
+      whisper_prompt: (v) => String(v ?? '').trim(),
     };
 
     const sets = [];

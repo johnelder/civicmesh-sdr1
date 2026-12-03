@@ -166,7 +166,11 @@
             <input type="checkbox" id="ch-enabled" checked />
             <span>Channel Enabled</span>
           </label>
-          <div class="form-actions">
+          <label class="full-span">
+            Channel Whisper Prompt <span class="muted small">(appended after System Whisper Prompt before transcription)</span>
+            <textarea id="ch-whisper-prompt" rows="2" placeholder="Optional per-channel vocabulary, callsigns, agency names, or ATC terms (e.g. Portland Approach, altimeter, squawk, runway 28R)"></textarea>
+          </label>
+          <div class="form-actions full-span">
             <button type="submit" class="btn btn-primary" id="btn-ch-save">Save Channel</button>
           </div>
         </form>
@@ -265,6 +269,13 @@
                 <option value="1">Enable Selected</option>
                 <option value="0">Disable Selected</option>
               </select>
+            </label>
+            <label class="full-span">
+              <span class="bulk-field-head">
+                <input type="checkbox" id="bulk-apply-prompt" />
+                <span>Channel Whisper Prompt (appended after System Prompt)</span>
+              </span>
+              <textarea id="bulk-whisper-prompt" rows="2" placeholder="Leave blank while checked to clear prompt, or enter shared vocabulary for selected channels" disabled></textarea>
             </label>
             <div class="form-actions full-span">
               <button type="button" class="btn btn-secondary" id="btn-bulk-ch-cancel">Cancel</button>
@@ -437,7 +448,7 @@
             <input type="text" id="set-remote-url" placeholder="http://127.0.0.1:8080/inference" />
           </label>
           <label class="full-span">
-            Initial Prompt / Local Dispatch Vocabulary
+            System Whisper Prompt <span class="muted small">(base vocabulary applied to all channels; individual channel prompts are appended after this)</span>
             <textarea id="set-initial-prompt" rows="3"></textarea>
           </label>
           <label>
