@@ -2868,6 +2868,7 @@ def pack_discovery_spectrum_binary(
     *,
     active: bool,
     listening: bool,
+    browsing: bool = False,
     device_id: int,
     start_hz: int,
     end_hz: int,
@@ -2883,7 +2884,7 @@ def pack_discovery_spectrum_binary(
 ) -> bytes:
     """Pack 2048-bin spectrum + max-hold into a 4.1 KB binary Uint8 frame (0.5 dB/step, -130..-2.5 dB)."""
     n_bins = int(sweep_bins.size)
-    flags = (1 if active else 0) | (2 if listening else 0)
+    flags = (1 if active else 0) | (2 if listening else 0) | (4 if browsing else 0)
     nf_x10 = int(max(-32000, min(32000, round(float(noise_floor_db) * 10.0))))
     thr_x10 = int(max(-32000, min(32000, round(float(threshold_db) * 10.0))))
     hdr = SPECTRUM_HDR_STRUCT.pack(
@@ -2936,25 +2937,62 @@ class DiscoveryThread(threading.Thread):
         self.verify_queue: Dict[int, Dict[str, Any]] = {}
         self.listen_cfg: Optional[Dict[str, Any]] = None
         self.listen_changed = threading.Event()
+        self.browse_cfg: Optional[Dict[str, Any]] = None
+        self.browse_changed = threading.Event()
         self.reload_config(reset_traces=True)
 
     def stop(self) -> None:
         self.stop_event.set()
         self.listen_changed.set()
+        self.browse_changed.set()
 
     def start_listen(self, freq_hz: int, modulation: str = "nfm", bandwidth_hz: int = 12500) -> None:
         with self.cfg_lock:
+            self.browse_cfg = None
             self.listen_cfg = {
                 "freq_hz": int(freq_hz),
                 "modulation": str(modulation or "nfm").lower(),
                 "bandwidth_hz": int(bandwidth_hz or 12500),
             }
+        self.browse_changed.set()
         self.listen_changed.set()
 
     def stop_listen(self) -> None:
         with self.cfg_lock:
             self.listen_cfg = None
         self.listen_changed.set()
+
+    def start_or_update_browse(
+        self,
+        center_hz: Optional[int] = None,
+        vfo_hz: Optional[int] = None,
+        modulation: Optional[str] = None,
+        bandwidth_hz: Optional[int] = None,
+        audio_enabled: Optional[bool] = None,
+    ) -> None:
+        with self.cfg_lock:
+            self.listen_cfg = None
+            cur = dict(self.browse_cfg) if self.browse_cfg else {}
+            def_center = int(self.current_center_hz or ((self.cfg.get("start_hz", 150_000_000) + self.cfg.get("end_hz", 174_000_000)) // 2))
+            next_center = int(center_hz) if center_hz is not None else int(cur.get("center_hz") or def_center)
+            next_vfo = int(vfo_hz) if vfo_hz is not None else (int(cur["vfo_hz"]) if cur.get("vfo_hz") is not None else next_center)
+            next_mod = str(modulation or cur.get("modulation") or "auto").lower()
+            next_bw = int(bandwidth_hz) if bandwidth_hz is not None else int(cur.get("bandwidth_hz") or 12500)
+            next_audio = bool(audio_enabled) if audio_enabled is not None else bool(cur.get("audio_enabled", False))
+            self.browse_cfg = {
+                "center_hz": next_center,
+                "vfo_hz": next_vfo,
+                "modulation": next_mod,
+                "bandwidth_hz": next_bw,
+                "audio_enabled": next_audio,
+            }
+        self.listen_changed.set()
+        self.browse_changed.set()
+
+    def stop_browse(self) -> None:
+        with self.cfg_lock:
+            self.browse_cfg = None
+        self.browse_changed.set()
 
     def reload_config(self, reset_traces: bool = False) -> None:
         settings = self.db.get_settings()
@@ -3455,6 +3493,898 @@ class DiscoveryThread(threading.Thread):
                 )
             log.info("Discovery tuner %d exited live listen on %.4f MHz", self.device_id, freq_hz / 1e6)
 
+    def _run_browse_loop(
+        self,
+        sdr: Any,
+        rx_stream: Any,
+        actual_sr: int,
+        usable_ratio: float,
+        dc_exclude_hz: float,
+    ) -> None:
+        """Live Spectrum Browse Mode (SDR++/SDR# style):
+        - Parks SDR on a single center_hz showing the full usable device bandwidth at ~18 FPS.
+        - Zero hopping, zero hit-table spam.
+        - Clicking any signal inside the live span moves the VFO instantly with ZERO hardware retune!
+        - Starts muted until the user clicks a signal or unmutes, with full Auto Detect + 17 decoders."""
+        bw_defaults = {
+            "nfm": 12500, "fm": 25000, "wfm": 200000, "am": 10000, "usb": 3000, "lsb": 3000, "cw": 2000,
+            "pocsag": 12500, "aprs": 12500, "eas": 25000,
+            "dmr": 12500, "p25": 12500, "nxdn": 12500, "ysf": 12500, "dstar": 12500, "digital": 12500,
+        }
+        usable_bw = int(actual_sr * usable_ratio)
+        half_bw = usable_bw // 2
+
+        read_len = min(131_072, max(16_384, int(actual_sr * 0.03)))
+        read_len = (read_len // 1024) * 1024
+        iq_buf = np.empty(read_len, dtype=np.complex64)
+        settle_chunk = np.empty(min(32_768, max(8192, int(actual_sr * 0.012))), dtype=np.complex64)
+        settle_target = int(actual_sr * 0.025)
+        chunk_samples = 1600  # 100 ms @ 16 kHz
+
+        cur_center: Optional[int] = None
+        cur_vfo: Optional[int] = None
+        cur_req_mod = "auto"
+        active_mod = "nfm"
+        bw_hz = 12500
+        audio_enabled = False
+        chz: Optional[FFTChannelizer] = None
+        pipe: Optional[ChannelPipeline] = None
+        out_accum = np.empty(0, dtype=np.float32)
+
+        browse_bins = np.full(self.NUM_SPECTRUM_BINS, -110.0, dtype=np.float32)
+        browse_max = np.full(self.NUM_SPECTRUM_BINS, -110.0, dtype=np.float32)
+
+        decode_busy = threading.Lock()
+        auto_busy = threading.Lock()
+        pending_auto_res: List[Optional[Dict[str, Any]]] = [None]
+        last_dv_voice_mono = [0.0]
+        last_spec_mono = 0.0
+        last_auto_mono = 0.0
+        last_auto_sig: List[Tuple[Optional[str], Optional[str], Optional[float]]] = [(None, None, None)]
+        auto_locked = False
+        auto_wide_chunks: List[np.ndarray] = []
+        auto_nb_chunks: List[np.ndarray] = []
+        auto_wide_samples = 0
+        auto_nb_samples = 0
+        auto_target_wide = min(int(actual_sr * 0.16), 327_680)
+        browse_nf_db = [-100.0]
+        browse_snr_db = [0.0]
+        last_reported_pl = [None]
+
+        def _pick_initial_mod(req: str, v_hz: int) -> str:
+            if req != "auto":
+                return req
+            if 87_500_000 <= v_hz <= 108_500_000:
+                return "wfm"
+            if 118_000_000 <= v_hz <= 137_000_000:
+                return "am"
+            return "nfm"
+
+        def _build_vfo_channelizer(ctr: int, v_hz: int, m: str) -> Tuple[FFTChannelizer, ChannelPipeline, int]:
+            m_bw = int(bw_defaults.get(m, 12500))
+            v_ch = {
+                "id": 0,
+                "freq_hz": v_hz,
+                "label": f"Browse_{v_hz / 1e6:.4f}",
+                "modulation": m,
+                "bandwidth_hz": m_bw,
+                "squelch_open_db": 0.0,
+                "squelch_close_db": 0.0,
+                "hangtime_ms": 1000,
+                "cw_filter": 0,
+            }
+            c = FFTChannelizer(
+                sample_rate=actual_sr,
+                center_hz=ctr,
+                channels=[v_ch],
+                pre_trigger_ms=0,
+                min_tx_ms=200,
+                device_id=self.device_id,
+            )
+            p = c.pipelines[0]
+            p.state = "recording"
+            return c, p, m_bw
+
+        def _emit_browse_status() -> None:
+            if not self.event_callback or cur_center is None:
+                return
+            self.event_callback(
+                {
+                    "type": "discovery_browse_status",
+                    "active": True,
+                    "center_hz": cur_center,
+                    "vfo_hz": cur_vfo,
+                    "start_hz": cur_center - half_bw,
+                    "end_hz": cur_center + half_bw,
+                    "usable_bw_hz": usable_bw,
+                    "sample_rate": actual_sr,
+                    "modulation": cur_req_mod,
+                    "active_modulation": active_mod,
+                    "bandwidth_hz": bw_hz,
+                    "audio_enabled": audio_enabled,
+                    "device_id": self.device_id,
+                    "device_label": self.device_cfg["label"],
+                }
+            )
+
+        def _emit_autodetect(v_hz: int, det_mode: Optional[str], detail: str, ctcss: Optional[float], conf: int) -> None:
+            sig_key = (det_mode, detail, round(ctcss, 1) if ctcss else None)
+            if sig_key == last_auto_sig[0]:
+                return
+            last_auto_sig[0] = sig_key
+            if self.event_callback:
+                self.event_callback(
+                    {
+                        "type": "discovery_autodetect",
+                        "freq_hz": v_hz,
+                        "detected_mode": det_mode,
+                        "detail": detail,
+                        "ctcss_hz": round(float(ctcss), 1) if ctcss else None,
+                        "confidence": int(conf),
+                    }
+                )
+
+        def _emit_pcm_chunk(pcm_f32: np.ndarray, source: str = "analog") -> None:
+            if not self.event_callback or pcm_f32.size == 0 or pipe is None or cur_vfo is None:
+                return
+            pcm16 = (np.clip(pcm_f32, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+            self.event_callback(
+                {
+                    "type": "discovery_audio",
+                    "freq_hz": cur_vfo,
+                    "modulation": active_mod,
+                    "source": source,
+                    "sample_rate": AUDIO_RATE,
+                    "pcm16_b64": base64.b64encode(pcm16).decode("ascii"),
+                    "snr_db": round(float(pipe.snr_db), 1),
+                    "rssi_db": round(float(pipe.rssi_db), 1),
+                    "noise_floor_db": round(float(pipe.noise_floor_db), 1),
+                    "ctcss_hz": pipe.detected_ctcss_hz,
+                }
+            )
+
+        def _bg_classify(w_iq: np.ndarray, ctr_snap: int, nb_iq: np.ndarray, nb_fs: float, v_snap: int) -> None:
+            try:
+                res = classify_signal_iq(w_iq, float(actual_sr), float(ctr_snap), nb_iq, nb_fs, float(v_snap))
+                res["_vfo_hz"] = v_snap
+                pending_auto_res[0] = res
+            except Exception as exc:
+                log.debug("Browse auto-detect error: %s", exc)
+            finally:
+                auto_busy.release()
+
+        def _bg_decode_text(v_snap: int, m_snap: str, buf_22k: np.ndarray) -> None:
+            try:
+                txt, _ = run_multimon_ng(m_snap, buf_22k)
+                if txt and self.event_callback:
+                    self.event_callback(
+                        {
+                            "type": "discovery_decode",
+                            "freq_hz": v_snap,
+                            "modulation": m_snap,
+                            "text": txt,
+                            "timestamp": utc_now_iso(),
+                        }
+                    )
+                    _emit_autodetect(v_snap, m_snap, f"{m_snap.upper()} Frame Decoded", None, 99)
+            finally:
+                decode_busy.release()
+
+        def _bg_decode_voice(v_snap: int, m_snap: str, bw_snap: int, buf_48k: np.ndarray) -> None:
+            try:
+                v16, meta, is_enc, proto, had_sync = run_dsd_fme(m_snap, buf_48k, bw_snap)
+                proto_norm = (proto or m_snap).lower().split()[0]
+                if proto_norm not in ("dmr", "p25", "nxdn", "ysf", "dstar"):
+                    proto_norm = m_snap if m_snap in ("dmr", "p25", "nxdn", "ysf", "dstar") else "digital"
+                if v16 is not None and v16.size >= 800:
+                    last_dv_voice_mono[0] = time.monotonic()
+                    for pos in range(0, v16.size, chunk_samples):
+                        seg = v16[pos : pos + chunk_samples]
+                        if seg.size > 0:
+                            _emit_pcm_chunk(seg, source="dsd-fme")
+                    if self.event_callback:
+                        self.event_callback(
+                            {
+                                "type": "discovery_decode",
+                                "freq_hz": v_snap,
+                                "modulation": m_snap,
+                                "text": f"[Voice] {meta or proto}",
+                                "timestamp": utc_now_iso(),
+                            }
+                        )
+                    _emit_autodetect(v_snap, proto_norm, meta or f"{proto_norm.upper()} Voice", None, 99)
+                elif (is_enc or had_sync) and self.event_callback:
+                    msg = f"[Encrypted {proto}] {meta}" if is_enc else f"[{proto} Sync/Data] {meta or 'No voice frames'}"
+                    self.event_callback(
+                        {
+                            "type": "discovery_decode",
+                            "freq_hz": v_snap,
+                            "modulation": m_snap,
+                            "text": msg.strip(),
+                            "timestamp": utc_now_iso(),
+                        }
+                    )
+                    _emit_autodetect(v_snap, proto_norm, meta or ("Encrypted" if is_enc else "Sync Lock"), None, 98)
+            finally:
+                decode_busy.release()
+
+        try:
+            while not self.stop_event.is_set():
+                with self.cfg_lock:
+                    bc = dict(self.browse_cfg) if self.browse_cfg else None
+                    lc = self.listen_cfg
+                if bc is None or lc is not None:
+                    break
+                self.browse_changed.clear()
+
+                req_center = max(1_000_000, int(bc["center_hz"]))
+                req_vfo = int(bc["vfo_hz"]) if bc.get("vfo_hz") is not None else req_center
+                # Clamp VFO within active visible span [req_center - half_bw, req_center + half_bw]
+                req_vfo = max(req_center - half_bw + 10_000, min(req_center + half_bw - 10_000, req_vfo))
+                req_mod = str(bc.get("modulation") or "auto").lower()
+                req_audio = bool(bc.get("audio_enabled", False))
+
+                center_changed = req_center != cur_center
+                vfo_changed = req_vfo != cur_vfo
+                mod_changed = req_mod != cur_req_mod
+                audio_changed = req_audio != audio_enabled
+
+                if center_changed:
+                    cur_center = req_center
+                    self.current_center_hz = cur_center
+                    sdr.setFrequency(SOAPY_SDR_RX, 0, float(cur_center))
+                    flushed = 0
+                    t_fl = time.monotonic()
+                    while flushed < settle_target and (time.monotonic() - t_fl) < 0.2 and not self.stop_event.is_set():
+                        fl_res = sdr.readStream(rx_stream, [settle_chunk], len(settle_chunk), timeoutUs=80_000)
+                        if fl_res.ret > 0:
+                            flushed += int(fl_res.ret)
+                    browse_max[:] = -110.0
+                    log.info(
+                        "Browse tuner %d tuned center %.4f MHz (span %.2f MHz)",
+                        self.device_id,
+                        cur_center / 1e6,
+                        usable_bw / 1e6,
+                    )
+
+                if center_changed or vfo_changed or mod_changed or audio_changed or chz is None:
+                    cur_vfo = req_vfo
+                    cur_req_mod = req_mod
+                    audio_enabled = req_audio
+                    if vfo_changed or mod_changed or center_changed or chz is None:
+                        active_mod = _pick_initial_mod(cur_req_mod, cur_vfo)
+                        chz, pipe, bw_hz = _build_vfo_channelizer(cur_center, cur_vfo, active_mod)
+                        out_accum = np.empty(0, dtype=np.float32)
+                        auto_locked = False
+                        last_auto_sig[0] = (None, None, None)
+                        last_reported_pl[0] = None
+                        pending_auto_res[0] = None
+                        auto_wide_chunks.clear()
+                        auto_nb_chunks.clear()
+                        auto_wide_samples = 0
+                        auto_nb_samples = 0
+                        last_auto_mono = 0.0
+                        if cur_req_mod == "auto" and audio_enabled:
+                            _emit_autodetect(cur_vfo, None, "Scanning signal...", None, 0)
+                    _emit_browse_status()
+
+                sr_res = sdr.readStream(rx_stream, [iq_buf], read_len, timeoutUs=200_000)
+                if sr_res.ret <= 0:
+                    if sr_res.ret == getattr(SoapySDR, "SOAPY_SDR_OVERFLOW", -4):
+                        self.overflow_count += 1
+                    continue
+
+                iq_slice = iq_buf[: sr_res.ret]
+                now_b = time.monotonic()
+
+                # High-FPS (~18 Hz) live binary FFT across exact device usable bandwidth
+                if (now_b - last_spec_mono) >= 0.055 and self.event_callback and cur_center is not None:
+                    last_spec_mono = now_b
+                    try:
+                        fft_n = 65536 if actual_sr >= 5_500_000 else 32768
+                        fft_iq = iq_slice[:fft_n] if iq_slice.size > fft_n else iq_slice
+                        _, b_nf, u_f, u_d = analyze_discovery_spectrum(
+                            iq=fft_iq,
+                            sample_rate=actual_sr,
+                            center_hz=cur_center,
+                            step_hz=12500,
+                            threshold_db=99.0,  # Pure visual browse — no hit scanning!
+                            usable_ratio=usable_ratio,
+                            dc_exclude_hz=dc_exclude_hz,
+                            dc_interpolate=True,
+                        )
+                        browse_nf_db[0] = float(b_nf)
+                        b_start = cur_center - half_bw
+                        b_end = cur_center + half_bw
+                        if u_f.size > 0 and b_end > b_start:
+                            if cur_vfo is not None:
+                                near_sig = np.abs(u_f - float(cur_vfo)) <= max(12_500.0, bw_hz * 0.5)
+                                if np.any(near_sig):
+                                    browse_snr_db[0] = float(np.max(u_d[near_sig]) - b_nf)
+                            b_ids = np.clip(
+                                ((u_f - b_start) / float(b_end - b_start) * (self.NUM_SPECTRUM_BINS - 1)).astype(np.int64),
+                                0,
+                                self.NUM_SPECTRUM_BINS - 1,
+                            )
+                            hop_bins = np.full(self.NUM_SPECTRUM_BINS, -150.0, dtype=np.float32)
+                            np.maximum.at(hop_bins, b_ids, u_d)
+                            mask_upd = hop_bins > -149.0
+                            browse_bins[mask_upd] = hop_bins[mask_upd]
+                            np.maximum(browse_max, browse_bins, out=browse_max)
+                            bin_frame = pack_discovery_spectrum_binary(
+                                active=True,
+                                listening=audio_enabled,
+                                browsing=True,
+                                device_id=self.device_id,
+                                start_hz=b_start,
+                                end_hz=b_end,
+                                center_hz=cur_vfo if cur_vfo is not None else cur_center,
+                                hop_index=0,
+                                hop_count=1,
+                                noise_floor_db=b_nf,
+                                threshold_db=float(self.cfg.get("threshold_db", 11.0)),
+                                sweep_bins=browse_bins,
+                                max_hold_bins=browse_max,
+                                slice_b0=0,
+                                slice_b1=self.NUM_SPECTRUM_BINS,
+                            )
+                            self.event_callback(bin_frame)
+                    except Exception:
+                        pass
+
+                # Skip demodulation completely while muted (0% demod CPU until user clicks a signal!)
+                if not audio_enabled or chz is None or pipe is None or cur_vfo is None:
+                    continue
+
+                y_bb = chz.extract_baseband_single(iq_slice)
+                if y_bb.size == 0:
+                    continue
+
+                # Apply completed Auto-Detect result & hot-switch VFO demodulator in-place
+                det_res = pending_auto_res[0]
+                if det_res is not None:
+                    pending_auto_res[0] = None
+                    if det_res.get("_vfo_hz") == cur_vfo:
+                        det_mode = det_res.get("mode")
+                        det_conf = int(det_res.get("confidence") or 0)
+                        det_detail = str(det_res.get("detail") or "")
+                        det_ctcss = det_res.get("ctcss_hz")
+                        if det_mode and det_conf >= 75:
+                            auto_locked = True
+                            if cur_req_mod == "auto" and det_mode != active_mod:
+                                active_mod = det_mode
+                                chz, pipe, bw_hz = _build_vfo_channelizer(cur_center, cur_vfo, active_mod)
+                                out_accum = np.empty(0, dtype=np.float32)
+                                _emit_browse_status()
+                            _emit_autodetect(cur_vfo, det_mode, det_detail, det_ctcss, det_conf)
+                        elif cur_req_mod == "auto" and not auto_locked:
+                            _emit_autodetect(cur_vfo, None, det_detail or "Waiting for carrier...", None, 0)
+
+                if cur_req_mod == "auto":
+                    check_interval = 2.0 if auto_locked else 0.30
+                    if (now_b - last_auto_mono) >= check_interval:
+                        if auto_wide_samples < auto_target_wide:
+                            auto_wide_chunks.append(iq_slice.copy())
+                            auto_wide_samples += iq_slice.size
+                        if auto_nb_samples < int(chz.fs_ch * 0.35):
+                            auto_nb_chunks.append(y_bb.copy())
+                            auto_nb_samples += y_bb.size
+                        if auto_wide_samples >= min(auto_target_wide, 65536) and auto_nb_samples >= int(chz.fs_ch * 0.30):
+                            if auto_busy.acquire(blocking=False):
+                                w_cat = np.concatenate(auto_wide_chunks) if len(auto_wide_chunks) > 1 else auto_wide_chunks[0]
+                                nb_cat = np.concatenate(auto_nb_chunks) if len(auto_nb_chunks) > 1 else auto_nb_chunks[0]
+                                auto_wide_chunks.clear()
+                                auto_nb_chunks.clear()
+                                auto_wide_samples = 0
+                                auto_nb_samples = 0
+                                last_auto_mono = now_b
+                                threading.Thread(
+                                    target=_bg_classify,
+                                    args=(w_cat, cur_center, nb_cat, float(chz.fs_ch), cur_vfo),
+                                    daemon=True,
+                                ).start()
+
+                power = float(np.mean(y_bb.real * y_bb.real + y_bb.imag * y_bb.imag))
+                pipe.rssi_db = 10.0 * math.log10(power + 1e-12)
+                pipe.noise_floor_db = float(browse_nf_db[0])
+                pipe.snr_db = float(browse_snr_db[0])
+
+                audio_16k = pipe._demodulate(y_bb)
+                if audio_16k.size > 0:
+                    out_accum = np.concatenate((out_accum, audio_16k)) if out_accum.size else audio_16k
+
+                if pipe.detected_ctcss_hz and pipe.detected_ctcss_hz != last_reported_pl[0] and active_mod in ("nfm", "fm"):
+                    last_reported_pl[0] = pipe.detected_ctcss_hz
+                    _emit_autodetect(cur_vfo, active_mod, f"PL {pipe.detected_ctcss_hz:.1f} Hz", pipe.detected_ctcss_hz, 95)
+
+                is_dt = active_mod in DIGITAL_TEXT_MODES
+                is_dv = active_mod in DIGITAL_VOICE_MODES
+                while out_accum.size >= chunk_samples:
+                    seg = out_accum[:chunk_samples]
+                    out_accum = out_accum[chunk_samples:]
+                    if is_dv:
+                        if (time.monotonic() - last_dv_voice_mono[0]) > 1.8:
+                            _emit_pcm_chunk(seg * 0.22, source="raw")
+                    else:
+                        _emit_pcm_chunk(seg, source="analog")
+
+                if is_dt and pipe.digital_chunks_22k:
+                    total_22k = sum(c.size for c in pipe.digital_chunks_22k)
+                    if total_22k >= int(MULTIMON_RATE * 1.5):
+                        buf_22k = np.concatenate(pipe.digital_chunks_22k)
+                        pipe.digital_chunks_22k = []
+                        if decode_busy.acquire(blocking=False):
+                            threading.Thread(target=_bg_decode_text, args=(cur_vfo, active_mod, buf_22k), daemon=True).start()
+
+                if is_dv and pipe.digital_voice_chunks_48k:
+                    total_48k = sum(c.size for c in pipe.digital_voice_chunks_48k)
+                    if total_48k >= int(DSD_RATE * 1.2):
+                        buf_48k = np.concatenate(pipe.digital_voice_chunks_48k)
+                        pipe.digital_voice_chunks_48k = []
+                        if decode_busy.acquire(blocking=False):
+                            threading.Thread(target=_bg_decode_voice, args=(cur_vfo, active_mod, bw_hz, buf_48k), daemon=True).start()
+        finally:
+            self.browse_changed.clear()
+            if self.event_callback:
+                self.event_callback(
+                    {
+                        "type": "discovery_browse_status",
+                        "active": False,
+                        "center_hz": cur_center,
+                        "vfo_hz": None,
+                        "audio_enabled": False,
+                        "device_id": self.device_id,
+                        "device_label": self.device_cfg["label"],
+                    }
+                )
+            log.info("Discovery tuner %d exited Live Spectrum Browse mode", self.device_id)
+
+    def _run_browse_loop(
+        self,
+        sdr: Any,
+        rx_stream: Any,
+        actual_sr: int,
+        usable_ratio: float,
+        dc_exclude_hz: float,
+    ) -> None:
+        """Live Spectrum Browse Mode (SDR++/SDR# style):
+        - Parks SDR on a single center_hz showing the full usable device bandwidth at ~18 FPS.
+        - Zero hopping, zero hit-table spam.
+        - Clicking any signal inside the live span moves the VFO instantly with ZERO hardware retune!
+        - Starts muted until the user clicks a signal or unmutes, with full Auto Detect + 17 decoders."""
+        bw_defaults = {
+            "nfm": 12500, "fm": 25000, "wfm": 200000, "am": 10000, "usb": 3000, "lsb": 3000, "cw": 2000,
+            "pocsag": 12500, "aprs": 12500, "eas": 25000,
+            "dmr": 12500, "p25": 12500, "nxdn": 12500, "ysf": 12500, "dstar": 12500, "digital": 12500,
+        }
+        usable_bw = int(actual_sr * usable_ratio)
+        half_bw = usable_bw // 2
+
+        read_len = min(131_072, max(16_384, int(actual_sr * 0.03)))
+        read_len = (read_len // 1024) * 1024
+        iq_buf = np.empty(read_len, dtype=np.complex64)
+        settle_chunk = np.empty(min(32_768, max(8192, int(actual_sr * 0.012))), dtype=np.complex64)
+        settle_target = int(actual_sr * 0.025)
+        chunk_samples = 1600  # 100 ms @ 16 kHz
+
+        cur_center: Optional[int] = None
+        cur_vfo: Optional[int] = None
+        cur_req_mod = "auto"
+        active_mod = "nfm"
+        bw_hz = 12500
+        audio_enabled = False
+        chz: Optional[FFTChannelizer] = None
+        pipe: Optional[ChannelPipeline] = None
+        out_accum = np.empty(0, dtype=np.float32)
+
+        browse_bins = np.full(self.NUM_SPECTRUM_BINS, -110.0, dtype=np.float32)
+        browse_max = np.full(self.NUM_SPECTRUM_BINS, -110.0, dtype=np.float32)
+
+        decode_busy = threading.Lock()
+        auto_busy = threading.Lock()
+        pending_auto_res: List[Optional[Dict[str, Any]]] = [None]
+        last_dv_voice_mono = [0.0]
+        last_spec_mono = 0.0
+        last_auto_mono = 0.0
+        last_auto_sig: List[Tuple[Optional[str], Optional[str], Optional[float]]] = [(None, None, None)]
+        auto_locked = False
+        auto_wide_chunks: List[np.ndarray] = []
+        auto_nb_chunks: List[np.ndarray] = []
+        auto_wide_samples = 0
+        auto_nb_samples = 0
+        auto_target_wide = min(int(actual_sr * 0.16), 327_680)
+        browse_nf_db = [-100.0]
+        browse_snr_db = [0.0]
+        last_reported_pl = [None]
+
+        def _pick_initial_mod(req: str, v_hz: int) -> str:
+            if req != "auto":
+                return req
+            if 87_500_000 <= v_hz <= 108_500_000:
+                return "wfm"
+            if 118_000_000 <= v_hz <= 137_000_000:
+                return "am"
+            return "nfm"
+
+        def _build_vfo_channelizer(ctr: int, v_hz: int, m: str) -> Tuple[FFTChannelizer, ChannelPipeline, int]:
+            m_bw = int(bw_defaults.get(m, 12500))
+            v_ch = {
+                "id": 0,
+                "freq_hz": v_hz,
+                "label": f"Browse_{v_hz / 1e6:.4f}",
+                "modulation": m,
+                "bandwidth_hz": m_bw,
+                "squelch_open_db": 0.0,
+                "squelch_close_db": 0.0,
+                "hangtime_ms": 1000,
+                "cw_filter": 0,
+            }
+            c = FFTChannelizer(
+                sample_rate=actual_sr,
+                center_hz=ctr,
+                channels=[v_ch],
+                pre_trigger_ms=0,
+                min_tx_ms=200,
+                device_id=self.device_id,
+            )
+            p = c.pipelines[0]
+            p.state = "recording"
+            return c, p, m_bw
+
+        def _emit_browse_status() -> None:
+            if not self.event_callback or cur_center is None:
+                return
+            self.event_callback(
+                {
+                    "type": "discovery_browse_status",
+                    "active": True,
+                    "center_hz": cur_center,
+                    "vfo_hz": cur_vfo,
+                    "start_hz": cur_center - half_bw,
+                    "end_hz": cur_center + half_bw,
+                    "usable_bw_hz": usable_bw,
+                    "sample_rate": actual_sr,
+                    "modulation": cur_req_mod,
+                    "active_modulation": active_mod,
+                    "bandwidth_hz": bw_hz,
+                    "audio_enabled": audio_enabled,
+                    "device_id": self.device_id,
+                    "device_label": self.device_cfg["label"],
+                }
+            )
+
+        def _emit_autodetect(v_hz: int, det_mode: Optional[str], detail: str, ctcss: Optional[float], conf: int) -> None:
+            sig_key = (det_mode, detail, round(ctcss, 1) if ctcss else None)
+            if sig_key == last_auto_sig[0]:
+                return
+            last_auto_sig[0] = sig_key
+            if self.event_callback:
+                self.event_callback(
+                    {
+                        "type": "discovery_autodetect",
+                        "freq_hz": v_hz,
+                        "detected_mode": det_mode,
+                        "detail": detail,
+                        "ctcss_hz": round(float(ctcss), 1) if ctcss else None,
+                        "confidence": int(conf),
+                    }
+                )
+
+        def _emit_pcm_chunk(pcm_f32: np.ndarray, source: str = "analog") -> None:
+            if not self.event_callback or pcm_f32.size == 0 or pipe is None or cur_vfo is None:
+                return
+            pcm16 = (np.clip(pcm_f32, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+            self.event_callback(
+                {
+                    "type": "discovery_audio",
+                    "freq_hz": cur_vfo,
+                    "modulation": active_mod,
+                    "source": source,
+                    "sample_rate": AUDIO_RATE,
+                    "pcm16_b64": base64.b64encode(pcm16).decode("ascii"),
+                    "snr_db": round(float(pipe.snr_db), 1),
+                    "rssi_db": round(float(pipe.rssi_db), 1),
+                    "noise_floor_db": round(float(pipe.noise_floor_db), 1),
+                    "ctcss_hz": pipe.detected_ctcss_hz,
+                }
+            )
+
+        def _bg_classify(w_iq: np.ndarray, ctr_snap: int, nb_iq: np.ndarray, nb_fs: float, v_snap: int) -> None:
+            try:
+                res = classify_signal_iq(w_iq, float(actual_sr), float(ctr_snap), nb_iq, nb_fs, float(v_snap))
+                res["_vfo_hz"] = v_snap
+                pending_auto_res[0] = res
+            except Exception as exc:
+                log.debug("Browse auto-detect error: %s", exc)
+            finally:
+                auto_busy.release()
+
+        def _bg_decode_text(v_snap: int, m_snap: str, buf_22k: np.ndarray) -> None:
+            try:
+                txt, _ = run_multimon_ng(m_snap, buf_22k)
+                if txt and self.event_callback:
+                    self.event_callback(
+                        {
+                            "type": "discovery_decode",
+                            "freq_hz": v_snap,
+                            "modulation": m_snap,
+                            "text": txt,
+                            "timestamp": utc_now_iso(),
+                        }
+                    )
+                    _emit_autodetect(v_snap, m_snap, f"{m_snap.upper()} Frame Decoded", None, 99)
+            finally:
+                decode_busy.release()
+
+        def _bg_decode_voice(v_snap: int, m_snap: str, bw_snap: int, buf_48k: np.ndarray) -> None:
+            try:
+                v16, meta, is_enc, proto, had_sync = run_dsd_fme(m_snap, buf_48k, bw_snap)
+                proto_norm = (proto or m_snap).lower().split()[0]
+                if proto_norm not in ("dmr", "p25", "nxdn", "ysf", "dstar"):
+                    proto_norm = m_snap if m_snap in ("dmr", "p25", "nxdn", "ysf", "dstar") else "digital"
+                if v16 is not None and v16.size >= 800:
+                    last_dv_voice_mono[0] = time.monotonic()
+                    for pos in range(0, v16.size, chunk_samples):
+                        seg = v16[pos : pos + chunk_samples]
+                        if seg.size > 0:
+                            _emit_pcm_chunk(seg, source="dsd-fme")
+                    if self.event_callback:
+                        self.event_callback(
+                            {
+                                "type": "discovery_decode",
+                                "freq_hz": v_snap,
+                                "modulation": m_snap,
+                                "text": f"[Voice] {meta or proto}",
+                                "timestamp": utc_now_iso(),
+                            }
+                        )
+                    _emit_autodetect(v_snap, proto_norm, meta or f"{proto_norm.upper()} Voice", None, 99)
+                elif (is_enc or had_sync) and self.event_callback:
+                    msg = f"[Encrypted {proto}] {meta}" if is_enc else f"[{proto} Sync/Data] {meta or 'No voice frames'}"
+                    self.event_callback(
+                        {
+                            "type": "discovery_decode",
+                            "freq_hz": v_snap,
+                            "modulation": m_snap,
+                            "text": msg.strip(),
+                            "timestamp": utc_now_iso(),
+                        }
+                    )
+                    _emit_autodetect(v_snap, proto_norm, meta or ("Encrypted" if is_enc else "Sync Lock"), None, 98)
+            finally:
+                decode_busy.release()
+
+        try:
+            while not self.stop_event.is_set():
+                with self.cfg_lock:
+                    bc = dict(self.browse_cfg) if self.browse_cfg else None
+                    lc = self.listen_cfg
+                if bc is None or lc is not None:
+                    break
+                self.browse_changed.clear()
+
+                req_center = max(1_000_000, int(bc["center_hz"]))
+                req_vfo = int(bc["vfo_hz"]) if bc.get("vfo_hz") is not None else req_center
+                # Clamp VFO within active visible span [req_center - half_bw, req_center + half_bw]
+                req_vfo = max(req_center - half_bw + 10_000, min(req_center + half_bw - 10_000, req_vfo))
+                req_mod = str(bc.get("modulation") or "auto").lower()
+                req_audio = bool(bc.get("audio_enabled", False))
+
+                center_changed = req_center != cur_center
+                vfo_changed = req_vfo != cur_vfo
+                mod_changed = req_mod != cur_req_mod
+                audio_changed = req_audio != audio_enabled
+
+                if center_changed:
+                    cur_center = req_center
+                    self.current_center_hz = cur_center
+                    sdr.setFrequency(SOAPY_SDR_RX, 0, float(cur_center))
+                    flushed = 0
+                    t_fl = time.monotonic()
+                    while flushed < settle_target and (time.monotonic() - t_fl) < 0.2 and not self.stop_event.is_set():
+                        fl_res = sdr.readStream(rx_stream, [settle_chunk], len(settle_chunk), timeoutUs=80_000)
+                        if fl_res.ret > 0:
+                            flushed += int(fl_res.ret)
+                    browse_max[:] = -110.0
+                    log.info(
+                        "Browse tuner %d tuned center %.4f MHz (span %.2f MHz)",
+                        self.device_id,
+                        cur_center / 1e6,
+                        usable_bw / 1e6,
+                    )
+
+                if center_changed or vfo_changed or mod_changed or audio_changed or chz is None:
+                    cur_vfo = req_vfo
+                    cur_req_mod = req_mod
+                    audio_enabled = req_audio
+                    if vfo_changed or mod_changed or center_changed or chz is None:
+                        active_mod = _pick_initial_mod(cur_req_mod, cur_vfo)
+                        chz, pipe, bw_hz = _build_vfo_channelizer(cur_center, cur_vfo, active_mod)
+                        out_accum = np.empty(0, dtype=np.float32)
+                        auto_locked = False
+                        last_auto_sig[0] = (None, None, None)
+                        last_reported_pl[0] = None
+                        pending_auto_res[0] = None
+                        auto_wide_chunks.clear()
+                        auto_nb_chunks.clear()
+                        auto_wide_samples = 0
+                        auto_nb_samples = 0
+                        last_auto_mono = 0.0
+                        if cur_req_mod == "auto" and audio_enabled:
+                            _emit_autodetect(cur_vfo, None, "Scanning signal...", None, 0)
+                    _emit_browse_status()
+
+                sr_res = sdr.readStream(rx_stream, [iq_buf], read_len, timeoutUs=200_000)
+                if sr_res.ret <= 0:
+                    if sr_res.ret == getattr(SoapySDR, "SOAPY_SDR_OVERFLOW", -4):
+                        self.overflow_count += 1
+                    continue
+
+                iq_slice = iq_buf[: sr_res.ret]
+                now_b = time.monotonic()
+
+                # High-FPS (~18 Hz) live binary FFT across exact device usable bandwidth
+                if (now_b - last_spec_mono) >= 0.055 and self.event_callback and cur_center is not None:
+                    last_spec_mono = now_b
+                    try:
+                        fft_n = 65536 if actual_sr >= 5_500_000 else 32768
+                        fft_iq = iq_slice[:fft_n] if iq_slice.size > fft_n else iq_slice
+                        _, b_nf, u_f, u_d = analyze_discovery_spectrum(
+                            iq=fft_iq,
+                            sample_rate=actual_sr,
+                            center_hz=cur_center,
+                            step_hz=12500,
+                            threshold_db=99.0,  # Pure visual browse — no hit scanning!
+                            usable_ratio=usable_ratio,
+                            dc_exclude_hz=dc_exclude_hz,
+                            dc_interpolate=True,
+                        )
+                        browse_nf_db[0] = float(b_nf)
+                        b_start = cur_center - half_bw
+                        b_end = cur_center + half_bw
+                        if u_f.size > 0 and b_end > b_start:
+                            if cur_vfo is not None:
+                                near_sig = np.abs(u_f - float(cur_vfo)) <= max(12_500.0, bw_hz * 0.5)
+                                if np.any(near_sig):
+                                    browse_snr_db[0] = float(np.max(u_d[near_sig]) - b_nf)
+                            b_ids = np.clip(
+                                ((u_f - b_start) / float(b_end - b_start) * (self.NUM_SPECTRUM_BINS - 1)).astype(np.int64),
+                                0,
+                                self.NUM_SPECTRUM_BINS - 1,
+                            )
+                            hop_bins = np.full(self.NUM_SPECTRUM_BINS, -150.0, dtype=np.float32)
+                            np.maximum.at(hop_bins, b_ids, u_d)
+                            mask_upd = hop_bins > -149.0
+                            browse_bins[mask_upd] = hop_bins[mask_upd]
+                            np.maximum(browse_max, browse_bins, out=browse_max)
+                            bin_frame = pack_discovery_spectrum_binary(
+                                active=True,
+                                listening=audio_enabled,
+                                browsing=True,
+                                device_id=self.device_id,
+                                start_hz=b_start,
+                                end_hz=b_end,
+                                center_hz=cur_vfo if cur_vfo is not None else cur_center,
+                                hop_index=0,
+                                hop_count=1,
+                                noise_floor_db=b_nf,
+                                threshold_db=float(self.cfg.get("threshold_db", 11.0)),
+                                sweep_bins=browse_bins,
+                                max_hold_bins=browse_max,
+                                slice_b0=0,
+                                slice_b1=self.NUM_SPECTRUM_BINS,
+                            )
+                            self.event_callback(bin_frame)
+                    except Exception:
+                        pass
+
+                # Skip demodulation completely while muted (0% demod CPU until user clicks a signal!)
+                if not audio_enabled or chz is None or pipe is None or cur_vfo is None:
+                    continue
+
+                y_bb = chz.extract_baseband_single(iq_slice)
+                if y_bb.size == 0:
+                    continue
+
+                # Apply completed Auto-Detect result & hot-switch VFO demodulator in-place
+                det_res = pending_auto_res[0]
+                if det_res is not None:
+                    pending_auto_res[0] = None
+                    if det_res.get("_vfo_hz") == cur_vfo:
+                        det_mode = det_res.get("mode")
+                        det_conf = int(det_res.get("confidence") or 0)
+                        det_detail = str(det_res.get("detail") or "")
+                        det_ctcss = det_res.get("ctcss_hz")
+                        if det_mode and det_conf >= 75:
+                            auto_locked = True
+                            if cur_req_mod == "auto" and det_mode != active_mod:
+                                active_mod = det_mode
+                                chz, pipe, bw_hz = _build_vfo_channelizer(cur_center, cur_vfo, active_mod)
+                                out_accum = np.empty(0, dtype=np.float32)
+                                _emit_browse_status()
+                            _emit_autodetect(cur_vfo, det_mode, det_detail, det_ctcss, det_conf)
+                        elif cur_req_mod == "auto" and not auto_locked:
+                            _emit_autodetect(cur_vfo, None, det_detail or "Waiting for carrier...", None, 0)
+
+                if cur_req_mod == "auto":
+                    check_interval = 2.0 if auto_locked else 0.30
+                    if (now_b - last_auto_mono) >= check_interval:
+                        if auto_wide_samples < auto_target_wide:
+                            auto_wide_chunks.append(iq_slice.copy())
+                            auto_wide_samples += iq_slice.size
+                        if auto_nb_samples < int(chz.fs_ch * 0.35):
+                            auto_nb_chunks.append(y_bb.copy())
+                            auto_nb_samples += y_bb.size
+                        if auto_wide_samples >= min(auto_target_wide, 65536) and auto_nb_samples >= int(chz.fs_ch * 0.30):
+                            if auto_busy.acquire(blocking=False):
+                                w_cat = np.concatenate(auto_wide_chunks) if len(auto_wide_chunks) > 1 else auto_wide_chunks[0]
+                                nb_cat = np.concatenate(auto_nb_chunks) if len(auto_nb_chunks) > 1 else auto_nb_chunks[0]
+                                auto_wide_chunks.clear()
+                                auto_nb_chunks.clear()
+                                auto_wide_samples = 0
+                                auto_nb_samples = 0
+                                last_auto_mono = now_b
+                                threading.Thread(
+                                    target=_bg_classify,
+                                    args=(w_cat, cur_center, nb_cat, float(chz.fs_ch), cur_vfo),
+                                    daemon=True,
+                                ).start()
+
+                power = float(np.mean(y_bb.real * y_bb.real + y_bb.imag * y_bb.imag))
+                pipe.rssi_db = 10.0 * math.log10(power + 1e-12)
+                pipe.noise_floor_db = float(browse_nf_db[0])
+                pipe.snr_db = float(browse_snr_db[0])
+
+                audio_16k = pipe._demodulate(y_bb)
+                if audio_16k.size > 0:
+                    out_accum = np.concatenate((out_accum, audio_16k)) if out_accum.size else audio_16k
+
+                if pipe.detected_ctcss_hz and pipe.detected_ctcss_hz != last_reported_pl[0] and active_mod in ("nfm", "fm"):
+                    last_reported_pl[0] = pipe.detected_ctcss_hz
+                    _emit_autodetect(cur_vfo, active_mod, f"PL {pipe.detected_ctcss_hz:.1f} Hz", pipe.detected_ctcss_hz, 95)
+
+                is_dt = active_mod in DIGITAL_TEXT_MODES
+                is_dv = active_mod in DIGITAL_VOICE_MODES
+                while out_accum.size >= chunk_samples:
+                    seg = out_accum[:chunk_samples]
+                    out_accum = out_accum[chunk_samples:]
+                    if is_dv:
+                        if (time.monotonic() - last_dv_voice_mono[0]) > 1.8:
+                            _emit_pcm_chunk(seg * 0.22, source="raw")
+                    else:
+                        _emit_pcm_chunk(seg, source="analog")
+
+                if is_dt and pipe.digital_chunks_22k:
+                    total_22k = sum(c.size for c in pipe.digital_chunks_22k)
+                    if total_22k >= int(MULTIMON_RATE * 1.5):
+                        buf_22k = np.concatenate(pipe.digital_chunks_22k)
+                        pipe.digital_chunks_22k = []
+                        if decode_busy.acquire(blocking=False):
+                            threading.Thread(target=_bg_decode_text, args=(cur_vfo, active_mod, buf_22k), daemon=True).start()
+
+                if is_dv and pipe.digital_voice_chunks_48k:
+                    total_48k = sum(c.size for c in pipe.digital_voice_chunks_48k)
+                    if total_48k >= int(DSD_RATE * 1.2):
+                        buf_48k = np.concatenate(pipe.digital_voice_chunks_48k)
+                        pipe.digital_voice_chunks_48k = []
+                        if decode_busy.acquire(blocking=False):
+                            threading.Thread(target=_bg_decode_voice, args=(cur_vfo, active_mod, bw_hz, buf_48k), daemon=True).start()
+        finally:
+            self.browse_changed.clear()
+            if self.event_callback:
+                self.event_callback(
+                    {
+                        "type": "discovery_browse_status",
+                        "active": False,
+                        "center_hz": cur_center,
+                        "vfo_hz": None,
+                        "audio_enabled": False,
+                        "device_id": self.device_id,
+                        "device_label": self.device_cfg["label"],
+                    }
+                )
+            log.info("Discovery tuner %d exited Live Spectrum Browse mode", self.device_id)
+
     def _verify_candidate_signal(
         self,
         sdr: Any,
@@ -3634,6 +4564,11 @@ class DiscoveryThread(threading.Thread):
             while not self.stop_event.is_set():
                 with self.cfg_lock:
                     lc = dict(self.listen_cfg) if self.listen_cfg else None
+                    bc = dict(self.browse_cfg) if self.browse_cfg else None
+                if bc is not None:
+                    self._run_browse_loop(sdr, rx_stream, actual_sr, usable_ratio, dc_exclude_hz)
+                    last_tuned_hz = None
+                    continue
                 if lc is not None:
                     self._run_listen_loop(sdr, rx_stream, actual_sr, lc)
                     last_tuned_hz = None  # Force clean retune when returning from live listen
@@ -4848,6 +5783,38 @@ class DSPManager:
                 for dt in dts:
                     dt.stop_listen()
             await asyncio.to_thread(_stop_listen)
+        elif cmd == "discovery_browse":
+            dev_id = msg.get("device_id")
+            center_hz = msg.get("center_hz")
+            vfo_hz = msg.get("vfo_hz")
+            mod = msg.get("modulation")
+            bw = msg.get("bandwidth_hz")
+            audio_en = msg.get("audio_enabled")
+            def _do_browse():
+                with self.lock:
+                    dt = (
+                        self.discovery_threads.get(int(dev_id))
+                        if dev_id is not None and int(dev_id) in self.discovery_threads
+                        else next(iter(self.discovery_threads.values()), None)
+                    )
+                if dt is not None:
+                    dt.start_or_update_browse(
+                        center_hz=int(center_hz) if center_hz is not None else None,
+                        vfo_hz=int(vfo_hz) if vfo_hz is not None else None,
+                        modulation=str(mod).lower() if mod is not None else None,
+                        bandwidth_hz=int(bw) if bw is not None else None,
+                        audio_enabled=bool(audio_en) if audio_en is not None else None,
+                    )
+                else:
+                    log.warning("discovery_browse requested but no DiscoveryThread active")
+            await asyncio.to_thread(_do_browse)
+        elif cmd == "discovery_browse_stop":
+            def _stop_browse():
+                with self.lock:
+                    dts = list(self.discovery_threads.values())
+                for dt in dts:
+                    dt.stop_browse()
+            await asyncio.to_thread(_stop_browse)
         elif cmd in ("reload_plan", "update_channels", "update_settings", "start_device", "toggle_device"):
             plan = await asyncio.to_thread(self.reload_plan)
             self.push_ws_event({"type": "plan_updated", "plan": plan})

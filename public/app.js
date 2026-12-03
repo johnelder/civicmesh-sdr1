@@ -19,6 +19,22 @@ const state = {
   zoomGraphWin: '60s',
   discovery: { active: false, bins_db: [], max_hold_db: [] },
   discoveryListen: { active: false, freq_hz: null, modulation: 'nfm', bandwidth_hz: 12500, device_id: null, device_label: '' },
+  discoveryBrowse: {
+    active: false,
+    center_hz: null,
+    vfo_hz: null,
+    start_hz: null,
+    end_hz: null,
+    usable_bw_hz: 0,
+    sample_rate: 0,
+    modulation: 'auto',
+    active_modulation: 'nfm',
+    bandwidth_hz: 12500,
+    audio_enabled: false,
+    device_id: null,
+    device_label: '',
+  },
+  discUiMode: 'sweep',
   discoveredSignals: [],
   discoveredHiddenCount: 0,
   schedules: [],
@@ -2173,15 +2189,21 @@ function ingestBinarySpectrumFrame(arrayBuf) {
 
   const key = `${Math.round(startHz)}:${Math.round(endHz)}:${nBins}`;
   if (discView.spanKey && discView.spanKey !== key) {
+    const prevParts = discView.spanKey.split(':');
+    const prevSpan = prevParts.length >= 2 ? (Number(prevParts[1]) - Number(prevParts[0])) : 0;
+    const nextSpan = Math.round(endHz) - Math.round(startHz);
+    const isBrowsingFrame = (flags & 4) !== 0;
     discView.localMaxHoldU8 = null;
-    discView.zoom = 1.0;
-    discView.panCenter = 0.5;
-    discView.smoothNf = null;
-    discView.smoothPeak = null;
-    discView.latchedMinDb = null;
-    discView.latchedMaxDb = null;
+    if (!isBrowsingFrame || Math.abs(nextSpan - prevSpan) > 50000) {
+      discView.zoom = 1.0;
+      discView.panCenter = 0.5;
+      discView.smoothNf = null;
+      discView.smoothPeak = null;
+      discView.latchedMinDb = null;
+      discView.latchedMaxDb = null;
+      ensureDiscWfEngine()?.clear();
+    }
     clearDiscDpxGrid();
-    ensureDiscWfEngine()?.clear();
     discView.dirtyGrid = true;
     syncDiscToolbar();
   }
@@ -2203,6 +2225,7 @@ function ingestBinarySpectrumFrame(arrayBuf) {
     ...(state.discovery || {}),
     active: (flags & 1) !== 0,
     listening: (flags & 2) !== 0,
+    browsing: (flags & 4) !== 0,
     device_id: deviceId,
     start_hz: startHz,
     end_hz: endHz,
@@ -2570,8 +2593,8 @@ function paintDiscDpxLayer(cssW, binsU8, bounds, dbRange) {
   ctx.restore();
 }
 
-// Layer 3 (Top Overlay Canvases): clearRect + 1D FFT stroke + max-hold + cursor + crosshair (< 0.4 ms!)
-function paintDiscOverlayLayers(cssW, binsU8, maxHoldU8, bounds, dbRange, cursorHz, isListening) {
+// Layer 3 (Top Overlay Canvases): clearRect + 1D FFT stroke + max-hold + cursor + VFO passband + crosshair (< 0.4 ms!)
+function paintDiscOverlayLayers(cssW, binsU8, maxHoldU8, bounds, dbRange, cursorHz, isListening, isBrowsing = false) {
   const liveEl = document.getElementById('disc-fft-live');
   const wfOvEl = document.getElementById('disc-wf-overlay');
   const dpr = window.devicePixelRatio || 1;
@@ -2584,6 +2607,30 @@ function paintDiscOverlayLayers(cssW, binsU8, maxHoldU8, bounds, dbRange, cursor
   const plotW = cssW - padL - padR;
   const plotH = fftH - padT - padB;
   const disc = state.discovery || {};
+  const browse = state.discoveryBrowse || {};
+  const listen = state.discoveryListen || {};
+
+  // Compute VFO passband shading bounds when browsing or listening
+  let vfoLoHz = null;
+  let vfoHiHz = null;
+  let vfoMuted = false;
+  if (cursorHz !== null && (isBrowsing || isListening)) {
+    const src = isBrowsing ? browse : listen;
+    vfoMuted = isBrowsing && !browse.audio_enabled;
+    const m = String(src.detected_mode || src.active_modulation || src.modulation || 'nfm').toLowerCase();
+    const bwDefaults = { wfm: 200000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+    const bwHz = Number(bwDefaults[m] || src.bandwidth_hz || 12500);
+    if (m === 'usb') {
+      vfoLoHz = cursorHz;
+      vfoHiHz = cursorHz + bwHz;
+    } else if (m === 'lsb') {
+      vfoLoHz = cursorHz - bwHz;
+      vfoHiHz = cursorHz;
+    } else {
+      vfoLoHz = cursorHz - bwHz / 2;
+      vfoHiHz = cursorHz + bwHz / 2;
+    }
+  }
 
   if (liveEl) {
     syncCanvasDpr(liveEl, cssW, fftH);
@@ -2596,7 +2643,10 @@ function paintDiscOverlayLayers(cssW, binsU8, maxHoldU8, bounds, dbRange, cursor
     if (!binsU8 || !binsU8.length) {
       ctx.fillStyle = '#64748b';
       ctx.font = '13px sans-serif';
-      ctx.fillText('No sweep spectrum data yet — click "Start Sweep" above', padL + 20, padT + plotH / 2);
+      const emptyMsg = state.discUiMode === 'browse'
+        ? 'No live spectrum yet — select a tuner and click "Start Browse" or a Quick Band Jump above'
+        : 'No sweep spectrum data yet — click "Start Sweep" above';
+      ctx.fillText(emptyMsg, padL + 20, padT + plotH / 2);
       ctx.restore();
     } else {
       const { minDb, maxDb } = dbRange;
@@ -2658,13 +2708,34 @@ function paintDiscOverlayLayers(cssW, binsU8, maxHoldU8, bounds, dbRange, cursor
       ctx.rect(padL, padT, plotW, plotH);
       ctx.clip();
 
+      // VFO Passband Filter Box (behind traces for crisp SDR++ look)
+      if (vfoLoHz !== null && vfoHiHz !== null && vfoHiHz >= bounds.viewStartHz && vfoLoHz <= bounds.viewEndHz) {
+        let bx0 = padL + ((vfoLoHz - bounds.viewStartHz) / bounds.viewSpan) * plotW;
+        let bx1 = padL + ((vfoHiHz - bounds.viewStartHz) / bounds.viewSpan) * plotW;
+        if (bx1 - bx0 < 5) {
+          const mid = (bx0 + bx1) / 2;
+          bx0 = mid - 2.5;
+          bx1 = mid + 2.5;
+        }
+        ctx.fillStyle = vfoMuted ? 'rgba(148, 163, 184, 0.14)' : 'rgba(34, 197, 94, 0.17)';
+        ctx.fillRect(bx0, padT, bx1 - bx0, plotH);
+        ctx.strokeStyle = vfoMuted ? 'rgba(148, 163, 184, 0.42)' : 'rgba(34, 197, 94, 0.48)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(bx0, padT);
+        ctx.lineTo(bx0, padT + plotH);
+        ctx.moveTo(bx1, padT);
+        ctx.lineTo(bx1, padT + plotH);
+        ctx.stroke();
+      }
+
       if (maxHoldU8 && maxHoldU8.length === n) {
         strokeTrace(maxHoldU8, 'rgba(245, 158, 11, 0.78)', 1.15, false);
       }
       strokeTrace(binsU8, '#38bdf8', 1.35, true);
 
-      // Detection threshold dashed red line
-      if (disc.noise_floor_db != null && disc.threshold_db != null) {
+      // Detection threshold dashed red line (hidden in Live Browse mode)
+      if (!isBrowsing && disc.noise_floor_db != null && disc.threshold_db != null) {
         const thrDb = Number(disc.noise_floor_db) + Number(disc.threshold_db);
         const ty = dbToY(thrDb);
         ctx.save();
@@ -2686,23 +2757,25 @@ function paintDiscOverlayLayers(cssW, binsU8, maxHoldU8, bounds, dbRange, cursor
         ctx.restore();
       }
 
-      // Active green sweep / listen cursor
+      // Active green sweep / listen / VFO cursor
       if (cursorHz !== null && cursorHz >= bounds.viewStartHz && cursorHz <= bounds.viewEndHz) {
         const cx = padL + ((cursorHz - bounds.viewStartHz) / bounds.viewSpan) * plotW;
-        ctx.strokeStyle = '#22c55e';
-        ctx.lineWidth = isListening ? 2 : 1.5;
+        ctx.strokeStyle = vfoMuted ? '#94a3b8' : '#22c55e';
+        ctx.lineWidth = (isListening || isBrowsing) ? 2 : 1.5;
         ctx.beginPath();
         ctx.moveTo(cx, padT);
         ctx.lineTo(cx, padT + plotH);
         ctx.stroke();
-        if (isListening) {
-          const lbl = `LISTEN ${(cursorHz / 1e6).toFixed(4)} MHz`;
+        if (isListening || isBrowsing) {
+          const lbl = isBrowsing
+            ? `VFO ${(cursorHz / 1e6).toFixed(4)} MHz${vfoMuted ? ' (MUTED)' : ''}`
+            : `LISTEN ${(cursorHz / 1e6).toFixed(4)} MHz`;
           ctx.font = '10px ui-monospace, monospace';
           const tw = ctx.measureText(lbl).width;
           const lx = Math.min(padL + plotW - tw - 10, Math.max(padL + 4, cx + 6));
-          ctx.fillStyle = 'rgba(5, 46, 22, 0.88)';
+          ctx.fillStyle = vfoMuted ? 'rgba(30, 41, 59, 0.90)' : 'rgba(5, 46, 22, 0.88)';
           ctx.fillRect(lx - 3, padT + 3, tw + 6, 14);
-          ctx.fillStyle = '#4ade80';
+          ctx.fillStyle = vfoMuted ? '#cbd5e1' : '#4ade80';
           ctx.fillText(lbl, lx, padT + 13);
         }
       }
@@ -2741,7 +2814,9 @@ function paintDiscOverlayLayers(cssW, binsU8, maxHoldU8, bounds, dbRange, cursor
             : Math.round(hHz / 100) * 100;
           const line1 = `${(displayHz / 1e6).toFixed(4)} MHz${discView.gridSnap ? '' : ' (free)'}`;
           const line2 = `Live ${liveDb.toFixed(1)} dB (${snrDb >= 0 ? '+' : ''}${snrDb.toFixed(1)} SNR)`;
-          const line3 = `Peak ${mhDb.toFixed(1)} dB · Click to Listen`;
+          const line3 = isBrowsing
+            ? `Peak ${mhDb.toFixed(1)} dB · Click to Tune VFO`
+            : `Peak ${mhDb.toFixed(1)} dB · Click to Listen`;
           ctx.font = '10px ui-monospace, monospace';
           const boxW = Math.max(ctx.measureText(line1).width, ctx.measureText(line2).width, ctx.measureText(line3).width) + 14;
           const boxH = 44;
@@ -2769,7 +2844,7 @@ function paintDiscOverlayLayers(cssW, binsU8, maxHoldU8, bounds, dbRange, cursor
     }
   }
 
-  // Waterfall top overlay (Layer 3): ONLY grid hairlines + green cursor + hover hairline (< 0.05 ms!)
+  // Waterfall top overlay (Layer 3): ONLY grid hairlines + VFO passband + green cursor + hover hairline (< 0.05 ms!)
   if (wfOvEl && discView.showWaterfall) {
     syncCanvasDpr(wfOvEl, cssW, wfH);
     const ctx = wfOvEl.getContext('2d');
@@ -2788,10 +2863,24 @@ function paintDiscOverlayLayers(cssW, binsU8, maxHoldU8, bounds, dbRange, cursor
       ctx.stroke();
     }
 
+    if (vfoLoHz !== null && vfoHiHz !== null && vfoHiHz >= bounds.viewStartHz && vfoLoHz <= bounds.viewEndHz) {
+      let bx0 = padL + ((vfoLoHz - bounds.viewStartHz) / bounds.viewSpan) * plotW;
+      let bx1 = padL + ((vfoHiHz - bounds.viewStartHz) / bounds.viewSpan) * plotW;
+      if (bx1 - bx0 < 4) {
+        const mid = (bx0 + bx1) / 2;
+        bx0 = mid - 2;
+        bx1 = mid + 2;
+      }
+      ctx.fillStyle = vfoMuted ? 'rgba(148, 163, 184, 0.10)' : 'rgba(34, 197, 94, 0.14)';
+      ctx.fillRect(bx0, 0, bx1 - bx0, wfH);
+    }
+
     if (cursorHz !== null && cursorHz >= bounds.viewStartHz && cursorHz <= bounds.viewEndHz) {
       const cx = padL + ((cursorHz - bounds.viewStartHz) / bounds.viewSpan) * plotW;
-      ctx.strokeStyle = isListening ? 'rgba(34, 197, 94, 0.92)' : 'rgba(34, 197, 94, 0.55)';
-      ctx.lineWidth = isListening ? 1.8 : 1.2;
+      ctx.strokeStyle = vfoMuted
+        ? 'rgba(148, 163, 184, 0.72)'
+        : ((isListening || isBrowsing) ? 'rgba(34, 197, 94, 0.92)' : 'rgba(34, 197, 94, 0.55)');
+      ctx.lineWidth = (isListening || isBrowsing) ? 1.8 : 1.2;
       ctx.beginPath();
       ctx.moveTo(cx, 0);
       ctx.lineTo(cx, wfH);
@@ -2824,12 +2913,25 @@ function updateDiscHeaderMeta() {
   const metaEl = document.getElementById('disc-sweep-meta');
   if (!badge || !metaEl) return;
 
+  const browse = state.discoveryBrowse || {};
+  const isBrowsing = Boolean(browse.active && browse.center_hz);
   const listen = state.discoveryListen || {};
   const isListening = Boolean(listen.active && listen.freq_hz);
   const fpsStr = discView.hopsPerSec > 0.2 ? ` · ${discView.hopsPerSec.toFixed(1)} Hz` : '';
   const engTag = ` · ${discView.wfMode}`;
 
-  if (isListening) {
+  if (isBrowsing) {
+    badge.className = 'badge badge-blue';
+    badge.textContent = 'LIVE BROWSE';
+    if (tabBadge) tabBadge.classList.remove('hidden');
+    const spanHz = Number(browse.usable_bw_hz || (disc.end_hz && disc.start_hz ? disc.end_hz - disc.start_hz : 0));
+    const spanStr = spanHz > 0 ? ` · Span ${(spanHz / 1e6).toFixed(2)} MHz` : '';
+    const vfoTag = browse.audio_enabled
+      ? ` · VFO ${fmtMHz(browse.vfo_hz)} (${String(browse.modulation || 'auto').toUpperCase()})`
+      : ' · Muted';
+    metaEl.textContent =
+      `${browse.device_label || disc.device_label || 'SDR'} · Center ${fmtMHz(browse.center_hz)}${spanStr}${vfoTag}${fpsStr}${engTag}`;
+  } else if (isListening) {
     badge.className = 'badge badge-blue';
     badge.textContent = 'LISTENING';
     if (tabBadge) tabBadge.classList.remove('hidden');
@@ -2847,7 +2949,9 @@ function updateDiscHeaderMeta() {
     badge.className = 'badge badge-muted';
     badge.textContent = 'Idle';
     if (tabBadge) tabBadge.classList.add('hidden');
-    metaEl.textContent = 'Assign a tuner above and click Start Sweep to begin scanning.';
+    metaEl.textContent = state.discUiMode === 'browse'
+      ? 'Select a tuner above and click Start Browse or a Quick Band Jump.'
+      : 'Assign a tuner above and click Start Sweep to begin scanning.';
   }
 }
 
@@ -2870,11 +2974,15 @@ function runDiscPaint() {
   }
 
   const disc = state.discovery || {};
+  const browse = state.discoveryBrowse || {};
+  const isBrowsing = Boolean(browse.active || disc.browsing);
   const listen = state.discoveryListen || {};
   const isListening = Boolean(listen.active && listen.freq_hz);
-  const cursorHz = isListening
-    ? Number(listen.freq_hz)
-    : (disc.active && disc.current_center_hz ? Number(disc.current_center_hz) : null);
+  const cursorHz = isBrowsing
+    ? (Number(browse.vfo_hz || browse.center_hz || disc.current_center_hz || 0) || null)
+    : (isListening
+      ? Number(listen.freq_hz)
+      : (disc.active && disc.current_center_hz ? Number(disc.current_center_hz) : null));
 
   const binsU8 = discView.binsU8;
   const maxHoldU8 = discView.localMaxHoldU8 || discView.maxHoldU8;
@@ -2907,10 +3015,10 @@ function runDiscPaint() {
     discView.dirtyWfDraw = false;
   }
 
-  // Layer 3: Live 1D FFT trace, Max-Hold, Threshold, Cursor & Hover Crosshair
+  // Layer 3: Live 1D FFT trace, Max-Hold, Threshold, VFO Passband, Cursor & Hover Crosshair
   if (discView.dirtyOverlay) {
     discView.dirtyOverlay = false;
-    paintDiscOverlayLayers(cssW, binsU8, maxHoldU8, bounds, dbRange, cursorHz, isListening);
+    paintDiscOverlayLayers(cssW, binsU8, maxHoldU8, bounds, dbRange, cursorHz, isListening, isBrowsing);
   }
 }
 
@@ -2956,10 +3064,45 @@ function initDiscoverySpectrumInteractions() {
         const dx = e.clientX - discView.drag.startX;
         if (Math.abs(dx) >= 4) discView.drag.moved = true;
         if (discView.zoom > 1.01 && discView.drag.moved) {
+          const halfFrac = 0.5 / discView.zoom;
           const panDelta = -(dx / plotW) / discView.zoom;
-          discView.panCenter = discView.drag.startPan + panDelta;
+          const rawPan = discView.drag.startPan + panDelta;
+          discView.panCenter = Math.max(halfFrac, Math.min(1 - halfFrac, rawPan));
+          // Edge-push panning in Browse mode: dragging past left/right edge smoothly pans SDR center!
+          if (state.discoveryBrowse.active && (rawPan < halfFrac - 0.02 || rawPan > 1 - halfFrac + 0.02)) {
+            const overshoot = rawPan < halfFrac ? (rawPan - halfFrac) : (rawPan - (1 - halfFrac));
+            const spanHz = Number(state.discoveryBrowse.usable_bw_hz || (state.discovery.end_hz - state.discovery.start_hz) || 1600000);
+            const deltaHz = Math.round((overshoot * spanHz) / 5000) * 5000;
+            const targetCenter = Math.max(1000000, Number(discView.drag.browseStartCenter || state.discoveryBrowse.center_hz || 155000000) + deltaHz);
+            const nowMs = performance.now();
+            if (Math.abs(deltaHz) >= 10000 && (!discView.drag.lastPanMs || nowMs - discView.drag.lastPanMs >= 150)) {
+              discView.drag.lastPanMs = nowMs;
+              discView.drag.browseStartCenter = targetCenter;
+              discView.drag.startX = e.clientX;
+              discView.drag.startPan = discView.panCenter;
+              const nextVfo = Math.max(1000000, Number(state.discoveryBrowse.vfo_hz || targetCenter) + deltaHz);
+              updateDiscoveryBrowse({ center_hz: targetCenter, vfo_hz: nextVfo });
+            }
+          }
           clearDiscDpxGrid();
           scheduleDiscPaint({ grid: true, wfDraw: true, overlay: true });
+        } else if (state.discoveryBrowse.active && discView.drag.moved) {
+          const spanHz = Number(state.discoveryBrowse.usable_bw_hz || (state.discovery.end_hz - state.discovery.start_hz) || 1600000);
+          const baseCenter = Number(discView.drag.browseStartCenter || state.discoveryBrowse.center_hz || 155000000);
+          const baseVfo = Number(discView.drag.browseStartVfo || state.discoveryBrowse.vfo_hz || baseCenter);
+          const deltaHz = Math.round(-(dx / Math.max(100, plotW)) * spanHz / 5000) * 5000;
+          const targetCenter = Math.max(1000000, baseCenter + deltaHz);
+          const targetVfo = Math.max(1000000, baseVfo + deltaHz);
+          discView.drag.browsePendingCenter = targetCenter;
+          discView.drag.browsePendingVfo = targetVfo;
+          const infoEl = document.getElementById('browse-span-info');
+          if (infoEl) infoEl.textContent = `Panning center → ${(targetCenter / 1e6).toFixed(4)} MHz`;
+          renderBrowseDigitTuner(targetCenter);
+          const nowMs = performance.now();
+          if (Math.abs(targetCenter - Number(state.discoveryBrowse.center_hz || 0)) >= 15000 && (!discView.drag.lastPanMs || nowMs - discView.drag.lastPanMs >= 140)) {
+            discView.drag.lastPanMs = nowMs;
+            updateDiscoveryBrowse({ center_hz: targetCenter, vfo_hz: targetVfo });
+          }
         }
         return;
       }
@@ -2984,12 +3127,25 @@ function initDiscoverySpectrumInteractions() {
       discView.drag.startX = e.clientX;
       discView.drag.startPan = discView.panCenter;
       discView.drag.moved = false;
+      discView.drag.browseStartCenter = Number(state.discoveryBrowse.center_hz || 155000000);
+      discView.drag.browseStartVfo = Number(state.discoveryBrowse.vfo_hz || state.discoveryBrowse.center_hz || 155000000);
+      discView.drag.browsePendingCenter = null;
+      discView.drag.browsePendingVfo = null;
+      discView.drag.lastPanMs = 0;
     });
 
     stage.addEventListener('wheel', (e) => {
       const freqHz = clientXToFreq(stage, e.clientX);
       if (freqHz === null) return;
       e.preventDefault();
+      if (e.shiftKey && state.discoveryBrowse.active) {
+        const stepHz = Number(state.settings.discovery_step_hz || 12500);
+        const dir = e.deltaY < 0 ? 1 : -1;
+        const curVfo = Number(state.discoveryBrowse.vfo_hz || state.discoveryBrowse.center_hz || freqHz);
+        const nextVfo = Math.max(1000000, curVfo + dir * stepHz);
+        updateDiscoveryBrowse({ vfo_hz: nextVfo });
+        return;
+      }
       const bounds = getDiscViewBounds();
       const cursorFracInFull = (freqHz - bounds.startHz) / bounds.fullSpan;
       const cursorFracInView = (freqHz - bounds.viewStartHz) / bounds.viewSpan;
@@ -3007,9 +3163,22 @@ function initDiscoverySpectrumInteractions() {
   window.addEventListener('mouseup', (e) => {
     if (!discView.drag.active) return;
     const wasMoved = discView.drag.moved;
+    const pendingCenter = discView.drag.browsePendingCenter;
+    const pendingVfo = discView.drag.browsePendingVfo;
     discView.drag.active = false;
     discView.drag.moved = false;
-    if (wasMoved) return;
+    discView.drag.browsePendingCenter = null;
+    discView.drag.browsePendingVfo = null;
+    if (wasMoved) {
+      if (discView.zoom <= 1.01 && state.discoveryBrowse.active) {
+        if (pendingCenter && Math.abs(pendingCenter - Number(state.discoveryBrowse.center_hz || 0)) >= 5000) {
+          updateDiscoveryBrowse({ center_hz: pendingCenter, vfo_hz: pendingVfo || pendingCenter });
+        } else {
+          syncDiscModeUI();
+        }
+      }
+      return;
+    }
     const targetStage = stages.find((s) => s === e.target || s.contains(e.target));
     if (!targetStage) return;
     const freqHz = clientXToFreq(targetStage, e.clientX);
@@ -3021,7 +3190,13 @@ function initDiscoverySpectrumInteractions() {
     const curSelMod = document.getElementById('disc-listen-mod')?.value || 'auto';
     const mod = (curSelMod !== 'auto' && targetHz >= 87500000 && targetHz <= 108500000 && (curSelMod === 'nfm' || curSelMod === 'fm')) ? 'wfm' : curSelMod;
     const bw = mod === 'wfm' ? 200000 : (mod === 'fm' ? 25000 : 12500);
-    startDiscoveryListen(targetHz, mod, bw);
+    if (state.discoveryBrowse.active) {
+      discAudio.ensure();
+      discAudio.reset();
+      updateDiscoveryBrowse({ vfo_hz: targetHz, modulation: mod, bandwidth_hz: bw, audio_enabled: true });
+    } else {
+      startDiscoveryListen(targetHz, mod, bw);
+    }
   });
 
   const bindToggle = (id, key, storageKey) => {
@@ -3084,7 +3259,8 @@ const discAudio = {
     this.nextTime = 0;
   },
   enqueuePcm16Base64(b64, sampleRate = 16000) {
-    if (!state.discoveryListen.active || !b64) return;
+    const canPlay = state.discoveryListen.active || (state.discoveryBrowse.active && state.discoveryBrowse.audio_enabled);
+    if (!canPlay || !b64) return;
     const ctx = this.ensure();
     if (!ctx) return;
     try {
@@ -3113,38 +3289,340 @@ const discAudio = {
   },
 };
 
+const BROWSE_DIGIT_STEPS = [
+  { step: 1000000000, sepAfter: false },
+  { step: 100000000, sepAfter: false },
+  { step: 10000000, sepAfter: false },
+  { step: 1000000, sepAfter: true },
+  { step: 100000, sepAfter: false },
+  { step: 10000, sepAfter: false },
+  { step: 1000, sepAfter: false },
+];
+
+function stepBrowseCenterHz(deltaHz) {
+  const db = state.discoveryBrowse;
+  const curCenter = db.active && db.center_hz ? Number(db.center_hz) : getDefaultBrowseCenterHz();
+  const nextCenter = Math.max(1000000, Math.min(6000000000, Math.round(curCenter + deltaHz)));
+  const curVfo = db.active && db.vfo_hz ? Number(db.vfo_hz) : curCenter;
+  const nextVfo = Math.max(1000000, Math.min(6000000000, Math.round(curVfo + deltaHz)));
+  const inp = document.getElementById('browse-center-mhz');
+  if (inp) inp.value = (nextCenter / 1e6).toFixed(4);
+  renderBrowseDigitTuner(nextCenter);
+  if (db.active) {
+    updateDiscoveryBrowse({ center_hz: nextCenter, vfo_hz: nextVfo });
+  } else {
+    enterDiscoveryBrowse({ center_hz: nextCenter, vfo_hz: nextCenter, audio_enabled: false });
+  }
+}
+
+function renderBrowseDigitTuner(hz) {
+  const el = document.getElementById('browse-digit-tuner');
+  if (!el) return;
+  const valHz = Math.max(1000000, Math.round(Number(hz || getDefaultBrowseCenterHz())));
+  const khzStr = String(Math.round(valHz / 1000)).padStart(7, '0'); // G M M M . k k k
+  let leading = true;
+  if (!el.dataset.bound) {
+    el.innerHTML = BROWSE_DIGIT_STEPS.map((d, idx) =>
+      `<span class="browse-digit" data-idx="${idx}" data-step="${d.step}">0</span>${d.sepAfter ? '<span class="browse-digit-sep">.</span>' : ''}`
+    ).join('') + '<span class="browse-digit-unit">MHz</span>';
+    el.querySelectorAll('.browse-digit').forEach((sp) => {
+      const step = Number(sp.dataset.step);
+      sp.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        stepBrowseCenterHz(e.deltaY < 0 ? step : -step);
+      }, { passive: false });
+      sp.addEventListener('click', (e) => {
+        const r = sp.getBoundingClientRect();
+        const isTop = (e.clientY - r.top) < r.height / 2;
+        stepBrowseCenterHz(isTop ? step : -step);
+      });
+    });
+    el.dataset.bound = '1';
+  }
+  const spans = el.querySelectorAll('.browse-digit');
+  for (let i = 0; i < spans.length; i++) {
+    const ch = khzStr[i] || '0';
+    if (ch !== '0' || i >= 3) leading = false;
+    spans[i].textContent = ch;
+    spans[i].classList.toggle('dim', leading);
+  }
+}
+
+function syncDiscModeUI() {
+  const isBrowse = state.discUiMode === 'browse';
+  document.querySelectorAll('#disc-mode-toggle .seg-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.mode === state.discUiMode);
+  });
+  document.getElementById('disc-sweep-panel')?.classList.toggle('hidden', isBrowse);
+  document.getElementById('disc-browse-panel')?.classList.toggle('hidden', !isBrowse);
+  document.getElementById('disc-signals-card')?.classList.toggle('hidden', isBrowse);
+
+  const titleEl = document.getElementById('disc-card-title');
+  const specTitleEl = document.getElementById('disc-spec-title');
+  const descEl = document.getElementById('disc-card-desc');
+  const startBtn = document.getElementById('btn-disc-start');
+  const stopBtn = document.getElementById('btn-disc-stop');
+  const hintEl = document.querySelector('#tab-discovery .spectrum-hint');
+
+  if (titleEl) titleEl.textContent = isBrowse ? 'Live Spectrum Browser' : 'Wideband Signal Discovery';
+  if (specTitleEl) specTitleEl.textContent = isBrowse ? 'Live Spectrum FFT, Histogram & Waterfall' : 'Live Sweep FFT, Histogram & Waterfall';
+  if (descEl) {
+    descEl.textContent = isBrowse
+      ? 'View the SDR’s full live usable bandwidth in real time without sweeping. Drag or use digits/arrows to pan center frequency, scroll to zoom, and click any signal to tune VFO audio.'
+      : 'Assign an SDR to sweep a band, detect unknown transmissions above noise floor, and promote hits directly to Channel Manager.';
+  }
+  if (startBtn) startBtn.textContent = isBrowse ? 'Start Browse' : 'Start Sweep';
+  if (stopBtn) stopBtn.textContent = isBrowse ? 'Stop Browse' : 'Stop Sweep';
+  if (hintEl) {
+    hintEl.textContent = isBrowse
+      ? 'Drag to pan center · ←/→ arrows pan · Scroll to zoom · Shift+Scroll steps VFO · Click any signal to listen'
+      : 'Scroll to zoom · Drag to pan · Click any peak to Listen live';
+  }
+
+  const db = state.discoveryBrowse || {};
+  const centerInp = document.getElementById('browse-center-mhz');
+  if (centerInp && document.activeElement !== centerInp) {
+    if (db.center_hz) {
+      centerInp.value = (Number(db.center_hz) / 1e6).toFixed(4);
+    } else if (!centerInp.value) {
+      const s = Number(state.settings.discovery_start_hz || 450000000);
+      const e = Number(state.settings.discovery_end_hz || 470000000);
+      centerInp.value = (((s + e) / 2) / 1e6).toFixed(4);
+    }
+  }
+  renderBrowseDigitTuner(db.center_hz || getDefaultBrowseCenterHz());
+  const infoEl = document.getElementById('browse-span-info');
+  if (infoEl) {
+    if (db.active && db.start_hz && db.end_hz) {
+      const spanMHz = ((Number(db.end_hz) - Number(db.start_hz)) / 1e6).toFixed(2);
+      infoEl.textContent = `Live Span: ${(Number(db.start_hz) / 1e6).toFixed(3)} – ${(Number(db.end_hz) / 1e6).toFixed(3)} MHz (${spanMHz} MHz)`;
+    } else {
+      infoEl.textContent = 'Live Span: Ready — click Start Browse or a Quick Band Jump';
+    }
+  }
+}
+
+function getDefaultBrowseCenterHz() {
+  const inp = document.getElementById('browse-center-mhz');
+  const inpVal = inp ? Number(inp.value) : NaN;
+  if (Number.isFinite(inpVal) && inpVal >= 1) return Math.round(inpVal * 1e6);
+  if (state.discoveryBrowse.center_hz) return Number(state.discoveryBrowse.center_hz);
+  if (state.discoveryListen.active && state.discoveryListen.freq_hz) return Number(state.discoveryListen.freq_hz);
+  const s = Number(state.settings.discovery_start_hz || 450000000);
+  const e = Number(state.settings.discovery_end_hz || 470000000);
+  return Math.round((s + e) / 2);
+}
+
+async function enterDiscoveryBrowse(opts = {}) {
+  const devId = document.getElementById('disc-device-select')?.value || '';
+  const centerHz = opts.center_hz != null ? Math.round(Number(opts.center_hz)) : getDefaultBrowseCenterHz();
+  const vfoHz = opts.vfo_hz != null ? Math.round(Number(opts.vfo_hz)) : centerHz;
+  const mod = opts.modulation || document.getElementById('disc-listen-mod')?.value || 'auto';
+  const bw = opts.bandwidth_hz || (mod === 'wfm' ? 200000 : (mod === 'fm' ? 25000 : 12500));
+  const audioEnabled = opts.audio_enabled !== undefined ? Boolean(opts.audio_enabled) : false;
+
+  if (audioEnabled) {
+    discAudio.ensure();
+    discAudio.reset();
+  }
+  state.discUiMode = 'browse';
+  syncDiscModeUI();
+  try {
+    const res = await api('/api/discovery/browse', {
+      method: 'POST',
+      body: JSON.stringify({
+        device_id: devId ? Number(devId) : undefined,
+        center_hz: centerHz,
+        vfo_hz: vfoHz,
+        modulation: mod,
+        bandwidth_hz: bw,
+        audio_enabled: audioEnabled,
+      }),
+    });
+    if (res.browse) {
+      state.discoveryBrowse = { ...state.discoveryBrowse, ...res.browse };
+    }
+    const decWrap = document.getElementById('disc-listen-decode-wrap');
+    if (decWrap) {
+      decWrap.classList.add('hidden');
+      document.getElementById('disc-listen-decode-text').textContent = '';
+    }
+    syncDiscModeUI();
+    renderDiscoveryListenBar();
+    await loadDevices();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function updateDiscoveryBrowse(patch = {}) {
+  if (!state.discoveryBrowse.active) {
+    return enterDiscoveryBrowse(patch);
+  }
+  const db = state.discoveryBrowse;
+  const nextCenter = patch.center_hz != null ? Math.round(Number(patch.center_hz)) : Number(db.center_hz);
+  const nextVfo = patch.vfo_hz != null ? Math.round(Number(patch.vfo_hz)) : Number(db.vfo_hz || nextCenter);
+  const nextMod = patch.modulation != null ? String(patch.modulation) : (db.modulation || 'auto');
+  const defaultBw = nextMod === 'wfm' ? 200000 : (nextMod === 'fm' ? 25000 : 12500);
+  const nextBw = patch.bandwidth_hz != null ? Number(patch.bandwidth_hz) : (patch.modulation ? defaultBw : Number(db.bandwidth_hz || defaultBw));
+  const nextAudio = patch.audio_enabled !== undefined ? Boolean(patch.audio_enabled) : Boolean(db.audio_enabled);
+
+  if (nextAudio) {
+    discAudio.ensure();
+    if (nextVfo !== db.vfo_hz || !db.audio_enabled || nextMod !== db.modulation) {
+      discAudio.reset();
+    }
+  } else {
+    discAudio.reset();
+  }
+  try {
+    const res = await api('/api/discovery/browse', {
+      method: 'POST',
+      body: JSON.stringify({
+        device_id: db.device_id || undefined,
+        center_hz: nextCenter,
+        vfo_hz: nextVfo,
+        modulation: nextMod,
+        bandwidth_hz: nextBw,
+        audio_enabled: nextAudio,
+      }),
+    });
+    if (res.browse) {
+      state.discoveryBrowse = { ...state.discoveryBrowse, ...res.browse };
+    }
+    if (nextVfo !== db.vfo_hz) {
+      const decWrap = document.getElementById('disc-listen-decode-wrap');
+      if (decWrap) {
+        decWrap.classList.add('hidden');
+        document.getElementById('disc-listen-decode-text').textContent = '';
+      }
+      const metaEl = document.getElementById('disc-listen-meta');
+      if (metaEl && nextAudio) metaEl.textContent = 'Tuning VFO...';
+    }
+    syncDiscModeUI();
+    renderDiscoveryListenBar();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function exitDiscoveryBrowse(switchToSweepUi = true) {
+  try {
+    await api('/api/discovery/browse/stop', { method: 'POST' });
+  } catch {
+    // ignore
+  }
+  state.discoveryBrowse = {
+    ...state.discoveryBrowse,
+    active: false,
+    vfo_hz: null,
+    audio_enabled: false,
+    detected_mode: null,
+    detected_detail: null,
+    detected_ctcss_hz: null,
+    detected_confidence: null,
+  };
+  discAudio.reset();
+  if (switchToSweepUi) {
+    state.discUiMode = 'sweep';
+  }
+  syncDiscModeUI();
+  renderDiscoveryListenBar();
+}
+
+function panDiscoveryBrowse(fractionOfSpan) {
+  const db = state.discoveryBrowse;
+  const spanHz = Number(db.usable_bw_hz || (state.discovery.end_hz && state.discovery.start_hz ? state.discovery.end_hz - state.discovery.start_hz : 1600000));
+  const curCenter = db.active && db.center_hz ? Number(db.center_hz) : getDefaultBrowseCenterHz();
+  const deltaHz = Math.round((spanHz * fractionOfSpan) / 1000) * 1000;
+  const nextCenter = Math.max(1000000, curCenter + deltaHz);
+  const nextVfo = db.active && db.vfo_hz ? Math.max(1000000, Number(db.vfo_hz) + deltaHz) : nextCenter;
+  if (db.active) {
+    updateDiscoveryBrowse({ center_hz: nextCenter, vfo_hz: nextVfo });
+  } else {
+    const inp = document.getElementById('browse-center-mhz');
+    if (inp) inp.value = (nextCenter / 1e6).toFixed(4);
+    enterDiscoveryBrowse({ center_hz: nextCenter, vfo_hz: nextCenter, audio_enabled: false });
+  }
+}
+
 function renderDiscoveryListenBar() {
   const bar = document.getElementById('disc-listen-bar');
   if (!bar) return;
+  const db = state.discoveryBrowse || {};
   const dl = state.discoveryListen || {};
-  const active = Boolean(dl.active && dl.freq_hz);
+  const isBrowse = Boolean(db.active && db.center_hz);
+  const isListen = !isBrowse && Boolean(dl.active && dl.freq_hz);
+  const active = isBrowse || isListen;
+
   bar.classList.toggle('hidden', !active);
   const detBadge = document.getElementById('disc-listen-detected');
+  const muteBtn = document.getElementById('btn-disc-browse-mute');
+  const ignoreBtn = document.getElementById('btn-disc-listen-ignore');
+  const stopBtn = document.getElementById('btn-disc-listen-stop');
+  const stateBadge = document.getElementById('disc-listen-state');
+  const metaEl = document.getElementById('disc-listen-meta');
+
   if (!active) {
     if (detBadge) detBadge.classList.add('hidden');
+    if (muteBtn) muteBtn.classList.add('hidden');
     discAudio.reset();
     drawDiscoverySpectrum();
     return;
   }
-  document.getElementById('disc-listen-freq').textContent = fmtMHz(dl.freq_hz);
-  document.getElementById('disc-listen-dev').textContent = dl.device_label
-    ? `Tuner: ${dl.device_label} (wideband sweep paused while listening)`
-    : 'Wideband sweep paused while listening';
+
+  const src = isBrowse ? db : dl;
+  const freqHz = isBrowse ? (db.vfo_hz || db.center_hz) : dl.freq_hz;
+  document.getElementById('disc-listen-freq').textContent = fmtMHz(freqHz);
+
+  if (isBrowse) {
+    const audioOn = Boolean(db.audio_enabled);
+    if (stateBadge) {
+      stateBadge.className = audioOn ? 'badge badge-green' : 'badge badge-muted';
+      stateBadge.textContent = audioOn ? 'AUDIO LIVE' : 'MUTED';
+    }
+    document.getElementById('disc-listen-dev').textContent =
+      `Tuner: ${db.device_label || 'SDR'} · Live Spectrum Browse (${audioOn ? 'click any signal to switch VFO' : 'click any signal on the FFT to listen'})`;
+    if (muteBtn) {
+      muteBtn.classList.remove('hidden');
+      muteBtn.textContent = audioOn ? 'Mute' : 'Unmute';
+      muteBtn.className = audioOn ? 'btn btn-secondary btn-sm' : 'btn btn-success btn-sm';
+    }
+    if (ignoreBtn) ignoreBtn.classList.add('hidden');
+    if (stopBtn) stopBtn.textContent = 'Exit Browse';
+    if (!audioOn) {
+      discAudio.reset();
+      if (metaEl) metaEl.textContent = 'Muted — click any signal on FFT or Unmute';
+    }
+  } else {
+    if (stateBadge) {
+      stateBadge.className = 'badge badge-green';
+      stateBadge.textContent = 'LIVE MONITOR';
+    }
+    document.getElementById('disc-listen-dev').textContent = dl.device_label
+      ? `Tuner: ${dl.device_label} (wideband sweep paused while listening)`
+      : 'Wideband sweep paused while listening';
+    if (muteBtn) muteBtn.classList.add('hidden');
+    if (ignoreBtn) ignoreBtn.classList.remove('hidden');
+    if (stopBtn) stopBtn.textContent = 'Stop Listening';
+  }
+
   const modSel = document.getElementById('disc-listen-mod');
-  if (modSel && dl.modulation && modSel.value !== dl.modulation) {
-    modSel.value = dl.modulation;
+  if (modSel && src.modulation && modSel.value !== src.modulation) {
+    modSel.value = src.modulation;
   }
   if (detBadge) {
-    if (dl.detected_mode) {
-      const m = String(dl.detected_mode).toUpperCase();
-      const detStr = dl.detected_detail ? ` (${dl.detected_detail})` : (dl.detected_ctcss_hz ? ` · PL ${Number(dl.detected_ctcss_hz).toFixed(1)} Hz` : '');
-      const confStr = dl.detected_confidence ? ` · ${dl.detected_confidence}%` : '';
+    const showDet = !isBrowse || Boolean(db.audio_enabled);
+    if (showDet && src.detected_mode) {
+      const m = String(src.detected_mode).toUpperCase();
+      const detStr = src.detected_detail ? ` (${src.detected_detail})` : (src.detected_ctcss_hz ? ` · PL ${Number(src.detected_ctcss_hz).toFixed(1)} Hz` : '');
+      const confStr = src.detected_confidence ? ` · ${src.detected_confidence}%` : '';
       detBadge.className = 'badge badge-blue';
       detBadge.textContent = `DETECTED: ${m}${detStr}${confStr}`;
       detBadge.classList.remove('hidden');
-    } else if (dl.modulation === 'auto') {
+    } else if (showDet && src.modulation === 'auto') {
       detBadge.className = 'badge badge-amber';
-      detBadge.textContent = dl.detected_detail || 'AUTO-DETECTING...';
+      detBadge.textContent = src.detected_detail || 'AUTO-DETECTING...';
       detBadge.classList.remove('hidden');
     } else {
       detBadge.classList.add('hidden');
@@ -3341,8 +3819,15 @@ async function loadDiscoveredSignals() {
   }
   if (data.listen) {
     state.discoveryListen = data.listen;
-    renderDiscoveryListenBar();
   }
+  if (data.browse) {
+    state.discoveryBrowse = { ...state.discoveryBrowse, ...data.browse };
+    if (data.browse.active) {
+      state.discUiMode = 'browse';
+    }
+  }
+  syncDiscModeUI();
+  renderDiscoveryListenBar();
   renderDiscoveredSignals();
   drawDiscoverySpectrum();
 }
@@ -3997,9 +4482,118 @@ document.getElementById('disc-config-form').addEventListener('submit', async (e)
   }
 });
 
+document.querySelectorAll('#disc-mode-toggle .seg-btn').forEach((btn) => {
+  btn.addEventListener('click', async () => {
+    const mode = btn.dataset.mode === 'browse' ? 'browse' : 'sweep';
+    if (mode === state.discUiMode && (mode === 'sweep' || state.discoveryBrowse.active)) return;
+    state.discUiMode = mode;
+    syncDiscModeUI();
+    if (mode === 'browse') {
+      const hasDiscDev = (state.devices || []).some((d) => d.role === 'discovery' && d.enabled);
+      if (hasDiscDev) {
+        await enterDiscoveryBrowse({ audio_enabled: false });
+      } else {
+        drawDiscoverySpectrum();
+      }
+    } else {
+      if (state.discoveryBrowse.active) {
+        await exitDiscoveryBrowse(true);
+      } else {
+        drawDiscoverySpectrum();
+      }
+    }
+  });
+});
+
+document.getElementById('browse-tune-form')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const mhz = Number(document.getElementById('browse-center-mhz').value);
+  if (!Number.isFinite(mhz) || mhz < 1) {
+    toast('Enter a valid center frequency in MHz', true);
+    return;
+  }
+  const hz = Math.round(mhz * 1e6);
+  if (state.discoveryBrowse.active) {
+    await updateDiscoveryBrowse({ center_hz: hz, vfo_hz: hz });
+  } else {
+    await enterDiscoveryBrowse({ center_hz: hz, vfo_hz: hz, audio_enabled: false });
+  }
+});
+
+document.querySelectorAll('.browse-jump-chip').forEach((chip) => {
+  chip.addEventListener('click', async () => {
+    const mhz = Number(chip.dataset.center);
+    if (!Number.isFinite(mhz)) return;
+    const hz = Math.round(mhz * 1e6);
+    const mod = chip.dataset.mod || 'auto';
+    const inp = document.getElementById('browse-center-mhz');
+    if (inp) inp.value = mhz.toFixed(4);
+    const modSel = document.getElementById('disc-listen-mod');
+    if (modSel) modSel.value = mod;
+    if (state.discoveryBrowse.active) {
+      await updateDiscoveryBrowse({ center_hz: hz, vfo_hz: hz, modulation: mod });
+    } else {
+      await enterDiscoveryBrowse({ center_hz: hz, vfo_hz: hz, modulation: mod, audio_enabled: false });
+    }
+  });
+});
+
+document.querySelectorAll('.browse-step-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const stepHz = Number(btn.dataset.stepHz);
+    if (Number.isFinite(stepHz)) stepBrowseCenterHz(stepHz);
+  });
+});
+
+document.getElementById('btn-browse-center-vfo')?.addEventListener('click', () => {
+  if (!state.discoveryBrowse.active) return;
+  const vfo = Number(state.discoveryBrowse.vfo_hz || state.discoveryBrowse.center_hz);
+  if (Number.isFinite(vfo) && vfo >= 1000000) {
+    updateDiscoveryBrowse({ center_hz: vfo, vfo_hz: vfo });
+  }
+});
+
+window.addEventListener('keydown', (e) => {
+  if (!state.discoveryBrowse.active) return;
+  if (!document.getElementById('tab-discovery')?.classList.contains('active')) return;
+  const tag = (e.target && e.target.tagName || '').toLowerCase();
+  if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+    e.preventDefault();
+    const dir = e.key === 'ArrowRight' ? 1 : -1;
+    if (e.altKey) {
+      const stepHz = Number(state.settings.discovery_step_hz || 12500);
+      const curVfo = Number(state.discoveryBrowse.vfo_hz || state.discoveryBrowse.center_hz || 155000000);
+      updateDiscoveryBrowse({ vfo_hz: Math.max(1000000, curVfo + dir * stepHz) });
+    } else {
+      panDiscoveryBrowse(dir * (e.shiftKey ? 0.5 : 0.1));
+    }
+  }
+});
+
+document.getElementById('btn-browse-pan-ll')?.addEventListener('click', () => panDiscoveryBrowse(-0.5));
+document.getElementById('btn-browse-pan-l')?.addEventListener('click', () => panDiscoveryBrowse(-0.1));
+document.getElementById('btn-browse-pan-r')?.addEventListener('click', () => panDiscoveryBrowse(0.1));
+document.getElementById('btn-browse-pan-rr')?.addEventListener('click', () => panDiscoveryBrowse(0.5));
+
+document.getElementById('btn-disc-browse-mute')?.addEventListener('click', async () => {
+  if (!state.discoveryBrowse.active) return;
+  const nextAudio = !state.discoveryBrowse.audio_enabled;
+  if (nextAudio) {
+    discAudio.ensure();
+    discAudio.reset();
+  }
+  await updateDiscoveryBrowse({ audio_enabled: nextAudio });
+});
+
 document.getElementById('btn-disc-start').addEventListener('click', async () => {
   const devId = document.getElementById('disc-device-select').value;
   if (!devId) return toast('No SDR device selected', true);
+  if (state.discUiMode === 'browse') {
+    await enterDiscoveryBrowse({ audio_enabled: false });
+    toast('Started Live Spectrum Browse on selected SDR');
+    return;
+  }
   try {
     await api(`/api/discovery/start/${devId}`, { method: 'POST' });
     resetDiscoveryDisplay(false);
@@ -4018,7 +4612,14 @@ document.getElementById('btn-disc-stop').addEventListener('click', async () => {
       method: 'POST',
       body: JSON.stringify({ role: 'multichannel', keep_enabled: true }),
     });
-    toast('Stopped Discovery sweep and returned SDR to multichannel mode');
+    state.discoveryBrowse = { ...state.discoveryBrowse, active: false, vfo_hz: null, audio_enabled: false };
+    state.discoveryListen = { ...state.discoveryListen, active: false, freq_hz: null };
+    discAudio.reset();
+    syncDiscModeUI();
+    renderDiscoveryListenBar();
+    toast(state.discUiMode === 'browse'
+      ? 'Stopped Live Spectrum Browse and returned SDR to multichannel mode'
+      : 'Stopped Discovery sweep and returned SDR to multichannel mode');
     await loadDevices();
   } catch (err) {
     toast(err.message, true);
@@ -4034,29 +4635,41 @@ document.getElementById('disc-show-rfi')?.addEventListener('change', loadDiscove
 document.getElementById('disc-sort').addEventListener('change', loadDiscoveredSignals);
 
 document.getElementById('disc-listen-mod').addEventListener('change', async (e) => {
-  if (!state.discoveryListen.active || !state.discoveryListen.freq_hz) return;
   const newMod = e.target.value;
   const bw = newMod === 'wfm' ? 200000 : (newMod === 'fm' ? 25000 : 12500);
+  if (state.discoveryBrowse.active) {
+    await updateDiscoveryBrowse({ modulation: newMod, bandwidth_hz: bw });
+    return;
+  }
+  if (!state.discoveryListen.active || !state.discoveryListen.freq_hz) return;
   await startDiscoveryListen(state.discoveryListen.freq_hz, newMod, bw);
 });
 document.getElementById('disc-listen-vol').addEventListener('input', (e) => {
   discAudio.setVolume(Number(e.target.value) / 100);
 });
-document.getElementById('btn-disc-listen-stop').addEventListener('click', stopDiscoveryListen);
+document.getElementById('btn-disc-listen-stop').addEventListener('click', () => {
+  if (state.discoveryBrowse.active) {
+    exitDiscoveryBrowse(true);
+  } else {
+    stopDiscoveryListen();
+  }
+});
 document.getElementById('btn-disc-listen-promote').addEventListener('click', async () => {
-  const dl = state.discoveryListen;
-  if (!dl.active || !dl.freq_hz) return;
-  const sig = state.discoveredSignals.find((x) => Math.abs(Number(x.freq_hz) - Number(dl.freq_hz)) <= 2000);
+  const isBrowse = Boolean(state.discoveryBrowse.active && (state.discoveryBrowse.vfo_hz || state.discoveryBrowse.center_hz));
+  const dl = isBrowse ? state.discoveryBrowse : state.discoveryListen;
+  const freqHz = isBrowse ? Number(dl.vfo_hz || dl.center_hz) : Number(dl.freq_hz);
+  if (!dl.active || !freqHz) return;
+  const sig = state.discoveredSignals.find((x) => Math.abs(Number(x.freq_hz) - freqHz) <= 2000);
   const chosenMod = dl.detected_mode || (dl.modulation && dl.modulation !== 'auto' ? dl.modulation : null) || (sig && sig.detected_mode) || 'nfm';
   const chosenPl = dl.detected_ctcss_hz || (sig && sig.detected_ctcss_hz) || null;
   const bwMap = { wfm: 200000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
   const chosenBw = bwMap[chosenMod] || dl.bandwidth_hz || 12500;
   const plHint = chosenPl ? ` · PL ${Number(chosenPl).toFixed(1)} Hz` : '';
-  const defaultLabel = `Disc_${(dl.freq_hz / 1e6).toFixed(4)}`;
-  const label = prompt(`Channel label for ${fmtMHz(dl.freq_hz)} [${chosenMod.toUpperCase()}${plHint}]:`, defaultLabel);
+  const defaultLabel = `${isBrowse ? 'Browse' : 'Disc'}_${(freqHz / 1e6).toFixed(4)}`;
+  const label = prompt(`Channel label for ${fmtMHz(freqHz)} [${chosenMod.toUpperCase()}${plHint}]:`, defaultLabel);
   if (label === null) return;
   try {
-    if (sig) {
+    if (!isBrowse && sig) {
       await api(`/api/discovery/signals/${sig.id}/promote`, {
         method: 'POST',
         body: JSON.stringify({ label: label.trim() || defaultLabel, modulation: chosenMod, bandwidth_hz: chosenBw, ctcss_hz: chosenPl }),
@@ -4064,11 +4677,11 @@ document.getElementById('btn-disc-listen-promote').addEventListener('click', asy
     } else {
       await api('/api/channels', {
         method: 'POST',
-        body: JSON.stringify({ freq_hz: dl.freq_hz, label: label.trim() || defaultLabel, modulation: chosenMod, bandwidth_hz: chosenBw, ctcss_hz: chosenPl }),
+        body: JSON.stringify({ freq_hz: freqHz, label: label.trim() || defaultLabel, modulation: chosenMod, bandwidth_hz: chosenBw, ctcss_hz: chosenPl }),
       });
-      await stopDiscoveryListen();
+      if (!isBrowse) await stopDiscoveryListen();
     }
-    toast(`Added ${fmtMHz(dl.freq_hz)} (${chosenMod.toUpperCase()}${plHint}) to Channel Manager`);
+    toast(`Added ${fmtMHz(freqHz)} (${chosenMod.toUpperCase()}${plHint}) to Channel Manager`);
     await Promise.all([loadChannels(), loadDiscoveredSignals()]);
   } catch (err) {
     toast(err.message, true);
@@ -4268,8 +4881,15 @@ function connectWS() {
         }
         if (msg.discovery_listen) {
           state.discoveryListen = msg.discovery_listen;
-          renderDiscoveryListenBar();
         }
+        if (msg.discovery_browse) {
+          state.discoveryBrowse = { ...state.discoveryBrowse, ...msg.discovery_browse };
+          if (msg.discovery_browse.active) {
+            state.discUiMode = 'browse';
+          }
+        }
+        syncDiscModeUI();
+        renderDiscoveryListenBar();
         renderHeader();
         renderSignalBar();
         drawDiscoverySpectrum();
@@ -4288,6 +4908,13 @@ function connectWS() {
         }
       } else if (msg.type === 'discovery_hit' || msg.type === 'discovery_updated') {
         loadDiscoveredSignals();
+      } else if (msg.type === 'discovery_browse_status') {
+        if (msg.browse) {
+          state.discoveryBrowse = { ...state.discoveryBrowse, ...msg.browse };
+          if (msg.browse.active) state.discUiMode = 'browse';
+          syncDiscModeUI();
+          renderDiscoveryListenBar();
+        }
       } else if (msg.type === 'discovery_listen_status') {
         if (msg.listen) {
           state.discoveryListen = msg.listen;
@@ -4295,7 +4922,8 @@ function connectWS() {
           renderDiscoveredSignals();
         }
       } else if (msg.type === 'discovery_audio') {
-        if (state.discoveryListen.active) {
+        const audioActive = state.discoveryListen.active || (state.discoveryBrowse.active && state.discoveryBrowse.audio_enabled);
+        if (audioActive) {
           discAudio.enqueuePcm16Base64(msg.pcm16_b64, msg.sample_rate || 16000);
           const metaEl = document.getElementById('disc-listen-meta');
           if (metaEl) {
@@ -4305,7 +4933,16 @@ function connectWS() {
           }
         }
       } else if (msg.type === 'discovery_autodetect') {
-        if (state.discoveryListen.active && msg.freq_hz && Math.abs(Number(state.discoveryListen.freq_hz) - Number(msg.freq_hz)) <= 12500) {
+        if (state.discoveryBrowse.active && state.discoveryBrowse.audio_enabled && msg.freq_hz && Math.abs(Number(state.discoveryBrowse.vfo_hz || 0) - Number(msg.freq_hz)) <= 12500) {
+          state.discoveryBrowse = {
+            ...state.discoveryBrowse,
+            detected_mode: msg.detected_mode || null,
+            detected_detail: msg.detail || null,
+            detected_ctcss_hz: msg.ctcss_hz != null ? Number(msg.ctcss_hz) : state.discoveryBrowse.detected_ctcss_hz || null,
+            detected_confidence: msg.confidence != null ? Number(msg.confidence) : null,
+          };
+          renderDiscoveryListenBar();
+        } else if (state.discoveryListen.active && msg.freq_hz && Math.abs(Number(state.discoveryListen.freq_hz) - Number(msg.freq_hz)) <= 12500) {
           state.discoveryListen = {
             ...state.discoveryListen,
             detected_mode: msg.detected_mode || null,

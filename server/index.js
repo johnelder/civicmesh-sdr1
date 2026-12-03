@@ -37,6 +37,7 @@ let latestTelemetry = { timestamp: null, devices: [], channels: [] };
 let latestDiscovery = { timestamp: null, active: false, devices: [], spectrum: null };
 let latestDiscoveryBinary = null;
 let latestDiscoveryListen = { active: false, freq_hz: null, modulation: 'nfm', bandwidth_hz: 12500, device_id: null };
+let latestDiscoveryBrowse = { active: false, center_hz: null, vfo_hz: null, start_hz: null, end_hz: null, usable_bw_hz: 0, sample_rate: 0, modulation: 'auto', active_modulation: 'nfm', bandwidth_hz: 12500, audio_enabled: false, device_id: null, device_label: '' };
 
 function broadcastUI(payload) {
   const raw = JSON.stringify(payload);
@@ -137,6 +138,15 @@ wss.on('connection', (ws, req) => {
               detected_confidence: msg.confidence != null ? Number(msg.confidence) : null,
             };
           }
+          if (latestDiscoveryBrowse.active && msg.freq_hz && latestDiscoveryBrowse.vfo_hz && Math.abs(latestDiscoveryBrowse.vfo_hz - Number(msg.freq_hz)) <= 12500) {
+            latestDiscoveryBrowse = {
+              ...latestDiscoveryBrowse,
+              detected_mode: msg.detected_mode || null,
+              detected_detail: msg.detail || null,
+              detected_ctcss_hz: msg.ctcss_hz != null ? Number(msg.ctcss_hz) : null,
+              detected_confidence: msg.confidence != null ? Number(msg.confidence) : null,
+            };
+          }
           if (msg.detected_mode && msg.freq_hz) {
             const changed = db.updateDiscoveredDetection(msg.freq_hz, {
               detected_mode: msg.detected_mode,
@@ -147,6 +157,24 @@ wss.on('connection', (ws, req) => {
             if (changed > 0) broadcastUI({ type: 'discovery_updated' });
           }
           broadcastUI(msg);
+        } else if (msg.type === 'discovery_browse_status') {
+          latestDiscoveryBrowse = {
+            ...latestDiscoveryBrowse,
+            active: Boolean(msg.active),
+            center_hz: msg.center_hz ? Number(msg.center_hz) : latestDiscoveryBrowse.center_hz,
+            vfo_hz: msg.vfo_hz ? Number(msg.vfo_hz) : null,
+            start_hz: msg.start_hz ? Number(msg.start_hz) : latestDiscoveryBrowse.start_hz,
+            end_hz: msg.end_hz ? Number(msg.end_hz) : latestDiscoveryBrowse.end_hz,
+            usable_bw_hz: msg.usable_bw_hz ? Number(msg.usable_bw_hz) : latestDiscoveryBrowse.usable_bw_hz,
+            sample_rate: msg.sample_rate ? Number(msg.sample_rate) : latestDiscoveryBrowse.sample_rate,
+            modulation: msg.modulation || latestDiscoveryBrowse.modulation || 'auto',
+            active_modulation: msg.active_modulation || latestDiscoveryBrowse.active_modulation || 'nfm',
+            bandwidth_hz: msg.bandwidth_hz ? Number(msg.bandwidth_hz) : 12500,
+            audio_enabled: Boolean(msg.audio_enabled),
+            device_id: msg.device_id ? Number(msg.device_id) : null,
+            device_label: msg.device_label || '',
+          };
+          broadcastUI({ type: 'discovery_browse_status', browse: latestDiscoveryBrowse });
         } else if (msg.type === 'discovery_listen_status') {
           latestDiscoveryListen = {
             active: Boolean(msg.active),
@@ -210,6 +238,7 @@ wss.on('connection', (ws, req) => {
         telemetry: latestTelemetry,
         discovery: latestDiscovery,
         discovery_listen: latestDiscoveryListen,
+        discovery_browse: latestDiscoveryBrowse,
         stats: db.getStats(),
       })
     );
@@ -559,7 +588,90 @@ app.get('/api/discovery/signals', (req, res) => {
     rfi_count: db.countRfiDiscoveredSignals(),
     discovery: latestDiscovery,
     listen: latestDiscoveryListen,
+    browse: latestDiscoveryBrowse,
   });
+});
+
+app.post('/api/discovery/browse', (req, res) => {
+  const body = req.body || {};
+  const requestedDevId = body.device_id ? Number(body.device_id) : null;
+  const devices = db.listDevices();
+  let discDev = devices.find((d) => d.role === 'discovery' && d.enabled);
+  if (!discDev && requestedDevId) {
+    const cand = devices.find((d) => Number(d.id) === requestedDevId);
+    if (cand) {
+      discDev = db.updateDevice(cand.id, { enabled: 1, role: 'discovery' });
+      sendToDSP({ cmd: 'reload_plan', device_id: cand.id });
+      broadcastUI({ type: 'devices_updated', devices: db.listDevices() });
+    }
+  }
+  if (!discDev) {
+    return res.status(400).json({ error: 'Select an SDR tuner above before starting Live Spectrum Browse' });
+  }
+  const settings = db.getSettings();
+  const defCenter = Math.round(
+    (Number(settings.discovery_start_hz || 150000000) + Number(settings.discovery_end_hz || 174000000)) / 2
+  );
+  const centerHz = body.center_hz != null ? Math.round(Number(body.center_hz)) : (latestDiscoveryBrowse.center_hz || defCenter);
+  if (!Number.isFinite(centerHz) || centerHz < 1000000) {
+    return res.status(400).json({ error: 'Invalid center_hz' });
+  }
+  const vfoHz = body.vfo_hz != null ? Math.round(Number(body.vfo_hz)) : (latestDiscoveryBrowse.vfo_hz || centerHz);
+  const modulation = String(body.modulation || latestDiscoveryBrowse.modulation || 'auto').toLowerCase().trim();
+  const defaultBw = modulation === 'wfm' ? 200000 : (modulation === 'fm' ? 25000 : 12500);
+  const bandwidthHz = Math.max(2000, Math.min(250000, Math.round(Number(body.bandwidth_hz || defaultBw))));
+  const audioEnabled = body.audio_enabled !== undefined ? Boolean(body.audio_enabled) : Boolean(latestDiscoveryBrowse.audio_enabled);
+
+  if (latestDiscoveryListen.active) {
+    latestDiscoveryListen = { ...latestDiscoveryListen, active: false, freq_hz: null };
+    broadcastUI({ type: 'discovery_listen_status', listen: latestDiscoveryListen });
+  }
+  const vfoChanged = latestDiscoveryBrowse.vfo_hz !== vfoHz || latestDiscoveryBrowse.center_hz !== centerHz;
+  const usableRatio = String(discDev.driver || '').toLowerCase() === 'sdrplay' ? 0.80 : 0.78;
+  const estUsableBw = Math.round(Number(discDev.sample_rate || 2048000) * usableRatio);
+  latestDiscoveryBrowse = {
+    ...latestDiscoveryBrowse,
+    active: true,
+    center_hz: centerHz,
+    vfo_hz: vfoHz,
+    start_hz: centerHz - Math.floor(estUsableBw / 2),
+    end_hz: centerHz + Math.floor(estUsableBw / 2),
+    usable_bw_hz: estUsableBw,
+    sample_rate: Number(discDev.sample_rate || 2048000),
+    modulation,
+    bandwidth_hz: bandwidthHz,
+    audio_enabled: audioEnabled,
+    device_id: discDev.id,
+    device_label: discDev.label,
+    ...(vfoChanged ? { detected_mode: null, detected_detail: null, detected_ctcss_hz: null, detected_confidence: null } : {}),
+  };
+  sendToDSP({
+    cmd: 'discovery_browse',
+    device_id: discDev.id,
+    center_hz: centerHz,
+    vfo_hz: vfoHz,
+    modulation,
+    bandwidth_hz: bandwidthHz,
+    audio_enabled: audioEnabled,
+  });
+  broadcastUI({ type: 'discovery_browse_status', browse: latestDiscoveryBrowse });
+  res.json({ ok: true, browse: latestDiscoveryBrowse });
+});
+
+app.post('/api/discovery/browse/stop', (_req, res) => {
+  latestDiscoveryBrowse = {
+    ...latestDiscoveryBrowse,
+    active: false,
+    vfo_hz: null,
+    audio_enabled: false,
+    detected_mode: null,
+    detected_detail: null,
+    detected_ctcss_hz: null,
+    detected_confidence: null,
+  };
+  sendToDSP({ cmd: 'discovery_browse_stop' });
+  broadcastUI({ type: 'discovery_browse_status', browse: latestDiscoveryBrowse });
+  res.json({ ok: true, browse: latestDiscoveryBrowse });
 });
 
 app.post('/api/discovery/listen', (req, res) => {
@@ -746,6 +858,16 @@ app.post('/api/discovery/stop/:deviceId', (req, res) => {
   const targetRole = (req.body && req.body.role) || 'multichannel';
   const keepEnabled = Boolean(req.body && req.body.keep_enabled);
   const updated = db.updateDevice(id, { enabled: keepEnabled ? 1 : 0, role: targetRole });
+  if (latestDiscoveryBrowse.active) {
+    latestDiscoveryBrowse = { ...latestDiscoveryBrowse, active: false, vfo_hz: null, audio_enabled: false };
+    sendToDSP({ cmd: 'discovery_browse_stop' });
+    broadcastUI({ type: 'discovery_browse_status', browse: latestDiscoveryBrowse });
+  }
+  if (latestDiscoveryListen.active) {
+    latestDiscoveryListen = { ...latestDiscoveryListen, active: false, freq_hz: null };
+    sendToDSP({ cmd: 'discovery_listen_stop' });
+    broadcastUI({ type: 'discovery_listen_status', listen: latestDiscoveryListen });
+  }
   sendToDSP({ cmd: 'reload_plan', device_id: id });
   broadcastUI({ type: 'devices_updated', devices: db.listDevices() });
   res.json({ ok: true, device: updated });

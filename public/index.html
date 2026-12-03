@@ -489,17 +489,22 @@
       <div class="card">
         <div class="card-header wrap">
           <div>
-            <h2>Wideband Signal Discovery</h2>
-            <p class="muted small">Assign an SDR to sweep a band, detect unknown transmissions above noise floor, and
+            <h2 id="disc-card-title">Wideband Signal Discovery</h2>
+            <p class="muted small" id="disc-card-desc">Assign an SDR to sweep a band, detect unknown transmissions above noise floor, and
               promote hits directly to Channel Manager.</p>
           </div>
           <div class="feed-controls">
+            <div class="seg-toggle" id="disc-mode-toggle" title="Switch between automated wideband sweeping and live manual SDR spectrum browsing">
+              <button type="button" class="seg-btn active" data-mode="sweep">Wideband Sweep</button>
+              <button type="button" class="seg-btn" data-mode="browse">Live Spectrum Browse</button>
+            </div>
             <select id="disc-device-select" style="min-width:210px"></select>
             <button class="btn btn-success btn-sm" id="btn-disc-start">Start Sweep</button>
             <button class="btn btn-danger btn-sm" id="btn-disc-stop">Stop Sweep</button>
           </div>
         </div>
 
+        <div id="disc-sweep-panel">
         <div class="preset-row" id="disc-presets">
           <span class="muted small">Band Presets:</span>
           <button type="button" class="preset-chip" data-start="150.0" data-end="174.0" data-step="12500"
@@ -581,11 +586,86 @@
             <button type="submit" class="btn btn-primary">Apply Sweep Settings</button>
           </div>
         </form>
+        </div>
+
+        <div id="disc-browse-panel" class="hidden">
+          <div class="preset-row" id="browse-band-jumps">
+            <span class="muted small">Quick Band Jump:</span>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="100.3" data-mod="wfm">FM Broadcast (100.3)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="125.0" data-mod="am">Airband (125.0)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="146.0" data-mod="auto">2m Ham (146.0)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="155.0" data-mod="auto">VHF Safety (155.0)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="162.5" data-mod="nfm">NOAA WX (162.5)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="444.0" data-mod="auto">70cm Ham (444.0)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="453.5" data-mod="auto">UHF Safety (453.5)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="460.4" data-mod="auto">UHF Law/Fire (460.4)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="465.0" data-mod="auto">GMRS / FRS (465.0)</button>
+          </div>
+          <form id="browse-tune-form" class="browse-tuner-row">
+            <div class="browse-digit-tuner" id="browse-digit-tuner" title="Scroll wheel or click top/bottom of any digit to tune Center Frequency"></div>
+            <label class="disc-listen-inline">
+              <span class="small muted">Center (MHz)</span>
+              <input type="number" id="browse-center-mhz" step="0.005" min="1" max="6000" placeholder="453.500" required />
+            </label>
+            <button type="submit" class="btn btn-primary btn-sm">Tune</button>
+            <div class="browse-pan-group" title="Pan center frequency by fixed frequency steps">
+              <button type="button" class="btn btn-secondary btn-sm browse-step-btn" data-step-hz="-1000000">−1M</button>
+              <button type="button" class="btn btn-secondary btn-sm browse-step-btn" data-step-hz="-100000">−100k</button>
+              <button type="button" class="btn btn-secondary btn-sm browse-step-btn" data-step-hz="100000">+100k</button>
+              <button type="button" class="btn btn-secondary btn-sm browse-step-btn" data-step-hz="1000000">+1M</button>
+            </div>
+            <div class="browse-pan-group" title="Pan center frequency by percentage of live span">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-browse-pan-ll" title="Pan left 50% of live span">≪ −50%</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-browse-pan-l" title="Pan left 10% of live span">‹ −10%</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-browse-pan-r" title="Pan right 10% of live span">› +10%</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-browse-pan-rr" title="Pan right 50% of live span">≫ +50%</button>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-browse-center-vfo" title="Re-center SDR span on the current green VFO frequency">⌖ Center VFO</button>
+            <span class="mono small muted" id="browse-span-info">Live Span: —</span>
+          </form>
+        </div>
+        </div>
+
+        <div id="disc-browse-panel" class="hidden">
+          <div class="preset-row" id="browse-band-jumps">
+            <span class="muted small">Quick Band Jump:</span>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="100.3" data-mod="wfm">FM Broadcast (100.3)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="125.0" data-mod="am">Airband (125.0)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="146.0" data-mod="auto">2m Ham (146.0)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="155.0" data-mod="auto">VHF Safety (155.0)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="162.5" data-mod="nfm">NOAA WX (162.5)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="444.0" data-mod="auto">70cm Ham (444.0)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="453.5" data-mod="auto">UHF Safety (453.5)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="460.4" data-mod="auto">UHF Law/Fire (460.4)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="465.0" data-mod="auto">GMRS / FRS (465.0)</button>
+          </div>
+          <form id="browse-tune-form" class="browse-tuner-row">
+            <label class="disc-listen-inline">
+              <span class="small muted">Center (MHz)</span>
+              <input type="number" id="browse-center-mhz" step="0.005" min="1" max="6000" placeholder="453.500" required />
+            </label>
+            <button type="submit" class="btn btn-primary btn-sm">Tune</button>
+            <div class="browse-pan-group" title="Pan center frequency by fixed frequency steps">
+              <button type="button" class="btn btn-secondary btn-sm browse-step-btn" data-step-hz="-1000000">−1M</button>
+              <button type="button" class="btn btn-secondary btn-sm browse-step-btn" data-step-hz="-100000">−100k</button>
+              <button type="button" class="btn btn-secondary btn-sm browse-step-btn" data-step-hz="100000">+100k</button>
+              <button type="button" class="btn btn-secondary btn-sm browse-step-btn" data-step-hz="1000000">+1M</button>
+            </div>
+            <div class="browse-pan-group" title="Pan center frequency by percentage of live span">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-browse-pan-ll" title="Pan left 50% of live span">≪ −50%</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-browse-pan-l" title="Pan left 10% of live span">‹ −10%</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-browse-pan-r" title="Pan right 10% of live span">› +10%</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-browse-pan-rr" title="Pan right 50% of live span">≫ +50%</button>
+            </div>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-browse-center-vfo" title="Re-center SDR span on the current green VFO frequency">⌖ Center VFO</button>
+            <span class="mono small muted" id="browse-span-info">Live Span: —</span>
+          </form>
+        </div>
       </div>
 
       <div class="card">
         <div class="card-header wrap">
-          <h2>Live Sweep FFT, Histogram &amp; Waterfall <span class="badge badge-muted"
+          <h2><span id="disc-spec-title">Live Sweep FFT, Histogram &amp; Waterfall</span> <span class="badge badge-muted"
               id="disc-sweep-status">Idle</span></h2>
           <div class="disc-spectrum-tools">
 
@@ -676,6 +756,7 @@
               <span class="small muted">Vol</span>
               <input type="range" id="disc-listen-vol" min="0" max="150" step="5" value="20" style="width:82px" />
             </label>
+            <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-disc-browse-mute">Unmute</button>
             <button type="button" class="btn btn-primary btn-sm" id="btn-disc-listen-promote">+ Add Channel</button>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-disc-listen-ignore">Ignore</button>
             <button type="button" class="btn btn-danger btn-sm" id="btn-disc-listen-stop">Stop Listening</button>
@@ -687,7 +768,7 @@
         </div>
       </div>
 
-      <div class="card">
+      <div class="card" id="disc-signals-card">
         <div class="card-header wrap">
           <h2>Discovered Signals (<span id="disc-count">0</span>)</h2>
           <div class="feed-controls">
