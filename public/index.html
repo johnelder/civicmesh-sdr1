@@ -523,11 +523,11 @@
         <form id="disc-config-form" class="form-grid" style="margin-top:12px">
           <label>
             Start Frequency (MHz)
-            <input type="number" id="disc-start-mhz" step="0.005" min="1" max="2000" required />
+            <input type="number" id="disc-start-mhz" step="" min="0" max="6000" required />
           </label>
           <label>
             End Frequency (MHz)
-            <input type="number" id="disc-end-mhz" step="0.005" min="1" max="2000" required />
+            <input type="number" id="disc-end-mhz" step="0.005" min="1" max="6000" required />
           </label>
           <label>
             Channel Step / Grid Snap
@@ -542,7 +542,7 @@
           </label>
           <label>
             Detection Threshold (SNR dB): <strong id="disc-thresh-val">11.0</strong>
-            <input type="range" id="disc-thresh-db" min="5" max="30" step="0.5" value="11.0" />
+            <input type="range" id="disc-thresh-db" min="5" max="60" step="0.5" value="11.0" />
           </label>
           <label>
             Dwell per Window (ms)
@@ -573,6 +573,10 @@
             <input type="checkbox" id="disc-ignore-known" checked />
             <span>Skip known configured channels</span>
           </label>
+          <label class="checkbox-field">
+            <input type="checkbox" id="disc-rfi-gatekeeper" checked />
+            <span>Verify modulation &amp; reject RFI / birdies</span>
+          </label>
           <div class="form-actions">
             <button type="submit" class="btn btn-primary">Apply Sweep Settings</button>
           </div>
@@ -592,6 +596,9 @@
                 title="Toggle live scrolling Waterfall spectrogram">Waterfall</button>
               <button type="button" class="btn btn-secondary btn-sm disc-tool-btn active" id="btn-disc-toggle-auto"
                 title="Auto-scale dB range around noise floor">Auto dB</button>
+              <button type="button" class="btn btn-secondary btn-sm disc-tool-btn active" id="btn-disc-toggle-snap"
+                title="Snap clicked FFT frequencies to Channel Step grid (disable for off-grid tuning)">Grid
+                Snap</button>
             </div>
             <div class="disc-tool-group">
               <button type="button" class="btn btn-secondary btn-sm" id="btn-disc-zoom-out"
@@ -667,7 +674,7 @@
             </label>
             <label class="disc-listen-inline">
               <span class="small muted">Vol</span>
-              <input type="range" id="disc-listen-vol" min="0" max="150" step="5" value="90" style="width:82px" />
+              <input type="range" id="disc-listen-vol" min="0" max="150" step="5" value="20" style="width:82px" />
             </label>
             <button type="button" class="btn btn-primary btn-sm" id="btn-disc-listen-promote">+ Add Channel</button>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-disc-listen-ignore">Ignore</button>
@@ -688,6 +695,11 @@
               style="flex-direction:row;align-items:center;gap:6px;margin:0;white-space:nowrap">
               <input type="checkbox" id="disc-show-ignored" style="width:auto" />
               <span class="small">Show Hidden / Ignored (<span id="disc-hidden-count">0</span>)</span>
+            </label>
+            <label class="checkbox-field"
+              style="flex-direction:row;align-items:center;gap:6px;margin:0;white-space:nowrap">
+              <input type="checkbox" id="disc-show-rfi" style="width:auto" />
+              <span class="small">Show Rejected Birdies / RFI (<span id="disc-rfi-count">0</span>)</span>
             </label>
             <select id="disc-sort">
               <option value="last_seen">Sort: Last Seen</option>

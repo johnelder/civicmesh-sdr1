@@ -1775,6 +1775,8 @@ function renderSettings() {
   document.getElementById('disc-dwell-ms').value = String(s.discovery_dwell_ms || '350');
   document.getElementById('disc-mod').value = s.discovery_modulation || 'nfm';
   document.getElementById('disc-ignore-known').checked = String(s.discovery_ignore_known ?? '1') === '1';
+  const rfiCb = document.getElementById('disc-rfi-gatekeeper');
+  if (rfiCb) rfiCb.checked = String(s.discovery_rfi_gatekeeper ?? '1') === '1';
 
   // Sync Master Global Squelch Offset slider
   syncGlobalOffsetControl(getGlobalOffsetDb());
@@ -1848,6 +1850,7 @@ const discView = {
   showHistogram: localStorage.getItem('civicmesh_disc_hist') !== '0',
   showWaterfall: localStorage.getItem('civicmesh_disc_wf') !== '0',
   autoRange: localStorage.getItem('civicmesh_disc_auto') !== '0',
+  gridSnap: localStorage.getItem('civicmesh_disc_snap') !== '0',
   zoom: 1.0,
   panCenter: 0.5,
   spanKey: '',
@@ -1893,12 +1896,14 @@ function syncDiscToolbar() {
   const bHist = document.getElementById('btn-disc-toggle-hist');
   const bWf = document.getElementById('btn-disc-toggle-wf');
   const bAuto = document.getElementById('btn-disc-toggle-auto');
+  const bSnap = document.getElementById('btn-disc-toggle-snap');
   const zLbl = document.getElementById('disc-zoom-lbl');
   const wfStage = document.getElementById('disc-wf-stage');
   const dpxCanvas = document.getElementById('disc-fft-dpx');
   if (bHist) bHist.classList.toggle('active', discView.showHistogram);
   if (bWf) bWf.classList.toggle('active', discView.showWaterfall);
   if (bAuto) bAuto.classList.toggle('active', discView.autoRange);
+  if (bSnap) bSnap.classList.toggle('active', discView.gridSnap);
   if (zLbl) zLbl.textContent = `${discView.zoom.toFixed(1)}×`;
   if (wfStage) wfStage.classList.toggle('hidden', !discView.showWaterfall);
   if (dpxCanvas) dpxCanvas.classList.toggle('hidden', !discView.showHistogram);
@@ -2731,8 +2736,10 @@ function paintDiscOverlayLayers(cssW, binsU8, maxHoldU8, bounds, dbRange, cursor
           ctx.fill();
 
           const stepHz = Number(state.settings.discovery_step_hz || 12500);
-          const snappedHz = stepHz > 0 ? Math.round(hHz / stepHz) * stepHz : hHz;
-          const line1 = `${(snappedHz / 1e6).toFixed(4)} MHz`;
+          const displayHz = (discView.gridSnap && stepHz > 0)
+            ? Math.round(hHz / stepHz) * stepHz
+            : Math.round(hHz / 100) * 100;
+          const line1 = `${(displayHz / 1e6).toFixed(4)} MHz${discView.gridSnap ? '' : ' (free)'}`;
           const line2 = `Live ${liveDb.toFixed(1)} dB (${snrDb >= 0 ? '+' : ''}${snrDb.toFixed(1)} SNR)`;
           const line3 = `Peak ${mhDb.toFixed(1)} dB · Click to Listen`;
           ctx.font = '10px ui-monospace, monospace';
@@ -2829,11 +2836,13 @@ function updateDiscHeaderMeta() {
     metaEl.textContent =
       `${listen.device_label || disc.device_label || 'SDR'} · Listening @ ${fmtMHz(listen.freq_hz)} (${String(listen.modulation || 'nfm').toUpperCase()})${fpsStr}${engTag}`;
   } else if (disc.active) {
+    const hopCount = Number(disc.hop_count || 1);
     badge.className = 'badge badge-green';
-    badge.textContent = 'SWEEPING';
+    badge.textContent = hopCount <= 1 ? 'PARKED' : 'SWEEPING';
     if (tabBadge) tabBadge.classList.remove('hidden');
+    const hopTxt = hopCount <= 1 ? 'No Hopping (1/1)' : `Hop ${(disc.hop_index ?? 0) + 1}/${hopCount}`;
     metaEl.textContent =
-      `${disc.device_label || 'SDR'} · ${fmtMHz(disc.current_center_hz)} (Hop ${(disc.hop_index ?? 0) + 1}/${disc.hop_count || 1}) · NF ${disc.noise_floor_db != null ? Number(disc.noise_floor_db).toFixed(1) : '—'} dB${fpsStr}${engTag}`;
+      `${disc.device_label || 'SDR'} · ${fmtMHz(disc.current_center_hz)} (${hopTxt}) · NF ${disc.noise_floor_db != null ? Number(disc.noise_floor_db).toFixed(1) : '—'} dB${fpsStr}${engTag}`;
   } else {
     badge.className = 'badge badge-muted';
     badge.textContent = 'Idle';
@@ -3006,11 +3015,13 @@ function initDiscoverySpectrumInteractions() {
     const freqHz = clientXToFreq(targetStage, e.clientX);
     if (freqHz === null) return;
     const stepHz = Number(state.settings.discovery_step_hz || 12500);
-    const snappedHz = stepHz > 0 ? Math.round(freqHz / stepHz) * stepHz : Math.round(freqHz);
+    const targetHz = (discView.gridSnap && stepHz > 0)
+      ? Math.round(freqHz / stepHz) * stepHz
+      : Math.round(freqHz / 100) * 100;
     const curSelMod = document.getElementById('disc-listen-mod')?.value || 'auto';
-    const mod = (curSelMod !== 'auto' && snappedHz >= 87500000 && snappedHz <= 108500000 && (curSelMod === 'nfm' || curSelMod === 'fm')) ? 'wfm' : curSelMod;
+    const mod = (curSelMod !== 'auto' && targetHz >= 87500000 && targetHz <= 108500000 && (curSelMod === 'nfm' || curSelMod === 'fm')) ? 'wfm' : curSelMod;
     const bw = mod === 'wfm' ? 200000 : (mod === 'fm' ? 25000 : 12500);
-    startDiscoveryListen(snappedHz, mod, bw);
+    startDiscoveryListen(targetHz, mod, bw);
   });
 
   const bindToggle = (id, key, storageKey) => {
@@ -3027,6 +3038,7 @@ function initDiscoverySpectrumInteractions() {
   bindToggle('btn-disc-toggle-hist', 'showHistogram', 'civicmesh_disc_hist');
   bindToggle('btn-disc-toggle-wf', 'showWaterfall', 'civicmesh_disc_wf');
   bindToggle('btn-disc-toggle-auto', 'autoRange', 'civicmesh_disc_auto');
+  bindToggle('btn-disc-toggle-snap', 'gridSnap', 'civicmesh_disc_snap');
 
   document.getElementById('btn-disc-zoom-in')?.addEventListener('click', () => {
     discView.zoom = Math.min(16.0, discView.zoom * 1.5);
@@ -3187,6 +3199,8 @@ function renderDiscoveredSignals() {
   document.getElementById('disc-count').textContent = String(state.discoveredSignals.length);
   const hidEl = document.getElementById('disc-hidden-count');
   if (hidEl) hidEl.textContent = String(state.discoveredHiddenCount || 0);
+  const rfiEl = document.getElementById('disc-rfi-count');
+  if (rfiEl) rfiEl.textContent = String(state.discoveredRfiCount || 0);
 
   if (!state.discoveredSignals.length) {
     tbody.innerHTML = '<tr><td colspan="7" class="empty-state">No discovered signals yet. Start a Discovery sweep above.</td></tr>';
@@ -3195,8 +3209,12 @@ function renderDiscoveredSignals() {
 
   const badgeFor = (s) => {
     const det = s.detected_mode
-      ? ` <span class="badge badge-blue" title="${esc(s.detected_detail || '')}">${esc(String(s.detected_mode).toUpperCase())}${s.detected_ctcss_hz ? ` · PL ${Number(s.detected_ctcss_hz).toFixed(1)}` : (s.detected_detail && !String(s.detected_detail).toLowerCase().includes('analog') ? ` · ${esc(String(s.detected_detail).slice(0, 22))}` : '')}</span>`
+      ? ` <span class="badge badge-blue" title="${esc(s.detected_detail || '')}">${esc(String(s.detected_mode).toUpperCase())}${s.detected_ctcss_hz ? ` · PL ${Number(s.detected_ctcss_hz).toFixed(1)}` : (s.detected_detail && !String(s.detected_detail).toLowerCase().includes('analog') ? ` · ${esc(String(s.detected_detail).slice(0, 24))}` : '')}</span>`
       : '';
+    if (s.status === 'rfi') {
+      const rfiTip = s.detected_detail ? ` · ${esc(String(s.detected_detail).slice(0, 24))}` : '';
+      return `<span class="badge badge-red" title="Rejected by Modulation Gatekeeper">RFI / Birdie${rfiTip}</span>`;
+    }
     if (s.status === 'ignored') return `<span class="badge badge-muted">Hidden</span>${det}`;
     if (s.known_channel_label) return `<span class="badge badge-blue">Known: ${esc(s.known_channel_label)}</span>`;
     return `<span class="badge badge-amber">New</span>${det}`;
@@ -3208,7 +3226,7 @@ function renderDiscoveredSignals() {
     .map((s) => {
       const isListening = listenFreq !== null && Math.abs(listenFreq - Number(s.freq_hz)) <= 2000;
       const rowCls = [
-        s.status === 'ignored' ? 'disc-row-ignored' : '',
+        (s.status === 'ignored' || s.status === 'rfi') ? 'disc-row-ignored' : '',
         isListening ? 'disc-row-listening' : '',
       ].filter(Boolean).join(' ');
       return `
@@ -3225,7 +3243,7 @@ function renderDiscoveredSignals() {
       <td style="white-space:nowrap">
         <button class="btn ${isListening ? 'btn-success' : 'btn-secondary'} btn-sm btn-disc-listen" title="Listen live without adding as a channel">${isListening ? 'Listening...' : 'Listen'}</button>
         ${!s.known_channel_id ? '<button class="btn btn-primary btn-sm btn-disc-promote">+ Add Channel</button>' : ''}
-        <button class="btn btn-secondary btn-sm btn-disc-ignore">${s.status === 'ignored' ? 'Unignore' : 'Ignore'}</button>
+        <button class="btn btn-secondary btn-sm btn-disc-ignore">${s.status === 'ignored' ? 'Unignore' : (s.status === 'rfi' ? 'Keep' : 'Ignore')}</button>
         <button class="btn btn-danger btn-sm btn-disc-del">Delete</button>
       </td>
     </tr>`;
@@ -3284,7 +3302,7 @@ tbody.querySelectorAll('tr[data-sig-id]').forEach((row) => {
   }
 
   row.querySelector('.btn-disc-ignore').addEventListener('click', async () => {
-    const nextStatus = sig.status === 'ignored' ? 'new' : 'ignored';
+    const nextStatus = (sig.status === 'ignored' || sig.status === 'rfi') ? 'new' : 'ignored';
     try {
       await api(`/api/discovery/signals/${id}`, {
         method: 'PATCH',
@@ -3310,13 +3328,15 @@ tbody.querySelectorAll('tr[data-sig-id]').forEach((row) => {
 
 async function loadDiscoveredSignals() {
   const showIgnored = document.getElementById('disc-show-ignored')?.checked ? '1' : '0';
+  const showRfi = document.getElementById('disc-show-rfi')?.checked ? '1' : '0';
   const sort = document.getElementById('disc-sort').value;
-  const params = new URLSearchParams({ show_ignored: showIgnored, sort, limit: '250' });
+  const params = new URLSearchParams({ show_ignored: showIgnored, show_rfi: showRfi, sort, limit: '250' });
   const data = await api(`/api/discovery/signals?${params.toString()}`);
   state.discoveredSignals = data.signals || [];
   state.discoveredHiddenCount = Number(data.hidden_count || 0);
-  if (data.discovery && !state.discovery.bins_db?.length) {
-    state.discovery = data.discovery;
+  state.discoveredRfiCount = Number(data.rfi_count || 0);
+  if (data.discovery && !discView.binsU8) {
+    state.discovery = { ...(state.discovery || {}), ...data.discovery };
     pushDiscoverySpectrumFrame(data.discovery);
   }
   if (data.listen) {
@@ -3953,9 +3973,23 @@ document.getElementById('disc-config-form').addEventListener('submit', async (e)
         discovery_dwell_ms: Number(document.getElementById('disc-dwell-ms').value),
         discovery_modulation: document.getElementById('disc-mod').value,
         discovery_ignore_known: document.getElementById('disc-ignore-known').checked ? '1' : '0',
+        discovery_rfi_gatekeeper: document.getElementById('disc-rfi-gatekeeper')?.checked ? '1' : '0',
       }),
     });
     state.settings = res.settings;
+    if (state.discoveryListen && state.discoveryListen.active) {
+      state.discoveryListen = {
+        active: false,
+        freq_hz: null,
+        modulation: state.discoveryListen.modulation || 'auto',
+        bandwidth_hz: 12500,
+        device_id: null,
+        device_label: '',
+      };
+      discAudio.reset();
+      renderDiscoveryListenBar();
+      renderDiscoveredSignals();
+    }
     resetDiscoveryDisplay(true);
     toast('Discovery sweep settings applied live');
   } catch (err) {
@@ -3996,6 +4030,7 @@ document.getElementById('btn-disc-reset-hold').addEventListener('click', () => {
 });
 
 document.getElementById('disc-show-ignored').addEventListener('change', loadDiscoveredSignals);
+document.getElementById('disc-show-rfi')?.addEventListener('change', loadDiscoveredSignals);
 document.getElementById('disc-sort').addEventListener('change', loadDiscoveredSignals);
 
 document.getElementById('disc-listen-mod').addEventListener('change', async (e) => {

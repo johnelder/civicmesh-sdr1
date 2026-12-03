@@ -149,6 +149,7 @@ const DEFAULT_SETTINGS = {
   discovery_dwell_ms: '45',
   discovery_modulation: 'nfm',
   discovery_ignore_known: '1',
+  discovery_rfi_gatekeeper: '1',
 };
 
 const SEED_CHANNELS = [
@@ -583,7 +584,7 @@ class CivicMeshDB {
   }
 
   // ---- Discovery Signals ----
-  listDiscoveredSignals({ status = '', showIgnored = false, sort = 'last_seen', limit = 250 } = {}) {
+  listDiscoveredSignals({ status = '', showIgnored = false, showRfi = false, sort = 'last_seen', limit = 250 } = {}) {
     // Clean up any legacy 'promoted' rows so promoted frequencies stay removed from discovery
     this.db.prepare("DELETE FROM discovered_signals WHERE status = 'promoted'").run();
 
@@ -592,8 +593,9 @@ class CivicMeshDB {
     if (status && status !== 'all') {
       where.push('status = ?');
       params.push(status);
-    } else if (!showIgnored) {
-      where.push("status != 'ignored'");
+    } else {
+      if (!showIgnored) where.push("status != 'ignored'");
+      if (!showRfi) where.push("status != 'rfi'");
     }
     const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
     const orderMap = {
@@ -624,6 +626,13 @@ class CivicMeshDB {
   countIgnoredDiscoveredSignals() {
     const row = this.db
       .prepare("SELECT COUNT(*) AS cnt FROM discovered_signals WHERE status = 'ignored'")
+      .get();
+    return row ? Number(row.cnt || 0) : 0;
+  }
+
+  countRfiDiscoveredSignals() {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM discovered_signals WHERE status = 'rfi'")
       .get();
     return row ? Number(row.cnt || 0) : 0;
   }
@@ -669,7 +678,7 @@ class CivicMeshDB {
     if (!existing) return null;
     const sets = [];
     const params = [];
-    if (patch.status !== undefined && ['new', 'promoted', 'ignored'].includes(patch.status)) {
+    if (patch.status !== undefined && ['new', 'promoted', 'ignored', 'rfi'].includes(patch.status)) {
       sets.push('status = ?');
       params.push(patch.status);
     }

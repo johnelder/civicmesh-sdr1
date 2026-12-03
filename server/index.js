@@ -550,11 +550,13 @@ app.get('/api/transcriptions/export', (req, res) => {
 
 // ---- Discovery ----
 app.get('/api/discovery/signals', (req, res) => {
-  const { status = '', show_ignored = '0', sort = 'last_seen', limit = 250 } = req.query;
+  const { status = '', show_ignored = '0', show_rfi = '0', sort = 'last_seen', limit = 250 } = req.query;
   const showIgnored = show_ignored === '1' || show_ignored === 'true';
+  const showRfi = show_rfi === '1' || show_rfi === 'true';
   res.json({
-    signals: db.listDiscoveredSignals({ status, showIgnored, sort, limit }),
+    signals: db.listDiscoveredSignals({ status, showIgnored, showRfi, sort, limit }),
     hidden_count: db.countIgnoredDiscoveredSignals(),
+    rfi_count: db.countRfiDiscoveredSignals(),
     discovery: latestDiscovery,
     listen: latestDiscoveryListen,
   });
@@ -703,12 +705,25 @@ app.post('/api/discovery/config', (req, res) => {
     'discovery_dwell_ms',
     'discovery_modulation',
     'discovery_ignore_known',
+    'discovery_rfi_gatekeeper',
   ];
   const patch = {};
   for (const k of allowed) {
     if (req.body && req.body[k] !== undefined) patch[k] = String(req.body[k]);
   }
   const settings = db.updateSettings(patch);
+  if (latestDiscoveryListen.active) {
+    latestDiscoveryListen = {
+      active: false,
+      freq_hz: null,
+      modulation: latestDiscoveryListen.modulation || 'auto',
+      bandwidth_hz: 12500,
+      device_id: null,
+      device_label: '',
+    };
+    sendToDSP({ cmd: 'discovery_listen_stop' });
+    broadcastUI({ type: 'discovery_listen_status', listen: latestDiscoveryListen });
+  }
   sendToDSP({ cmd: 'update_discovery' });
   broadcastUI({ type: 'settings_updated', settings });
   res.json({ ok: true, settings });

@@ -202,6 +202,15 @@ class DBClient:
                 conn.execute("ALTER TABLE channels ADD COLUMN group_name TEXT NOT NULL DEFAULT ''")
             if "ctcss_hz" not in cols:
                 conn.execute("ALTER TABLE channels ADD COLUMN ctcss_hz REAL DEFAULT NULL")
+            dcols = {r["name"] for r in conn.execute("PRAGMA table_info(discovered_signals)").fetchall()}
+            if "detected_mode" not in dcols:
+                conn.execute("ALTER TABLE discovered_signals ADD COLUMN detected_mode TEXT DEFAULT NULL")
+            if "detected_detail" not in dcols:
+                conn.execute("ALTER TABLE discovered_signals ADD COLUMN detected_detail TEXT DEFAULT NULL")
+            if "detected_ctcss_hz" not in dcols:
+                conn.execute("ALTER TABLE discovered_signals ADD COLUMN detected_ctcss_hz REAL DEFAULT NULL")
+            if "detected_confidence" not in dcols:
+                conn.execute("ALTER TABLE discovered_signals ADD COLUMN detected_confidence INTEGER DEFAULT NULL")
             for k, v in DEFAULT_SETTINGS.items():
                 conn.execute(
                     "INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)",
@@ -455,12 +464,22 @@ class DBClient:
         noise_floor_db: float,
         est_bandwidth_hz: int,
         device_id: Optional[int] = None,
+        status: str = "new",
+        detected_mode: Optional[str] = None,
+        detected_detail: Optional[str] = None,
+        detected_ctcss_hz: Optional[float] = None,
+        detected_confidence: Optional[int] = None,
     ) -> Dict[str, Any]:
         now = utc_now_iso()
         freq_i = int(freq_hz)
         snr_f = round(float(snr_db), 2)
         nf_f = round(float(noise_floor_db), 2)
         bw_i = int(est_bandwidth_hz)
+        st = status if status in ("new", "ignored", "rfi") else "new"
+        det_mode = str(detected_mode).lower() if detected_mode else None
+        det_detail = str(detected_detail)[:120] if detected_detail else None
+        det_pl = round(float(detected_ctcss_hz), 1) if detected_ctcss_hz is not None else None
+        det_conf = int(detected_confidence) if detected_confidence is not None else None
         with self.connection() as conn:
             existing = conn.execute(
                 "SELECT * FROM discovered_signals WHERE freq_hz = ?", (freq_i,)
@@ -476,10 +495,14 @@ class DBClient:
                         noise_floor_db = ?,
                         est_bandwidth_hz = ?,
                         device_id = COALESCE(?, device_id),
+                        detected_mode = COALESCE(?, detected_mode),
+                        detected_detail = COALESCE(?, detected_detail),
+                        detected_ctcss_hz = COALESCE(?, detected_ctcss_hz),
+                        detected_confidence = COALESCE(?, detected_confidence),
                         last_seen_at = ?
                     WHERE id = ?
                     """,
-                    (peak_snr, snr_f, nf_f, bw_i, device_id, now, existing["id"]),
+                    (peak_snr, snr_f, nf_f, bw_i, device_id, det_mode, det_detail, det_pl, det_conf, now, existing["id"]),
                 )
                 row = conn.execute(
                     "SELECT * FROM discovered_signals WHERE id = ?", (existing["id"],)
@@ -489,10 +512,12 @@ class DBClient:
                     """
                     INSERT INTO discovered_signals (
                         freq_hz, hit_count, peak_snr_db, last_snr_db, noise_floor_db,
-                        est_bandwidth_hz, device_id, status, notes, first_seen_at, last_seen_at
-                    ) VALUES (?, 1, ?, ?, ?, ?, ?, 'new', '', ?, ?)
+                        est_bandwidth_hz, device_id, status, notes,
+                        detected_mode, detected_detail, detected_ctcss_hz, detected_confidence,
+                        first_seen_at, last_seen_at
+                    ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?)
                     """,
-                    (freq_i, snr_f, snr_f, nf_f, bw_i, device_id, now, now),
+                    (freq_i, snr_f, snr_f, nf_f, bw_i, device_id, st, det_mode, det_detail, det_pl, det_conf, now, now),
                 )
                 row = conn.execute(
                     "SELECT * FROM discovered_signals WHERE freq_hz = ?", (freq_i,)
@@ -503,6 +528,20 @@ class DBClient:
         with self.connection() as conn:
             rows = conn.execute(
                 "SELECT freq_hz FROM discovered_signals WHERE status = 'ignored'"
+            ).fetchall()
+            return [int(r["freq_hz"]) for r in rows]
+
+    def get_rfi_discovery_freqs(self) -> List[int]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT freq_hz FROM discovered_signals WHERE status = 'rfi'"
+            ).fetchall()
+            return [int(r["freq_hz"]) for r in rows]
+
+    def get_active_discovery_freqs(self) -> List[int]:
+        with self.connection() as conn:
+            rows = conn.execute(
+                "SELECT freq_hz FROM discovered_signals WHERE status = 'new'"
             ).fetchall()
             return [int(r["freq_hz"]) for r in rows]
 

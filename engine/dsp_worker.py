@@ -277,46 +277,82 @@ def decode_detected_cw_or_dtmf(audio_16k: np.ndarray, cw_metrics: Dict[str, Any]
 
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_DSD_SYNC_TOKEN_RE = re.compile(
+    r"Sync:\s*[+-]|\bDMR\b|\bSLOT\s*[12]\b|BS\s+(?:DATA|VOICE)|MS\s+(?:DATA|VOICE)|\bCACH\b|\bCSBK\b|\bPI\s+Header\b"
+    r"|\bP25p[12]\b|\bP25\b|\bNAC\s*[\[:=]|\bLDU[12]\b|\bHDU\b|\bTDU\b|\bTSDU\b"
+    r"|\bNXDN(?:48|96)?\b|\bRAN\s*[:=]?\s*\d+|\bVCALL\b|\bDCALL\b|\bSCCH\b|\bFACCH\b|\bSACCH\b"
+    r"|\bYSF\b|\bFusion\b|\bDG-ID\b|\bFICH\b"
+    r"|\bD-?STAR\b|\bRPT[12]:|\bMY:\s*[A-Z0-9]"
+    r"|\bEDACS\b|\bProVoice\b|\bdPMR\b|\bX2-TDMA\b|\bM17\b",
+    re.I,
+)
 
 
 def parse_dsd_metadata(log_text: str, mode: str) -> Tuple[str, bool, str, bool]:
-    """Parse dsd-fme console logs for protocol, TG/SRC/CC/NAC/RAN/Callsign, encryption, and sync."""
+    """Parse dsd-fme console logs for protocol, TG/SRC/CC/NAC/RAN/Callsign, encryption, and REAL RF sync."""
     clean = _ANSI_RE.sub("", log_text or "")
     lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
-    # Ignore startup banner / input-output setup lines when checking for RF sync
+    # Ignore startup banner, audio setup, and EOF summary footer lines so silence NEVER triggers false sync!
+    ignore_prefixes = (
+        "Build Version:",
+        "MBElib Version:",
+        "Decoding ",
+        "Writing + Appending",
+        "Writing ",
+        "Audio In",
+        "Audio Out",
+        "Output ",
+        "End of ",
+        "Total ",
+        "Exiting",
+        "Assuming ",
+        "Setting ",
+        "Disabling ",
+        "Enabling ",
+        "Demodulating ",
+        "Synthesizing ",
+        "WAV ",
+        "Using ",
+        "█",
+        "╚",
+    )
     body_lines = [
         ln for ln in lines
-        if not any(
-            ln.startswith(pfx)
-            for pfx in (
-                "Build Version:",
-                "MBElib Version:",
-                "Decoding ",
-                "Writing + Appending",
-                "Audio In",
-                "Audio Out",
-                "Output ",
-                "█",
-                "╚",
-            )
-        )
+        if not any(ln.startswith(pfx) for pfx in ignore_prefixes)
         and "██" not in ln
+        and "══" not in ln
     ]
     body = "\n".join(body_lines)
-    had_sync = len(body_lines) > 0
+    had_sync = bool(body and _DSD_SYNC_TOKEN_RE.search(body))
 
     proto = mode.upper()
-    if mode.lower() == "digital":
-        if re.search(r"\bDMR\b|\bSLOT\s*[12]\b|BS DATA|MS VOICE", body, re.I):
+    if had_sync:
+        if re.search(r"\bdPMR\b", body, re.I):
+            proto = "dPMR"
+        elif re.search(r"\bDMR\b|\bSLOT\s*[12]\b|BS\s+(?:DATA|VOICE)|MS\s+(?:DATA|VOICE)|\bCACH\b|\bCSBK\b", body, re.I):
             proto = "DMR"
-        elif re.search(r"\bP25\b|\bNAC\s*\[|LDU[12]|HDU\b", body, re.I):
+        elif re.search(r"\bP25p2\b", body, re.I):
+            proto = "P25p2"
+        elif re.search(r"\bP25p1\b|\bP25\b|\bNAC\s*[\[:=]|\bLDU[12]\b|\bHDU\b|\bTDU\b|\bTSDU\b", body, re.I):
             proto = "P25"
-        elif re.search(r"\bNXDN\b|\bRAN\s+\d+", body, re.I):
-            proto = "NXDN"
-        elif re.search(r"\bYSF\b|Fusion|DG-ID", body, re.I):
+        elif re.search(r"\bNXDN96\b", body, re.I):
+            proto = "NXDN96"
+        elif re.search(r"\bNXDN48\b|\bNXDN\b|\bRAN\s*[:=]?\s*\d+|\bSCCH\b|\bFACCH\b|\bVCALL\b", body, re.I):
+            proto = "NXDN48" if re.search(r"NXDN48", body, re.I) else "NXDN"
+        elif re.search(r"\bYSF\b|\bFusion\b|\bDG-ID\b|\bFICH\b", body, re.I):
             proto = "YSF"
-        elif re.search(r"\bD-?STAR\b", body, re.I):
+        elif re.search(r"\bD-?STAR\b|\bRPT[12]:", body, re.I):
             proto = "D-STAR"
+        elif re.search(r"\bProVoice\b", body, re.I):
+            proto = "ProVoice"
+        elif re.search(r"\bEDACS\b", body, re.I):
+            proto = "EDACS"
+        elif re.search(r"\bdPMR\b", body, re.I):
+            proto = "dPMR"
+        elif re.search(r"\bX2-TDMA\b", body, re.I):
+            proto = "X2-TDMA"
+        elif re.search(r"\bM17\b", body, re.I):
+            proto = "M17"
 
     parts: List[str] = [proto]
 
@@ -384,7 +420,7 @@ def run_dsd_fme(
     if mode_l == "dmr":
         flag_attempts = [["-fs"]]
     elif mode_l == "p25":
-        flag_attempts = [["-f1"]]
+        flag_attempts = [["-f1"], ["-ft"]]
     elif mode_l == "nxdn":
         # NXDN48 (6.25 kHz) and NXDN96 (12.5 kHz) cannot be auto-detected; try bandwidth match first
         flag_attempts = [["-fi"], ["-fn"]] if int(bandwidth_hz) <= 9000 else [["-fn"], ["-fi"]]
@@ -392,6 +428,9 @@ def run_dsd_fme(
         flag_attempts = [["-fy"]]
     elif mode_l == "dstar":
         flag_attempts = [["-fd"]]
+    elif mode_l == "probe_extra":
+        # Extended probe for protocols not covered by -fa: NXDN48, NXDN96, P25p2/Trunking, dPMR, EDACS/ProVoice
+        flag_attempts = [["-fi"], ["-fn"], ["-ft"], ["-fm"], ["-fe"], ["-fh"]]
     else:
         flag_attempts = [["-fa"]]
 
@@ -1839,17 +1878,17 @@ def analyze_discovery_spectrum(
     center_hz: int,
     step_hz: int = 12500,
     threshold_db: float = 11.0,
-    usable_ratio: float = 0.70,
-    dc_exclude_hz: float = 40_000.0,
+    usable_ratio: float = 0.78,
+    dc_exclude_hz: float = 20_000.0,
+    dc_interpolate: bool = True,
 ) -> Tuple[List[Dict[str, Any]], float, np.ndarray, np.ndarray]:
     """
     Compute 4096/8192-pt Hann-windowed averaged PSD of a wideband IQ dwell block and
-    detect active RF emissions exceeding local 30th-percentile noise floor + threshold_db.
+    detect active RF emissions exceeding local 20th-percentile noise floor + threshold_db.
     - Removes per-block DC mean before windowing to prevent DC sidelobe leakage.
-    - Crops outer ~15% roll-off skirts on each edge AND excludes the central Zero-IF
-      DC/LO phase-noise zone (+/- dc_exclude_hz) completely (covered cleanly by the
-      50%-overlapping adjacent sweep hop so zero frequencies are missed and zero DC
-      bat-ear artifacts ever appear).
+    - Crops outer roll-off skirts beyond usable_ratio and smoothly notches/interpolates
+      the tiny central Zero-IF DC zone (+/- dc_exclude_hz) so single-hop parked sweeps
+      and wide 85%-step sweeps have zero gaps and zero DC spikes.
     Returns (hits, window_noise_floor_db, usable_freqs_hz, usable_psd_db).
     """
     n_fft = 4096 if sample_rate <= 4_500_000 else 8192
@@ -1869,9 +1908,11 @@ def analyze_discovery_spectrum(
     psd_db = (10.0 * np.log10(psd_shift + 1e-13)).astype(np.float32)
 
     freqs_off = np.fft.fftshift(np.fft.fftfreq(n_fft, d=1.0 / sample_rate))
-    # Crop outer edges AND completely exclude central Zero-IF DC/LO shoulder zone
-    half_usable = 0.5 * sample_rate * max(0.5, min(0.84, usable_ratio))
-    usable_mask = (np.abs(freqs_off) <= half_usable) & (np.abs(freqs_off) >= float(dc_exclude_hz))
+    half_usable = 0.5 * sample_rate * max(0.5, min(0.86, usable_ratio))
+    if dc_interpolate:
+        usable_mask = np.abs(freqs_off) <= half_usable
+    else:
+        usable_mask = (np.abs(freqs_off) <= half_usable) & (np.abs(freqs_off) >= float(dc_exclude_hz))
     u_off = freqs_off[usable_mask]
     u_db = psd_db[usable_mask].copy()
     u_freqs = center_hz + u_off
@@ -1884,10 +1925,11 @@ def analyze_discovery_spectrum(
     # 1) Strong continuous carriers (e.g. NOAA Weather 162.550 MHz) never poison the noise floor.
     # 2) Any analog IF / decimation passband ripple or roll-off is equalized out completely,
     #    eliminating periodic hop-to-hop sawtooth patterns while preserving exact true signal SNR!
+    dc_mask = np.abs(u_off) < float(dc_exclude_hz)
     local_nf = np.empty_like(u_db)
     bin_hz = sample_rate / float(n_fft)
     seg_bins = max(48, int(round(200_000.0 / max(1.0, bin_hz))))
-    for half_mask in (u_off < 0, u_off > 0):
+    for half_mask in ((u_off < 0) & (~dc_mask), (u_off > 0) & (~dc_mask)):
         idx_h = np.flatnonzero(half_mask)
         if idx_h.size == 0:
             continue
@@ -1906,8 +1948,13 @@ def analyze_discovery_spectrum(
             anc_y[i] = float(np.percentile(u_db[sub], 20))
         local_nf[idx_h] = np.interp(u_off[idx_h], anc_x, anc_y).astype(np.float32)
 
-    med_nf = float(np.percentile(u_db, 25))
+    valid_nf_bins = u_db[~dc_mask] if np.any(~dc_mask) else u_db
+    med_nf = float(np.percentile(valid_nf_bins, 25))
+    if np.any(dc_mask):
+        local_nf[dc_mask] = med_nf
     snr_arr = u_db - local_nf
+    if np.any(dc_mask):
+        snr_arr[dc_mask] = 0.0
     # Flatten display PSD to the calibrated window noise floor while preserving exact true SNR per bin
     u_db_flat = (med_nf + snr_arr).astype(np.float32)
     above = snr_arr >= float(threshold_db)
@@ -1932,13 +1979,15 @@ def analyze_discovery_spectrum(
             snapped = int(round(raw_freq / step_hz) * step_hz)
             pk_snr = float(snr_arr[pk_local])
             pk_nf = float(local_nf[pk_local])
-            est_bw = int(max(6250, min(25000, round((g_arr[-1] - g_arr[0] + 1) * bin_hz / 6250) * 6250)))
+            raw_bw_hz = int(round((g_arr[-1] - g_arr[0] + 1) * bin_hz))
+            est_bw = int(max(6250, min(25000, round(raw_bw_hz / 6250) * 6250)))
             if snapped not in seen_snapped or pk_snr > seen_snapped[snapped]["snr_db"]:
                 seen_snapped[snapped] = {
                     "freq_hz": snapped,
                     "snr_db": round(pk_snr, 2),
                     "noise_floor_db": round(pk_nf, 2),
                     "est_bandwidth_hz": est_bw,
+                    "raw_bandwidth_hz": raw_bw_hz,
                 }
         hits = list(seen_snapped.values())
 
@@ -2453,10 +2502,10 @@ _SYNC_TEMPLATES: List[Tuple[str, str, float, np.ndarray]] = [
     ("dmr", "DMR Data Sync", 0.80, _build_4fsk_sync_template(0xDFF57D75DF5D, 48, 10)),
     ("p25", "P25 Phase 1 C4FM", 0.80, _build_4fsk_sync_template(0x5575F5FF77FF, 48, 10)),
     ("ysf", "YSF Fusion C4FM", 0.80, _build_4fsk_sync_template(0xD471C9634D, 40, 10)),
-    ("nxdn", "NXDN48 (6.25 kHz)", 0.88, _build_4fsk_sync_template(0xCDE59, 20, 20)),
-    ("nxdn", "NXDN96 (12.5 kHz)", 0.88, _build_4fsk_sync_template(0xCDE59, 20, 10)),
-    ("dstar", "D-STAR GMSK", 0.86, _build_2fsk_sync_template(0x552D16, 24, 10)),
-    ("dstar", "D-STAR GMSK", 0.86, _build_2fsk_sync_template(0xAAB468, 24, 10)),
+    ("nxdn", "NXDN48 (6.25 kHz)", 0.93, _build_4fsk_sync_template(0xCDE59, 20, 20)),
+    ("nxdn", "NXDN96 (12.5 kHz)", 0.93, _build_4fsk_sync_template(0xCDE59, 20, 10)),
+    ("dstar", "D-STAR GMSK", 0.90, _build_2fsk_sync_template(0x552D16, 24, 10)),
+    ("dstar", "D-STAR GMSK", 0.90, _build_2fsk_sync_template(0xAAB468, 24, 10)),
     ("pocsag", "POCSAG 1200", 0.82, _build_2fsk_sync_template(0x7CD215D8, 32, 40)),
     ("pocsag", "POCSAG 2400", 0.82, _build_2fsk_sync_template(0x7CD215D8, 32, 20)),
     ("pocsag", "POCSAG 512", 0.82, _build_2fsk_sync_template(0x7CD215D8, 32, 94)),
@@ -2480,6 +2529,32 @@ def _max_norm_corr(sig: np.ndarray, tmpl: np.ndarray) -> float:
     return float(np.max(np.abs(corr) / denom))
 
 
+def _detect_baud_clock_hz(fm_48k: np.ndarray) -> Optional[int]:
+    """Cyclostationary symbol-clock detector on squared FM discriminator (catches 1200/1600/2400/3200/3600/4800/9600 baud digital control/data channels)."""
+    if fm_48k.size < 4096:
+        return None
+    n = min(16384, 1 << int(math.floor(math.log2(fm_48k.size))))
+    x = fm_48k[:n]
+    sq = (x * x) - float(np.mean(x * x))
+    win = np.hanning(n).astype(np.float32)
+    spec = np.abs(sp_fft.rfft(sq * win)) ** 2
+    freqs = np.fft.rfftfreq(n, d=1.0 / float(AUTO_SYNC_FS))
+    best_snr = 0.0
+    best_baud: Optional[int] = None
+    for baud in (4800, 2400, 3600, 1200, 3200, 1600, 9600):
+        loc = (freqs >= baud - 180.0) & (freqs <= baud + 180.0)
+        pk_m = (freqs >= baud - 22.0) & (freqs <= baud + 22.0)
+        if not np.any(pk_m) or np.count_nonzero(loc) < 12:
+            continue
+        med = float(np.median(spec[loc])) + 1e-18
+        pk = float(np.max(spec[pk_m]))
+        snr_db = 10.0 * math.log10(pk / med)
+        if snr_db >= 11.5 and snr_db > best_snr:
+            best_snr = snr_db
+            best_baud = baud
+    return best_baud
+
+
 def classify_signal_iq(
     iq_wide: np.ndarray,
     fs_wide: float,
@@ -2487,14 +2562,19 @@ def classify_signal_iq(
     iq_nb: np.ndarray,
     fs_nb: float,
     freq_hz: float,
+    allow_dsd: bool = True,
 ) -> Dict[str, Any]:
     """
-    Two-Stage Live Auto-Detect Classifier (runs in ~5-15 ms on 250 ms of IQ):
-      Stage 1: Wideband 99% occupied bandwidth + narrowband spectral shape
-               (WFM > 100 kHz, CW < 1.8 kHz, USB/LSB asymmetry > 14 dB, AM carrier + envelope).
-      Stage 2: Quadrature FM discriminator @ 48 kHz -> parallel matched-filter sync-word
-               correlation (DMR, P25, NXDN, YSF, D-STAR, POCSAG) + Goertzel AFSK tone pairs
-               (APRS 1200/2200 Hz, EAS/SAME 2083/1562 Hz) + Analog NFM/FM + CTCSS PL scan.
+    Two-Stage Live Auto-Detect Classifier (runs in ~10-50 ms on 250-350 ms of IQ):
+      Stage 1: Wideband peak-connected bandwidth + narrowband spectral shape
+               (WFM > 85 kHz with symmetric shoulders, CW keyed carrier, USB/LSB > 14 dB, AM).
+      Stage 2: Quadrature FM discriminator @ 48 kHz ->
+               - FM carrier-quieting & unmodulated birdie/RFI gate
+               - AFSK tone pairs (APRS 1200/2200 Hz, EAS/SAME 2083/1562 Hz)
+               - Matched-filter sync words (DMR, P25, YSF, NXDN, D-STAR, POCSAG)
+               - Fast dsd-fme -fa / -fi / -fn protocol lock (DMR BS/Control/Cap+, P25, NXDN, YSF, D-STAR, EDACS, ProVoice)
+               - Cyclostationary baud-rate clock & constant-RMS digital control channel detector
+               - Analog NFM / FM (25 kHz) with 39-tone CTCSS PL scan & syllabic voice check.
     """
     result: Dict[str, Any] = {
         "mode": None,
@@ -2503,6 +2583,7 @@ def classify_signal_iq(
         "confidence": 0,
         "occ_bw_hz": 0,
         "peak_snr_db": 0.0,
+        "is_rfi": False,
     }
     if iq_wide.size < 4096 or iq_nb.size < 1024:
         return result
@@ -2519,6 +2600,12 @@ def classify_signal_iq(
     psd = np.fft.fftshift(np.mean(spec.real * spec.real + spec.imag * spec.imag, axis=0))
     freqs = center_hz + np.fft.fftshift(np.fft.fftfreq(n_fft, d=1.0 / fs_wide))
 
+    # Estimate true wideband noise floor across the full usable FFT span (so a 200 kHz WFM carrier
+    # occupying most of +/-145 kHz never inflates its own noise floor!)
+    wide_off = freqs - center_hz
+    wide_valid = (np.abs(wide_off) <= fs_wide * 0.36) & (np.abs(wide_off) >= max(40_000.0, fs_wide * 0.05))
+    nf_pow = max(float(np.percentile(psd[wide_valid], 25)) if np.count_nonzero(wide_valid) >= 32 else float(np.percentile(psd, 20)), 1e-18)
+
     # Extract +/- 145 kHz window around target frequency
     rel_f = freqs - freq_hz
     win_mask = np.abs(rel_f) <= 145_000.0
@@ -2526,33 +2613,61 @@ def classify_signal_iq(
         return result
     wf = rel_f[win_mask]
     wp = psd[win_mask]
+    # Light 5-bin boxcar smoothing bridges narrow FM Bessel nulls without smearing narrowband edges
+    wp_sm = np.convolve(wp, np.full(5, 0.2, dtype=np.float32), mode="same") if wp.size >= 7 else wp
 
-    skirt_mask = np.abs(wf) >= 110_000.0
-    nf_pow = float(np.percentile(wp[skirt_mask], 35)) if np.count_nonzero(skirt_mask) >= 8 else float(np.percentile(wp, 20))
-    nf_pow = max(nf_pow, 1e-18)
-    pk_pow = float(np.max(wp))
+    # Peak MUST be right on the tuned frequency (+/-15 kHz), never an adjacent station 100 kHz away!
+    center_mask = np.abs(wf) <= 15_000.0
+    if not np.any(center_mask):
+        return result
+    center_indices = np.flatnonzero(center_mask)
+    pk_idx = int(center_indices[int(np.argmax(wp_sm[center_indices]))])
+    pk_pow = float(wp_sm[pk_idx])
     peak_snr_db = 10.0 * math.log10(pk_pow / nf_pow)
     result["peak_snr_db"] = round(peak_snr_db, 1)
     if peak_snr_db < 6.0:
         return result
 
-    # Excess power above local floor inside +/- 125 kHz -> 99% occupied bandwidth
-    core_mask = np.abs(wf) <= 125_000.0
-    cf = wf[core_mask]
-    cp = np.maximum(0.0, wp[core_mask] - nf_pow * 1.6)
-    tot_cp = float(np.sum(cp))
-    if tot_cp <= 1e-18:
-        return result
-    cdf = np.cumsum(cp) / tot_cp
-    i_lo = int(np.searchsorted(cdf, 0.015))
-    i_hi = min(cf.size - 1, int(np.searchsorted(cdf, 0.985)))
-    occ_bw_hz = float(max(0.0, cf[i_hi] - cf[i_lo]))
+    # Measure contiguous peak-connected bandwidth around pk_idx (-15 dB from peak AND +5.5 dB above NF)
+    bw_thr = max(nf_pow * 3.5, pk_pow * 0.03)
+    li = pk_idx
+    gaps = 0
+    while li > 0:
+        if wp_sm[li - 1] >= bw_thr:
+            li -= 1
+            gaps = 0
+        elif gaps < 3 and li > 1 and wp_sm[li - 2] >= bw_thr:
+            li -= 1
+            gaps += 1
+        else:
+            break
+    ri = pk_idx
+    gaps = 0
+    while ri < wp_sm.size - 1:
+        if wp_sm[ri + 1] >= bw_thr:
+            ri += 1
+            gaps = 0
+        elif gaps < 3 and ri < wp_sm.size - 2 and wp_sm[ri + 2] >= bw_thr:
+            ri += 1
+            gaps += 1
+        else:
+            break
+    occ_bw_hz = float(max(0.0, wf[ri] - wf[li]))
     result["occ_bw_hz"] = int(round(occ_bw_hz))
 
-    # Broadcast WFM detection (> 95 kHz occupied bandwidth, or > 50 kHz in 87.5-108.5 MHz FM band)
+    # Broadcast WFM detection: requires BOTH +/-25..65 kHz shoulders to have sustained median energy
+    # well above the wideband noise floor (impossible for narrowband signals, noise speckles, or adjacent channels!)
+    l_sh = wp_sm[(wf >= -65_000.0) & (wf <= -25_000.0)]
+    r_sh = wp_sm[(wf >= 25_000.0) & (wf <= 65_000.0)]
+    l_sh_db = 10.0 * math.log10((float(np.median(l_sh)) if l_sh.size else nf_pow) / nf_pow)
+    r_sh_db = 10.0 * math.log10((float(np.median(r_sh)) if r_sh.size else nf_pow) / nf_pow)
     in_fm_bcast = 87_500_000.0 <= freq_hz <= 108_500_000.0
-    if occ_bw_hz > 95_000.0 or (in_fm_bcast and occ_bw_hz > 50_000.0):
-        conf = 98 if occ_bw_hz > 120_000.0 else 92
+    is_wfm = (
+        (occ_bw_hz > 85_000.0 and l_sh_db >= 5.0 and r_sh_db >= 5.0)
+        or (in_fm_bcast and occ_bw_hz > 55_000.0 and l_sh_db >= 4.0 and r_sh_db >= 4.0)
+    )
+    if is_wfm:
+        conf = 98 if occ_bw_hz > 120_000.0 else 93
         result.update(mode="wfm", detail=f"Broadcast FM ({occ_bw_hz / 1000.0:.0f} kHz)", confidence=conf)
         return result
 
@@ -2655,13 +2770,97 @@ def classify_signal_iq(
         result.update(mode=best_sync[1], detail=best_sync[2], confidence=conf)
         return result
 
-    # Analog FM (NFM 12.5 kHz vs FM 25 kHz) + 39-tone CTCSS PL tone scan
+    # Analog FM vs Digital Control Channel vs Unmodulated Birdie/RFI vs Static
+    dphi_std = float(np.std(dphi))
     raw_fm_scaled = dphi.astype(np.float64) * (nb_fs / (2.0 * np.pi * 3500.0))
     pl_hz = detect_ctcss_tone(raw_fm_scaled, nb_fs)
+
+    # Voice-band vs high-hiss spectral ratio
+    voice_hiss_ratio = 0.0
+    if n_af >= 1024:
+        p_voice_band = float(np.sum(af_spec[(af_freqs >= 300.0) & (af_freqs <= 2500.0)]))
+        p_hiss_band = float(np.sum(af_spec[(af_freqs >= 2800.0) & (af_freqs <= 5200.0)])) + 1e-18
+        voice_hiss_ratio = p_voice_band / p_hiss_band
+
+    # Pure static (no FM carrier quieting): uniform phase noise has std(dphi) ~ 1.81 rad
+    if pl_hz is None and (dphi_std > 1.05 or (dphi_std > 0.72 and voice_hiss_ratio < 1.3)):
+        result.update(mode=None, detail="Static / No carrier", ctcss_hz=None, confidence=0, is_rfi=False)
+        return result
+
+    # Compute 20 ms syllabic RMS envelope stability + AC modulation strength on 48 kHz discriminator
+    fm_ac_rms = float(np.sqrt(np.mean(fm_48k_f * fm_48k_f) + 1e-12))
+    frame_len = 960  # 20 ms @ 48 kHz
+    n_fr = fm_48k_f.size // frame_len
+    if n_fr >= 5:
+        fr_rms = np.sqrt(np.mean(fm_48k_f[: n_fr * frame_len].reshape(n_fr, frame_len) ** 2, axis=1) + 1e-12)
+        rms_cv = float(np.std(fr_rms) / (float(np.mean(fr_rms)) + 1e-9))
+    else:
+        rms_cv = 0.30
+
+    # Unmodulated steady carrier / local clock birdie (RFI): quieted carrier with ZERO modulation & ZERO PL tone!
+    if pl_hz is None and fm_ac_rms < 0.028 and dphi_std < 0.14 and env_cv < 0.16:
+        result.update(mode=None, detail="Unmodulated Carrier / RFI", ctcss_hz=None, confidence=0, is_rfi=True)
+        return result
+
+    # Cyclostationary baud-rate clock detector (catches 1200/2400/3600/4800 baud digital control channels)
+    baud_hz = _detect_baud_clock_hz(fm_48k_f)
+    looks_digital_control = (pl_hz is None) and (
+        (baud_hz is not None) or (rms_cv < 0.16 and fm_ac_rms >= 0.045)
+    )
+
+    # Fast dsd-fme protocol identification (-fa for DMR/P25/YSF/D-STAR/X2-TDMA, plus extended probe
+    # for NXDN48, NXDN96, P25p2/Trunking, dPMR, EDACS/ProVoice, and multimon-ng POCSAG/FLEX/APRS!)
+    if allow_dsd and DSD_FME_BIN and pl_hz is None and fm_48k_f.size >= int(DSD_RATE * 0.22):
+        fm_dsd = (fm_48k_f.astype(np.float64) * (float(AUTO_SYNC_FS) / (2.0 * np.pi * 3000.0))).astype(np.float32)
+        _, dsd_meta, dsd_enc, dsd_proto, dsd_sync = run_dsd_fme("digital", fm_dsd, int(occ_bw_hz or 12500))
+        if not dsd_sync and (looks_digital_control or rms_cv < 0.24):
+            _, dsd_meta, dsd_enc, dsd_proto, dsd_sync = run_dsd_fme("probe_extra", fm_dsd, int(occ_bw_hz or 12500))
+        if dsd_sync:
+            p_low = (dsd_proto or "").lower()
+            if "dmr" in p_low:
+                p_mode = "dmr"
+            elif "p25" in p_low:
+                p_mode = "p25"
+            elif "nxdn" in p_low:
+                p_mode = "nxdn"
+            elif "ysf" in p_low or "fusion" in p_low:
+                p_mode = "ysf"
+            elif "dstar" in p_low or "d-star" in p_low:
+                p_mode = "dstar"
+            else:
+                p_mode = "digital"
+            det_txt = dsd_meta or f"{dsd_proto}{' (Enc)' if dsd_enc else ''}"
+            result.update(mode=p_mode, detail=det_txt, ctcss_hz=None, confidence=99, is_rfi=False)
+            return result
+
+        # Also check multimon-ng POCSAG / FLEX pager if signal looks digital
+        if looks_digital_control and MULTIMON_BIN:
+            fm_22k = resample_linear_1d(fm_dsd, float(AUTO_SYNC_FS), float(MULTIMON_RATE))
+            mm_txt, _ = run_multimon_ng("pocsag", fm_22k)
+            if mm_txt:
+                tag = "FLEX Pager" if "FLEX" in mm_txt.upper() else "POCSAG Pager"
+                result.update(mode="pocsag", detail=tag, ctcss_hz=None, confidence=99, is_rfi=False)
+                return result
+
+    # Non-DSD digital control channel / trunking CC / FSK data (SmartNet 3600, MPT1327, LTR, SCADA, etc.)
+    if looks_digital_control:
+        det_txt = f"Control / Digital ({baud_hz} baud)" if baud_hz else "Digital Control / Data"
+        conf = 93 if baud_hz else 88
+        result.update(mode="digital", detail=det_txt, ctcss_hz=None, confidence=conf, is_rfi=False)
+        return result
+
+    # Real Analog FM (NFM 12.5 kHz vs FM 25 kHz)
     fm_mode = "fm" if occ_bw_hz > 17_500.0 else "nfm"
-    detail = f"PL {pl_hz:.1f} Hz" if pl_hz else ("FM 25 kHz" if fm_mode == "fm" else "Analog Voice")
-    conf = 94 if pl_hz else 82
-    result.update(mode=fm_mode, detail=detail, ctcss_hz=pl_hz, confidence=conf)
+    if pl_hz:
+        detail = f"PL {pl_hz:.1f} Hz"
+        conf = 95
+    elif voice_hiss_ratio >= 1.5 and rms_cv >= 0.16:
+        detail = "FM 25 kHz" if fm_mode == "fm" else "Analog Voice"
+        conf = 86
+    else:
+        detail = "Quieted Carrier"
+        conf = 78
+    result.update(mode=fm_mode, detail=detail, ctcss_hz=pl_hz, confidence=conf, is_rfi=False)
     return result
 
 
@@ -2731,6 +2930,10 @@ class DiscoveryThread(threading.Thread):
         self.cfg: Dict[str, Any] = {}
         self.known_freqs: List[int] = []
         self.ignored_freqs: set = set()
+        self.rfi_freqs: set = set()
+        self.active_disc_freqs: set = set()
+        self.candidate_hits: Dict[int, int] = {}
+        self.verify_queue: Dict[int, Dict[str, Any]] = {}
         self.listen_cfg: Optional[Dict[str, Any]] = None
         self.listen_changed = threading.Event()
         self.reload_config(reset_traces=True)
@@ -2761,9 +2964,12 @@ class DiscoveryThread(threading.Thread):
         thresh_db = max(3.0, min(40.0, float(settings.get("discovery_threshold_db", 12.0))))
         dwell_ms = max(25, min(5000, int(float(settings.get("discovery_dwell_ms", 45)))))
         ignore_known = str(settings.get("discovery_ignore_known", "1")) == "1"
+        rfi_gatekeeper = str(settings.get("discovery_rfi_gatekeeper", "1")) == "1"
 
         known = [int(c["freq_hz"]) for c in self.db.get_channels(enabled_only=False)]
         ignored = set(self.db.get_ignored_discovery_freqs())
+        rfi_locked = set(self.db.get_rfi_discovery_freqs())
+        active_disc = set(self.db.get_active_discovery_freqs())
 
         with self.cfg_lock:
             range_changed = (
@@ -2776,12 +2982,17 @@ class DiscoveryThread(threading.Thread):
                 "threshold_db": thresh_db,
                 "dwell_ms": dwell_ms,
                 "ignore_known": ignore_known,
+                "rfi_gatekeeper": rfi_gatekeeper,
             }
             self.known_freqs = known
             self.ignored_freqs = ignored
+            self.rfi_freqs = rfi_locked
+            self.active_disc_freqs = active_disc
             if reset_traces or range_changed:
                 self.sweep_bins[:] = -110.0
                 self.max_hold_bins[:] = -110.0
+                self.candidate_hits.clear()
+                self.verify_queue.clear()
 
     def get_snapshot(self) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
         with self.cfg_lock:
@@ -2801,21 +3012,28 @@ class DiscoveryThread(threading.Thread):
         }
         return dev_info, []
 
-    def _build_hop_centers(self, start_hz: int, end_hz: int, usable_bw: int) -> List[int]:
+    def _build_hop_centers(self, start_hz: int, end_hz: int, usable_bw: int, dc_exclude_hz: float = 25_000.0) -> List[int]:
         span = end_hz - start_hz
-        # 50%-overlap hops starting at start_hz through end_hz so EVERY hop's excluded
-        # central DC/LO zone (including both edges of the band!) is covered by a neighbor.
         half_bw = usable_bw // 2
-        if span <= half_bw:
-            return [int(start_hz - half_bw // 2), int(end_hz + half_bw // 2)]
-        hop_step = max(200_000, int(usable_bw * 0.50))
+        # If the entire requested span fits inside the device's usable bandwidth -> NO HOPPING (1 single parked center)!
+        if span <= usable_bw:
+            single_side_bw = half_bw - int(dc_exclude_hz) - 25_000
+            if span <= single_side_bw:
+                # Park off-side so the entire band sits cleanly on one side of Zero-IF DC!
+                return [int(end_hz + int(dc_exclude_hz) + 25_000)]
+            return [int((start_hz + end_hz) // 2)]
+
+        # Step by 85% of the device's actual usable bandwidth so wider SDRs (6-8 MS/s) take far fewer hops!
+        hop_step = max(200_000, int(usable_bw * 0.85))
+        first_c = start_hz + half_bw
+        last_c = end_hz - half_bw
         centers: List[int] = []
-        pos = start_hz
-        while pos <= end_hz:
+        pos = first_c
+        while pos < last_c:
             centers.append(int(pos))
             pos += hop_step
-        if centers[-1] < end_hz:
-            centers.append(int(end_hz))
+        if not centers or abs(centers[-1] - last_c) > 25_000:
+            centers.append(int(last_c))
         return centers
 
     def _run_listen_loop(
@@ -2849,14 +3067,11 @@ class DiscoveryThread(threading.Thread):
         bw_hz = int(bw_defaults.get(active_mod, listen_cfg.get("bandwidth_hz") or 12500))
 
         is_sdrplay_l = (self.device_cfg.get("driver") or "").lower() == "sdrplay"
-        usable_ratio_l = 0.72 if is_sdrplay_l else 0.70
-        dc_excl_l = max(180_000.0, actual_sr * 0.085) if is_sdrplay_l else max(40_000.0, actual_sr * 0.02)
-        # Offset LO well outside Zero-IF DC/LO exclusion zone so both demodulated audio AND
-        # the live FFT/waterfall around the green LISTEN cursor update live with zero frozen gap!
-        if is_sdrplay_l:
-            listen_off_hz = int(min(actual_sr * 0.16, max(260_000, dc_excl_l + 180_000)))
-        else:
-            listen_off_hz = int(min(actual_sr * 0.15, max(120_000, dc_excl_l + 80_000)))
+        usable_ratio_l = 0.80 if is_sdrplay_l else 0.78
+        dc_excl_l = 25_000.0 if is_sdrplay_l else 15_000.0
+        # Offset LO cleanly outside the narrow DC notch so live listen audio AND the full
+        # FFT/waterfall around the green cursor update seamlessly with ZERO dark frozen hole!
+        listen_off_hz = int(min(actual_sr * 0.14, max(120_000, dc_excl_l + 95_000)))
         center_hz = freq_hz + listen_off_hz
         self.current_center_hz = center_hz
         sdr.setFrequency(SOAPY_SDR_RX, 0, float(center_hz))
@@ -3092,6 +3307,8 @@ class DiscoveryThread(threading.Thread):
                                 det_conf,
                             )
                         _emit_autodetect(det_mode, det_detail, det_ctcss, det_conf)
+                    elif auto_mode and not auto_locked:
+                        _emit_autodetect(None, det_detail or "Waiting for carrier...", None, 0)
 
                 # Accumulate ~250 ms IQ slice for Two-Stage Auto-Detect (fast while unlocked, gentle re-check once locked)
                 now_l = time.monotonic()
@@ -3101,10 +3318,10 @@ class DiscoveryThread(threading.Thread):
                         if auto_wide_samples < auto_target_wide:
                             auto_wide_chunks.append(iq_slice.copy())
                             auto_wide_samples += iq_slice.size
-                        if auto_nb_samples < int(chz.fs_ch * 0.25):
+                        if auto_nb_samples < int(chz.fs_ch * 0.35):
                             auto_nb_chunks.append(y_bb.copy())
                             auto_nb_samples += y_bb.size
-                        if auto_wide_samples >= min(auto_target_wide, 65536) and auto_nb_samples >= int(chz.fs_ch * 0.20):
+                        if auto_wide_samples >= min(auto_target_wide, 65536) and auto_nb_samples >= int(chz.fs_ch * 0.30):
                             if auto_busy.acquire(blocking=False):
                                 w_cat = np.concatenate(auto_wide_chunks) if len(auto_wide_chunks) > 1 else auto_wide_chunks[0]
                                 nb_cat = np.concatenate(auto_nb_chunks) if len(auto_nb_chunks) > 1 else auto_nb_chunks[0]
@@ -3238,18 +3455,129 @@ class DiscoveryThread(threading.Thread):
                 )
             log.info("Discovery tuner %d exited live listen on %.4f MHz", self.device_id, freq_hz / 1e6)
 
+    def _verify_candidate_signal(
+        self,
+        sdr: Any,
+        rx_stream: Any,
+        actual_sr: int,
+        cand: Dict[str, Any],
+        settle_chunk: np.ndarray,
+        settle_target: int,
+        local_buf: np.ndarray,
+    ) -> None:
+        """Tier-2 Verification Dwell (~220 ms): park briefly on a candidate frequency, run the
+        Two-Stage Auto Detect classifier + dsd-fme, and either promote with protocol/PL tags or
+        lock out unmodulated clock birdies / RFI spurs into status='rfi'."""
+        f_hz = int(cand["freq_hz"])
+        off_hz = int(min(actual_sr * 0.14, 150_000))
+        v_center = f_hz + off_hz
+        sdr.setFrequency(SOAPY_SDR_RX, 0, float(v_center))
+
+        flushed = 0
+        t_fl = time.monotonic()
+        while flushed < settle_target and (time.monotonic() - t_fl) < 0.15 and not self.stop_event.is_set():
+            r = sdr.readStream(rx_stream, [settle_chunk], len(settle_chunk), timeoutUs=80_000)
+            if r.ret > 0:
+                flushed += int(r.ret)
+
+        target_n = max(32_768, min(int(actual_sr * 0.22), 450_000))
+        parts: List[np.ndarray] = []
+        got = 0
+        t0 = time.monotonic()
+        while got < target_n and (time.monotonic() - t0) < 0.45 and not self.stop_event.is_set() and not self.listen_changed.is_set():
+            want = min(len(local_buf), target_n - got)
+            sr_res = sdr.readStream(rx_stream, [local_buf], want, timeoutUs=120_000)
+            if sr_res.ret > 0:
+                parts.append(local_buf[: sr_res.ret].copy())
+                got += int(sr_res.ret)
+        if not parts or self.stop_event.is_set() or self.listen_changed.is_set():
+            return
+
+        w_iq = np.concatenate(parts) if len(parts) > 1 else parts[0]
+        v_ch = {
+            "id": 0,
+            "freq_hz": f_hz,
+            "label": f"Verify_{f_hz / 1e6:.4f}",
+            "modulation": "nfm",
+            "bandwidth_hz": 12500,
+            "squelch_open_db": 0.0,
+            "squelch_close_db": 0.0,
+            "hangtime_ms": 1000,
+            "cw_filter": 0,
+        }
+        chz = FFTChannelizer(
+            sample_rate=actual_sr,
+            center_hz=v_center,
+            channels=[v_ch],
+            pre_trigger_ms=0,
+            min_tx_ms=100,
+            device_id=self.device_id,
+        )
+        nb_iq = chz.extract_baseband_single(w_iq)
+        if nb_iq.size < 1024:
+            return
+
+        res = classify_signal_iq(w_iq, float(actual_sr), float(v_center), nb_iq, float(chz.fs_ch), float(f_hz), allow_dsd=True)
+        det_mode = res.get("mode")
+        if det_mode:
+            bw_est = int(res.get("occ_bw_hz") or cand["est_bandwidth_hz"] or 12500)
+            if det_mode == "wfm":
+                bw_est = 200000
+            elif bw_est < 6250:
+                bw_est = int(cand["est_bandwidth_hz"] or 12500)
+            row = self.db.upsert_discovered_signal(
+                freq_hz=f_hz,
+                snr_db=max(float(cand["snr_db"]), float(res.get("peak_snr_db") or 0.0)),
+                noise_floor_db=float(cand["noise_floor_db"]),
+                est_bandwidth_hz=bw_est,
+                device_id=self.device_id,
+                status="new",
+                detected_mode=det_mode,
+                detected_detail=res.get("detail"),
+                detected_ctcss_hz=res.get("ctcss_hz"),
+                detected_confidence=res.get("confidence"),
+            )
+            with self.cfg_lock:
+                self.active_disc_freqs.add(f_hz)
+            log.info(
+                "Gatekeeper VERIFIED %.4f MHz -> %s (%s, %d%%)",
+                f_hz / 1e6,
+                det_mode.upper(),
+                res.get("detail") or "",
+                int(res.get("confidence") or 0),
+            )
+            if self.event_callback:
+                self.event_callback({"type": "discovery_hit", "signal": row})
+        elif res.get("is_rfi"):
+            self.db.upsert_discovered_signal(
+                freq_hz=f_hz,
+                snr_db=float(cand["snr_db"]),
+                noise_floor_db=float(cand["noise_floor_db"]),
+                est_bandwidth_hz=int(cand["est_bandwidth_hz"] or 6250),
+                device_id=self.device_id,
+                status="rfi",
+                detected_mode=None,
+                detected_detail=res.get("detail") or "Unmodulated Carrier / RFI",
+                detected_ctcss_hz=None,
+                detected_confidence=0,
+            )
+            with self.cfg_lock:
+                self.rfi_freqs.add(f_hz)
+            log.info("Gatekeeper REJECTED RFI/Birdie %.4f MHz (%s)", f_hz / 1e6, res.get("detail"))
+            if self.event_callback:
+                self.event_callback({"type": "discovery_updated"})
+
     def run(self) -> None:
         sdr = None
         rx_stream = None
         try:
             sdr = _open_soapy_device(self.device_cfg)
             actual_sr = int(round(sdr.getSampleRate(SOAPY_SDR_RX, 0)))
-            # Crop outer edges to eliminate anti-aliasing skirts.
-            # RSPduo Zero-IF DC/LO shoulder scales proportionally with sample rate (~8.5% of SR),
-            # covered cleanly across all sample rates (2..10 MS/s) by 50%-overlap hops!
             is_sdrplay = (self.device_cfg.get("driver") or "").lower() == "sdrplay"
-            usable_ratio = 0.72 if is_sdrplay else 0.70
-            dc_exclude_hz = max(180_000.0, actual_sr * 0.085) if is_sdrplay else max(40_000.0, actual_sr * 0.02)
+            usable_ratio = 0.80 if is_sdrplay else 0.78
+            # Narrow DC notch after complex mean removal + baseline flattening lets us use 80% of device BW
+            # and park in a single non-hopping window whenever span <= usable_bw!
+            dc_exclude_hz = 25_000.0 if is_sdrplay else 15_000.0
             usable_bw = int(actual_sr * usable_ratio)
 
             rx_stream = sdr.setupStream(SOAPY_SDR_RX, SOAPY_SDR_CF32)
@@ -3287,6 +3615,7 @@ class DiscoveryThread(threading.Thread):
             )
 
             hop_idx = 0
+            last_tuned_hz: Optional[int] = None
             settle_chunk = np.empty(min(32_768, max(8192, int(actual_sr * 0.012))), dtype=np.complex64)
             settle_target = int(actual_sr * 0.025)  # Fast 25 ms post-retune PLL/AGC settling flush
             read_chunk = min(131_072, max(16_384, int(actual_sr * 0.03)))
@@ -3307,12 +3636,15 @@ class DiscoveryThread(threading.Thread):
                     lc = dict(self.listen_cfg) if self.listen_cfg else None
                 if lc is not None:
                     self._run_listen_loop(sdr, rx_stream, actual_sr, lc)
+                    last_tuned_hz = None  # Force clean retune when returning from live listen
                     continue
 
                 with self.cfg_lock:
                     cfg = dict(self.cfg)
                     known_freqs = list(self.known_freqs)
                     ignored_freqs = set(self.ignored_freqs)
+                    rfi_freqs = set(self.rfi_freqs)
+                    active_disc_freqs = set(self.active_disc_freqs)
 
                 start_hz = cfg["start_hz"]
                 end_hz = cfg["end_hz"]
@@ -3320,20 +3652,23 @@ class DiscoveryThread(threading.Thread):
                 thresh_db = cfg["threshold_db"]
                 dwell_sec = cfg["dwell_ms"] / 1000.0
                 ignore_known = cfg["ignore_known"]
+                rfi_gatekeeper = bool(cfg.get("rfi_gatekeeper", True))
 
-                centers = self._build_hop_centers(start_hz, end_hz, usable_bw)
+                centers = self._build_hop_centers(start_hz, end_hz, usable_bw, dc_exclude_hz)
                 hop_idx = hop_idx % len(centers)
                 center_hz = centers[hop_idx]
                 self.current_center_hz = center_hz
 
-                sdr.setFrequency(SOAPY_SDR_RX, 0, float(center_hz))
-                # Flush first 45 ms of post-retune IQ so PLL lock & DC-offset loops settle completely
-                flushed = 0
-                t_flush = time.monotonic()
-                while flushed < settle_target and (time.monotonic() - t_flush) < 0.25 and not self.stop_event.is_set():
-                    fl_res = sdr.readStream(rx_stream, [settle_chunk], len(settle_chunk), timeoutUs=100_000)
-                    if fl_res.ret > 0:
-                        flushed += int(fl_res.ret)
+                # Only retune & flush settling IQ when center_hz actually changes (ZERO hopping when span <= usable_bw!)
+                if center_hz != last_tuned_hz:
+                    sdr.setFrequency(SOAPY_SDR_RX, 0, float(center_hz))
+                    last_tuned_hz = center_hz
+                    flushed = 0
+                    t_flush = time.monotonic()
+                    while flushed < settle_target and (time.monotonic() - t_flush) < 0.25 and not self.stop_event.is_set():
+                        fl_res = sdr.readStream(rx_stream, [settle_chunk], len(settle_chunk), timeoutUs=100_000)
+                        if fl_res.ret > 0:
+                            flushed += int(fl_res.ret)
 
                 # Capture dwell_ms of IQ samples (capped at 55 ms -> 40-55 full 4096/8192-pt FFT averages, super fast!)
                 target_samples = max(8192, int(actual_sr * min(dwell_sec, 0.055)))
@@ -3420,24 +3755,56 @@ class DiscoveryThread(threading.Thread):
                                 slice_b1=0,
                             )
 
-                # Persist & broadcast discovered hits within [start_hz, end_hz]
+                # Tier-1 Gatekeeper + Discovered Signal Persistence within [start_hz, end_hz]
                 for h in hits:
                     f_hz = int(h["freq_hz"])
                     if f_hz < start_hz or f_hz > end_hz:
                         continue
-                    if f_hz in ignored_freqs:
+                    if f_hz in ignored_freqs or f_hz in rfi_freqs:
                         continue
                     if ignore_known and any(abs(kf - f_hz) <= max(6250, step_hz // 2) for kf in known_freqs):
                         continue
-                    row = self.db.upsert_discovered_signal(
-                        freq_hz=f_hz,
-                        snr_db=h["snr_db"],
-                        noise_floor_db=h["noise_floor_db"],
-                        est_bandwidth_hz=h["est_bandwidth_hz"],
-                        device_id=self.device_id,
-                    )
-                    if self.event_callback:
-                        self.event_callback({"type": "discovery_hit", "signal": row})
+
+                    # Already verified active signal -> just increment hit_count / peak_snr immediately
+                    if not rfi_gatekeeper or f_hz in active_disc_freqs:
+                        row = self.db.upsert_discovered_signal(
+                            freq_hz=f_hz,
+                            snr_db=h["snr_db"],
+                            noise_floor_db=h["noise_floor_db"],
+                            est_bandwidth_hz=h["est_bandwidth_hz"],
+                            device_id=self.device_id,
+                        )
+                        if self.event_callback:
+                            self.event_callback({"type": "discovery_hit", "signal": row})
+                        continue
+
+                    # Tier 1 Fast Spectral Filter (0 ms extra dwell):
+                    raw_bw = int(h.get("raw_bandwidth_hz") or h.get("est_bandwidth_hz") or 6250)
+                    if raw_bw > 250_000:
+                        # Broadband switching hash -> auto-lock as RFI without retuning
+                        self.db.upsert_discovered_signal(
+                            freq_hz=f_hz,
+                            snr_db=h["snr_db"],
+                            noise_floor_db=h["noise_floor_db"],
+                            est_bandwidth_hz=raw_bw,
+                            device_id=self.device_id,
+                            status="rfi",
+                            detected_detail=f"Broadband Hash ({raw_bw // 1000} kHz)",
+                        )
+                        with self.cfg_lock:
+                            self.rfi_freqs.add(f_hz)
+                        if self.event_callback:
+                            self.event_callback({"type": "discovery_updated"})
+                        continue
+
+                    # Require >= 2 hits OR >= 12 dB SNR before queueing for Tier-2 modulation dwell
+                    cnt = self.candidate_hits.get(f_hz, 0) + 1
+                    self.candidate_hits[f_hz] = cnt
+                    if cnt >= 2 or float(h["snr_db"]) >= 12.0:
+                        prev_c = self.verify_queue.get(f_hz)
+                        if prev_c is None or float(h["snr_db"]) > float(prev_c["snr_db"]):
+                            if len(self.verify_queue) < 32 or f_hz in self.verify_queue:
+                                self.verify_queue[f_hz] = dict(h)
 
                 # Push zero-JSON 4.1 KB binary spectrum frame directly to UI clients
                 if self.event_callback and bin_frame is not None:
@@ -3448,7 +3815,29 @@ class DiscoveryThread(threading.Thread):
                 if elapsed < dwell_sec and not self.stop_event.is_set() and not self.listen_changed.is_set():
                     self.listen_changed.wait(min(0.5, dwell_sec - elapsed))
 
-                hop_idx = (hop_idx + 1) % len(centers)
+                next_hop = (hop_idx + 1) % len(centers)
+                # Tier-2 Async Candidate Verification: at the end of a sweep pass (or periodically when parked),
+                # verify up to 2 highest-SNR queued candidates (~220 ms each) without slowing down normal hops!
+                if (
+                    rfi_gatekeeper
+                    and self.verify_queue
+                    and (next_hop == 0 or len(centers) == 1)
+                    and not self.stop_event.is_set()
+                    and not self.listen_changed.is_set()
+                ):
+                    top_cands = sorted(self.verify_queue.values(), key=lambda x: float(x["snr_db"]), reverse=True)[:2]
+                    for cand in top_cands:
+                        cf = int(cand["freq_hz"])
+                        self.verify_queue.pop(cf, None)
+                        self.candidate_hits.pop(cf, None)
+                        if self.stop_event.is_set() or self.listen_changed.is_set():
+                            break
+                        self._verify_candidate_signal(
+                            sdr, rx_stream, actual_sr, cand, settle_chunk, settle_target, local_buf
+                        )
+                        last_tuned_hz = None  # Force clean retune back to sweep center
+
+                hop_idx = next_hop
 
         except Exception as exc:
             err_msg = str(exc)
