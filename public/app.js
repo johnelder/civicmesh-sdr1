@@ -2618,7 +2618,7 @@ function paintDiscOverlayLayers(cssW, binsU8, maxHoldU8, bounds, dbRange, cursor
     const src = isBrowsing ? browse : listen;
     vfoMuted = isBrowsing && !browse.audio_enabled;
     const m = String(src.detected_mode || src.active_modulation || src.modulation || 'nfm').toLowerCase();
-    const bwDefaults = { wfm: 200000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+    const bwDefaults = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
     const bwHz = Number(bwDefaults[m] || src.bandwidth_hz || 12500);
     if (m === 'usb') {
       vfoLoHz = cursorHz;
@@ -3189,7 +3189,8 @@ function initDiscoverySpectrumInteractions() {
       : Math.round(freqHz / 100) * 100;
     const curSelMod = document.getElementById('disc-listen-mod')?.value || 'auto';
     const mod = (curSelMod !== 'auto' && targetHz >= 87500000 && targetHz <= 108500000 && (curSelMod === 'nfm' || curSelMod === 'fm')) ? 'wfm' : curSelMod;
-    const bw = mod === 'wfm' ? 200000 : (mod === 'fm' ? 25000 : 12500);
+    const clickBwMap = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+    const bw = clickBwMap[mod] || 12500;
     if (state.discoveryBrowse.active) {
       discAudio.ensure();
       discAudio.reset();
@@ -3418,7 +3419,8 @@ async function enterDiscoveryBrowse(opts = {}) {
   const centerHz = opts.center_hz != null ? Math.round(Number(opts.center_hz)) : getDefaultBrowseCenterHz();
   const vfoHz = opts.vfo_hz != null ? Math.round(Number(opts.vfo_hz)) : centerHz;
   const mod = opts.modulation || document.getElementById('disc-listen-mod')?.value || 'auto';
-  const bw = opts.bandwidth_hz || (mod === 'wfm' ? 200000 : (mod === 'fm' ? 25000 : 12500));
+  const enterBwMap = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+  const bw = opts.bandwidth_hz || enterBwMap[mod] || 12500;
   const audioEnabled = opts.audio_enabled !== undefined ? Boolean(opts.audio_enabled) : false;
 
   if (audioEnabled) {
@@ -3463,7 +3465,8 @@ async function updateDiscoveryBrowse(patch = {}) {
   const nextCenter = patch.center_hz != null ? Math.round(Number(patch.center_hz)) : Number(db.center_hz);
   const nextVfo = patch.vfo_hz != null ? Math.round(Number(patch.vfo_hz)) : Number(db.vfo_hz || nextCenter);
   const nextMod = patch.modulation != null ? String(patch.modulation) : (db.modulation || 'auto');
-  const defaultBw = nextMod === 'wfm' ? 200000 : (nextMod === 'fm' ? 25000 : 12500);
+  const updBwMap = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+  const defaultBw = updBwMap[nextMod] || 12500;
   const nextBw = patch.bandwidth_hz != null ? Number(patch.bandwidth_hz) : (patch.modulation ? defaultBw : Number(db.bandwidth_hz || defaultBw));
   const nextAudio = patch.audio_enabled !== undefined ? Boolean(patch.audio_enabled) : Boolean(db.audio_enabled);
 
@@ -3755,7 +3758,7 @@ tbody.querySelectorAll('tr[data-sig-id]').forEach((row) => {
         document.getElementById('disc-mod').value ||
         'nfm';
       const detectedPl = (isActivelyListening && state.discoveryListen.detected_ctcss_hz) || sig.detected_ctcss_hz || null;
-      const bwMap = { wfm: 200000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+      const bwMap = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
       const bwHz = bwMap[detectedMod] || sig.est_bandwidth_hz || 12500;
       const plHint = detectedPl ? ` · PL ${Number(detectedPl).toFixed(1)} Hz` : '';
       const defaultLabel = `Disc_${(sig.freq_hz / 1e6).toFixed(4)}`;
@@ -4070,6 +4073,7 @@ document.getElementById('ch-mod').addEventListener('change', (e) => {
     nfm: 12500, fm: 25000, wfm: 200000, am: 10000, usb: 3000, lsb: 3000, cw: 2000,
     pocsag: 12500, aprs: 12500, eas: 25000,
     dmr: 12500, p25: 12500, nxdn: 12500, ysf: 12500, dstar: 12500, digital: 12500,
+    lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000,
   };
   const bw = defaults[e.target.value];
   if (bw) document.getElementById('ch-bw').value = String(bw);
@@ -4636,7 +4640,8 @@ document.getElementById('disc-sort').addEventListener('change', loadDiscoveredSi
 
 document.getElementById('disc-listen-mod').addEventListener('change', async (e) => {
   const newMod = e.target.value;
-  const bw = newMod === 'wfm' ? 200000 : (newMod === 'fm' ? 25000 : 12500);
+  const selBwMap = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+  const bw = selBwMap[newMod] || 12500;
   if (state.discoveryBrowse.active) {
     await updateDiscoveryBrowse({ modulation: newMod, bandwidth_hz: bw });
     return;
@@ -4662,7 +4667,7 @@ document.getElementById('btn-disc-listen-promote').addEventListener('click', asy
   const sig = state.discoveredSignals.find((x) => Math.abs(Number(x.freq_hz) - freqHz) <= 2000);
   const chosenMod = dl.detected_mode || (dl.modulation && dl.modulation !== 'auto' ? dl.modulation : null) || (sig && sig.detected_mode) || 'nfm';
   const chosenPl = dl.detected_ctcss_hz || (sig && sig.detected_ctcss_hz) || null;
-  const bwMap = { wfm: 200000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+  const bwMap = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
   const chosenBw = bwMap[chosenMod] || dl.bandwidth_hz || 12500;
   const plHint = chosenPl ? ` · PL ${Number(chosenPl).toFixed(1)} Hz` : '';
   const defaultLabel = `${isBrowse ? 'Browse' : 'Disc'}_${(freqHz / 1e6).toFixed(4)}`;

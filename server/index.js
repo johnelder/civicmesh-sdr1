@@ -618,8 +618,9 @@ app.post('/api/discovery/browse', (req, res) => {
   }
   const vfoHz = body.vfo_hz != null ? Math.round(Number(body.vfo_hz)) : (latestDiscoveryBrowse.vfo_hz || centerHz);
   const modulation = String(body.modulation || latestDiscoveryBrowse.modulation || 'auto').toLowerCase().trim();
-  const defaultBw = modulation === 'wfm' ? 200000 : (modulation === 'fm' ? 25000 : 12500);
-  const bandwidthHz = Math.max(2000, Math.min(250000, Math.round(Number(body.bandwidth_hz || defaultBw))));
+  const browseBwMap = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+  const defaultBw = browseBwMap[modulation] || 12500;
+  const bandwidthHz = Math.max(2000, Math.min(500000, Math.round(Number(body.bandwidth_hz || defaultBw))));
   const audioEnabled = body.audio_enabled !== undefined ? Boolean(body.audio_enabled) : Boolean(latestDiscoveryBrowse.audio_enabled);
 
   if (latestDiscoveryListen.active) {
@@ -681,8 +682,9 @@ app.post('/api/discovery/listen', (req, res) => {
     return res.status(400).json({ error: 'Invalid freq_hz' });
   }
   const modulation = String(body.modulation || 'nfm').toLowerCase().trim();
-  const defaultBw = modulation === 'wfm' ? 200000 : (modulation === 'fm' ? 25000 : 12500);
-  const bandwidthHz = Math.max(2000, Math.min(250000, Math.round(Number(body.bandwidth_hz || defaultBw))));
+  const listenBwMap = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+  const defaultBw = listenBwMap[modulation] || 12500;
+  const bandwidthHz = Math.max(2000, Math.min(500000, Math.round(Number(body.bandwidth_hz || defaultBw))));
   const requestedDevId = body.device_id ? Number(body.device_id) : null;
 
   const devices = db.listDevices();
@@ -758,7 +760,7 @@ app.post('/api/discovery/signals/:id/promote', (req, res) => {
     const rawMod = (body.modulation && body.modulation !== 'auto')
       ? body.modulation
       : (sig.detected_mode || settings.discovery_modulation || 'nfm');
-    const defaultBwMap = { wfm: 200000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+    const defaultBwMap = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
     const defaultBw = defaultBwMap[String(rawMod).toLowerCase()] || sig.est_bandwidth_hz || 12500;
     const ctcssVal = body.ctcss_hz !== undefined && body.ctcss_hz !== '' && body.ctcss_hz !== null
       ? Number(body.ctcss_hz)

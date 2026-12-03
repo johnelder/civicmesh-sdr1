@@ -240,11 +240,16 @@
               <option value="ysf">YSF / System Fusion (Digital Voice)</option>
               <option value="dstar">D-STAR (Digital Voice — DSD-FME)</option>
               <option value="digital">Digital Voice Auto-Detect (DSD-FME)</option>
+              <option value="lora">LoRa CSS Auto (Meshtastic / MeshCore / CDP / LoRaWAN)</option>
+              <option value="meshtastic">Meshtastic (LoRa 0x2B · LongFast/Med/Short)</option>
+              <option value="meshcore">MeshCore (LoRa 0x12 · Adverts / Flood / Direct)</option>
+              <option value="cdp">ClusterDuck CDP (LoRa 0x12 · Duck Mesh)</option>
+              <option value="lorawan">LoRaWAN (LoRa 0x34 · Up/Down/Join)</option>
             </select>
           </label>
           <label>
             Bandwidth (Hz)
-            <input type="number" id="ch-bw" value="12500" min="2000" max="250000" step="500" />
+            <input type="number" id="ch-bw" value="12500" min="2000" max="500000" step="500" />
           </label>
           <label>
             CTCSS / PL Tone Squelch (NFM/FM)
@@ -426,6 +431,11 @@
                 <option value="ysf">YSF / System Fusion</option>
                 <option value="dstar">D-STAR (Digital Voice)</option>
                 <option value="digital">Digital Voice Auto-Detect</option>
+                <option value="lora">LoRa CSS Auto</option>
+                <option value="meshtastic">Meshtastic (LoRa 0x2B)</option>
+                <option value="meshcore">MeshCore (LoRa 0x12)</option>
+                <option value="cdp">ClusterDuck CDP (LoRa 0x12)</option>
+                <option value="lorawan">LoRaWAN (LoRa 0x34)</option>
               </select>
             </label>
             <label>
@@ -523,6 +533,8 @@
             data-mod="nfm">70cm Ham (420–450)</button>
           <button type="button" class="preset-chip" data-start="88.0" data-end="108.0" data-step="100000"
             data-mod="wfm">Broadcast FM (88–108)</button>
+          <button type="button" class="preset-chip" data-start="902.0" data-end="928.0" data-step="100000"
+            data-mod="lora">US 915 ISM / LoRa (902–928)</button>
         </div>
 
         <form id="disc-config-form" class="form-grid" style="margin-top:12px">
@@ -572,6 +584,11 @@
               <option value="ysf">YSF</option>
               <option value="dstar">D-STAR</option>
               <option value="digital">Digital Auto</option>
+              <option value="lora">LoRa CSS Auto</option>
+              <option value="meshtastic">Meshtastic (0x2B)</option>
+              <option value="meshcore">MeshCore (0x12)</option>
+              <option value="cdp">ClusterDuck CDP (0x12)</option>
+              <option value="lorawan">LoRaWAN (0x34)</option>
             </select>
           </label>
           <label class="checkbox-field">
@@ -600,46 +617,12 @@
             <button type="button" class="preset-chip browse-jump-chip" data-center="453.5" data-mod="auto">UHF Safety (453.5)</button>
             <button type="button" class="preset-chip browse-jump-chip" data-center="460.4" data-mod="auto">UHF Law/Fire (460.4)</button>
             <button type="button" class="preset-chip browse-jump-chip" data-center="465.0" data-mod="auto">GMRS / FRS (465.0)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="906.875" data-mod="meshtastic">Meshtastic LF (906.875)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="910.525" data-mod="meshcore">MeshCore US (910.525)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="915.0" data-mod="lora">915 ISM / CDP (915.0)</button>
           </div>
           <form id="browse-tune-form" class="browse-tuner-row">
             <div class="browse-digit-tuner" id="browse-digit-tuner" title="Scroll wheel or click top/bottom of any digit to tune Center Frequency"></div>
-            <label class="disc-listen-inline">
-              <span class="small muted">Center (MHz)</span>
-              <input type="number" id="browse-center-mhz" step="0.005" min="1" max="6000" placeholder="453.500" required />
-            </label>
-            <button type="submit" class="btn btn-primary btn-sm">Tune</button>
-            <div class="browse-pan-group" title="Pan center frequency by fixed frequency steps">
-              <button type="button" class="btn btn-secondary btn-sm browse-step-btn" data-step-hz="-1000000">−1M</button>
-              <button type="button" class="btn btn-secondary btn-sm browse-step-btn" data-step-hz="-100000">−100k</button>
-              <button type="button" class="btn btn-secondary btn-sm browse-step-btn" data-step-hz="100000">+100k</button>
-              <button type="button" class="btn btn-secondary btn-sm browse-step-btn" data-step-hz="1000000">+1M</button>
-            </div>
-            <div class="browse-pan-group" title="Pan center frequency by percentage of live span">
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-browse-pan-ll" title="Pan left 50% of live span">≪ −50%</button>
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-browse-pan-l" title="Pan left 10% of live span">‹ −10%</button>
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-browse-pan-r" title="Pan right 10% of live span">› +10%</button>
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-browse-pan-rr" title="Pan right 50% of live span">≫ +50%</button>
-            </div>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-browse-center-vfo" title="Re-center SDR span on the current green VFO frequency">⌖ Center VFO</button>
-            <span class="mono small muted" id="browse-span-info">Live Span: —</span>
-          </form>
-        </div>
-        </div>
-
-        <div id="disc-browse-panel" class="hidden">
-          <div class="preset-row" id="browse-band-jumps">
-            <span class="muted small">Quick Band Jump:</span>
-            <button type="button" class="preset-chip browse-jump-chip" data-center="100.3" data-mod="wfm">FM Broadcast (100.3)</button>
-            <button type="button" class="preset-chip browse-jump-chip" data-center="125.0" data-mod="am">Airband (125.0)</button>
-            <button type="button" class="preset-chip browse-jump-chip" data-center="146.0" data-mod="auto">2m Ham (146.0)</button>
-            <button type="button" class="preset-chip browse-jump-chip" data-center="155.0" data-mod="auto">VHF Safety (155.0)</button>
-            <button type="button" class="preset-chip browse-jump-chip" data-center="162.5" data-mod="nfm">NOAA WX (162.5)</button>
-            <button type="button" class="preset-chip browse-jump-chip" data-center="444.0" data-mod="auto">70cm Ham (444.0)</button>
-            <button type="button" class="preset-chip browse-jump-chip" data-center="453.5" data-mod="auto">UHF Safety (453.5)</button>
-            <button type="button" class="preset-chip browse-jump-chip" data-center="460.4" data-mod="auto">UHF Law/Fire (460.4)</button>
-            <button type="button" class="preset-chip browse-jump-chip" data-center="465.0" data-mod="auto">GMRS / FRS (465.0)</button>
-          </div>
-          <form id="browse-tune-form" class="browse-tuner-row">
             <label class="disc-listen-inline">
               <span class="small muted">Center (MHz)</span>
               <input type="number" id="browse-center-mhz" step="0.005" min="1" max="6000" placeholder="453.500" required />
@@ -750,6 +733,11 @@
                 <option value="ysf">YSF / Fusion</option>
                 <option value="dstar">D-STAR</option>
                 <option value="digital">Digital Auto</option>
+                <option value="lora">LoRa CSS Auto (Mesh/WAN)</option>
+                <option value="meshtastic">Meshtastic (LoRa 0x2B)</option>
+                <option value="meshcore">MeshCore (LoRa 0x12)</option>
+                <option value="cdp">ClusterDuck CDP (LoRa 0x12)</option>
+                <option value="lorawan">LoRaWAN (LoRa 0x34)</option>
               </select>
             </label>
             <label class="disc-listen-inline">

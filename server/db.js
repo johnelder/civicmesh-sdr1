@@ -188,6 +188,7 @@ function safeJsonParse(str, fallback = null) {
 const VALID_MODULATIONS = [
   'nfm', 'fm', 'wfm', 'am', 'usb', 'lsb', 'cw', 'pocsag', 'aprs', 'eas',
   'dmr', 'p25', 'nxdn', 'ysf', 'dstar', 'digital',
+  'lora', 'meshtastic', 'meshcore', 'lorawan', 'cdp',
 ];
 
 function normalizeModulation(v) {
@@ -354,7 +355,8 @@ class CivicMeshDB {
     }
     const label = String(data.label || '').trim() || `CH_${(freqHz / 1e6).toFixed(4)}`;
     const modulation = normalizeModulation(data.modulation);
-    const bandwidthHz = Math.max(2000, Math.min(250000, Math.round(Number(data.bandwidth_hz || (modulation === 'wfm' ? 200000 : 12500)))));
+    const defaultBwMap = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000 };
+    const bandwidthHz = Math.max(2000, Math.min(500000, Math.round(Number(data.bandwidth_hz || defaultBwMap[modulation] || 12500))));
     const sqOpen = Number(data.squelch_open_db ?? 10.0);
     const sqClose = Number(data.squelch_close_db ?? 6.0);
     const hangMs = Math.max(100, Math.min(10000, Math.round(Number(data.hangtime_ms ?? 1200))));
