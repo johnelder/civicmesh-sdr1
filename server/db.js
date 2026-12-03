@@ -142,7 +142,7 @@ const DEFAULT_SETTINGS = {
   discovery_end_hz: '174000000',
   discovery_step_hz: '12500',
   discovery_threshold_db: '11.0',
-  discovery_dwell_ms: '350',
+  discovery_dwell_ms: '45',
   discovery_modulation: 'nfm',
   discovery_ignore_known: '1',
 };

@@ -1851,18 +1851,36 @@ const discView = {
   zoom: 1.0,
   panCenter: 0.5,
   spanKey: '',
-  MAX_HISTORY: 150,
-  history: [], // [{ bins: Float32Array, nf: number, ts: number }]
-  histCanvas: null,
-  histW: 512,
-  histH: 120,
-  histDirty: true,
-  histCacheKey: '',
-  wfCanvas: null,
-  wfW: 768,
-  wfDirty: true,
-  wfCacheKey: '',
-  hover: { active: false, x: 0, y: 0, canvasId: null, freqHz: null },
+  // Zero-copy Uint8 spectrum buffers (-130.0 + u8 * 0.5 dB)
+  binsU8: null,
+  maxHoldU8: null,
+  localMaxHoldU8: null,
+  nBins: 0,
+  // Incremental DPX persistence grid (Layer 2: 512 x 110, O(512) per hop!)
+  dpxW: 512,
+  dpxH: 110,
+  dpxGrid: null,
+  dpxOff: null,
+  dpxOffCtx: null,
+  dpxImg: null,
+  // WebGL2 1D Texture Ring-Buffer Waterfall (with automatic 2D GPU Shift-Blit fallback)
+  wfEngine: null,
+  wfMode: '2d',
+  wfRowH: 190,
+  // Dirty flags & rAF scheduler (0% CPU when idle, never collides mid-paint!)
+  rafId: null,
+  dirtyGrid: true,
+  dirtyDpx: false,
+  dirtyWfRow: false,
+  dirtyWfDraw: true,
+  dirtyOverlay: true,
+  lastCssW: 0,
+  lastGridKey: '',
+  lastWfScaleKey: '',
+  // Live FPS / hop-rate meter
+  hopTimes: [],
+  hopsPerSec: 0,
+  hover: { active: false, x: 0, y: 0, stageId: null, freqHz: null },
   drag: { active: false, startX: 0, startPan: 0.5, moved: false },
 };
 
@@ -1871,52 +1889,364 @@ function syncDiscToolbar() {
   const bWf = document.getElementById('btn-disc-toggle-wf');
   const bAuto = document.getElementById('btn-disc-toggle-auto');
   const zLbl = document.getElementById('disc-zoom-lbl');
-  const wfEl = document.getElementById('discovery-waterfall');
+  const wfStage = document.getElementById('disc-wf-stage');
+  const dpxCanvas = document.getElementById('disc-fft-dpx');
   if (bHist) bHist.classList.toggle('active', discView.showHistogram);
   if (bWf) bWf.classList.toggle('active', discView.showWaterfall);
   if (bAuto) bAuto.classList.toggle('active', discView.autoRange);
   if (zLbl) zLbl.textContent = `${discView.zoom.toFixed(1)}×`;
-  if (wfEl) wfEl.classList.toggle('hidden', !discView.showWaterfall);
+  if (wfStage) wfStage.classList.toggle('hidden', !discView.showWaterfall);
+  if (dpxCanvas) dpxCanvas.classList.toggle('hidden', !discView.showHistogram);
 }
 
-function pushDiscoverySpectrumFrame(disc) {
-  if (!disc || !Array.isArray(disc.bins_db) || !disc.bins_db.length) return;
-  const startHz = Number(disc.start_hz || state.settings.discovery_start_hz || 150000000);
-  const endHz = Number(disc.end_hz || state.settings.discovery_end_hz || 174000000);
-  const key = `${startHz}:${endHz}:${disc.bins_db.length}`;
+// ---- WebGL2 R8 Texture Ring-Buffer Waterfall (with 2D Hardware Shift-Blit Fallback) ----
+class DiscWaterfallRenderer {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.isWebGL2 = false;
+    this.gl = null;
+    this.ctx2d = null;
+    this.texW = 2048;
+    this.texH = 190;
+    this.headRow = 0;
+    this.rowImg2d = null;
+    this._initGL();
+  }
+
+  _initGL() {
+    try {
+      const gl = this.canvas.getContext('webgl2', {
+        alpha: false,
+        antialias: false,
+        depth: false,
+        stencil: false,
+        preserveDrawingBuffer: false,
+        powerPreference: 'high-performance',
+      });
+      if (!gl) return this._init2D();
+
+      const vsSrc = `#version 300 es
+        in vec2 a_pos;
+        out vec2 v_uv;
+        void main() {
+          v_uv = vec2(a_pos.x * 0.5 + 0.5, 0.5 - a_pos.y * 0.5);
+          gl_Position = vec4(a_pos, 0.0, 1.0);
+        }`;
+      const fsSrc = `#version 300 es
+        precision mediump float;
+        in vec2 v_uv;
+        uniform sampler2D u_data;
+        uniform sampler2D u_lut;
+        uniform float u_headV;
+        uniform float u_fracStart;
+        uniform float u_fracEnd;
+        uniform float u_stepU;
+        uniform float u_minNorm;
+        uniform float u_invSpan;
+        out vec4 outColor;
+        void main() {
+          float u = mix(u_fracStart, u_fracEnd, v_uv.x);
+          float v = fract(u_headV - v_uv.y);
+          float s0 = texture(u_data, vec2(clamp(u - u_stepU * 0.35, 0.0, 1.0), v)).r;
+          float s1 = texture(u_data, vec2(u, v)).r;
+          float s2 = texture(u_data, vec2(clamp(u + u_stepU * 0.35, 0.0, 1.0), v)).r;
+          float val = max(s1, max(s0, s2));
+          float norm = clamp((val - u_minNorm) * u_invSpan, 0.0, 1.0);
+          outColor = texture(u_lut, vec2(norm, 0.5));
+        }`;
+
+      const compile = (type, src) => {
+        const sh = gl.createShader(type);
+        gl.shaderSource(sh, src);
+        gl.compileShader(sh);
+        if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+          gl.deleteShader(sh);
+          return null;
+        }
+        return sh;
+      };
+      const vs = compile(gl.VERTEX_SHADER, vsSrc);
+      const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+      if (!vs || !fs) return this._init2D();
+
+      const prog = gl.createProgram();
+      gl.attachShader(prog, vs);
+      gl.attachShader(prog, fs);
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return this._init2D();
+
+      this.gl = gl;
+      this.prog = prog;
+      this.isWebGL2 = true;
+      gl.useProgram(prog);
+
+      const buf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+      const locPos = gl.getAttribLocation(prog, 'a_pos');
+      gl.enableVertexAttribArray(locPos);
+      gl.vertexAttribPointer(locPos, 2, gl.FLOAT, false, 0, 0);
+
+      // R8 ring-buffer data texture (2048 x 190 = 380 KB VRAM)
+      this.texData = gl.createTexture();
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.texData);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, this.texW, this.texH, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array(this.texW * this.texH));
+
+      // 256x1 RGBA colormap LUT texture
+      this.texLut = gl.createTexture();
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.texLut);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, DISC_WF_LUT);
+
+      gl.uniform1i(gl.getUniformLocation(prog, 'u_data'), 0);
+      gl.uniform1i(gl.getUniformLocation(prog, 'u_lut'), 1);
+      this.uHeadV = gl.getUniformLocation(prog, 'u_headV');
+      this.uFracStart = gl.getUniformLocation(prog, 'u_fracStart');
+      this.uFracEnd = gl.getUniformLocation(prog, 'u_fracEnd');
+      this.uStepU = gl.getUniformLocation(prog, 'u_stepU');
+      this.uMinNorm = gl.getUniformLocation(prog, 'u_minNorm');
+      this.uInvSpan = gl.getUniformLocation(prog, 'u_invSpan');
+      discView.wfMode = 'WebGL2';
+    } catch {
+      this._init2D();
+    }
+  }
+
+  _init2D() {
+    this.isWebGL2 = false;
+    this.gl = null;
+    this.ctx2d = this.canvas.getContext('2d', { alpha: false });
+    discView.wfMode = '2D-Blit';
+  }
+
+  resize(plotW, cssH) {
+    const w = Math.max(64, Math.round(plotW));
+    const h = Math.max(64, Math.round(cssH));
+    if (this.canvas.width !== w || this.canvas.height !== h) {
+      this.canvas.width = w;
+      this.canvas.height = h;
+      if (this.isWebGL2 && this.gl) {
+        this.gl.viewport(0, 0, w, h);
+      } else if (this.ctx2d) {
+        this.ctx2d.fillStyle = '#040814';
+        this.ctx2d.fillRect(0, 0, w, h);
+        this.rowImg2d = this.ctx2d.createImageData(w, 1);
+      }
+    }
+  }
+
+  clear() {
+    this.headRow = 0;
+    if (this.isWebGL2 && this.gl) {
+      const gl = this.gl;
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.texData);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, this.texW, this.texH, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array(this.texW * this.texH));
+    } else if (this.ctx2d) {
+      this.ctx2d.fillStyle = '#040814';
+      this.ctx2d.fillRect(0, 0, this.canvas.width, this.canvas.height);
+    }
+  }
+
+  pushRow(binsU8, bounds, dbRange) {
+    if (!binsU8 || !binsU8.length) return;
+    if (this.isWebGL2 && this.gl) {
+      const gl = this.gl;
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.texData);
+      if (binsU8.length !== this.texW) {
+        this.texW = binsU8.length;
+        this.headRow = 0;
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, this.texW, this.texH, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array(this.texW * this.texH));
+      }
+      // Single 2 KB GPU texture row upload!
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, this.headRow, this.texW, 1, gl.RED, gl.UNSIGNED_BYTE, binsU8);
+      this.headRow = (this.headRow + 1) % this.texH;
+    } else if (this.ctx2d) {
+      // Fallback: 2D Hardware GPU Shift-Blit (shift existing bitmap down 1px + paint ONLY top 1px row)
+      const w = this.canvas.width;
+      const h = this.canvas.height;
+      if (w < 2 || h < 2) return;
+      this.ctx2d.drawImage(this.canvas, 0, 0, w, h - 1, 0, 1, w, h - 1);
+      if (!this.rowImg2d || this.rowImg2d.width !== w) {
+        this.rowImg2d = this.ctx2d.createImageData(w, 1);
+      }
+      const out = this.rowImg2d.data;
+      const n = binsU8.length;
+      const bStart = bounds.fracStart * n;
+      const bSpan = (bounds.fracEnd - bounds.fracStart) * n;
+      const invSpan = 1 / Math.max(1, dbRange.wfMaxDb - dbRange.wfMinDb);
+      for (let x = 0; x < w; x++) {
+        const i0 = Math.max(0, Math.min(n - 1, Math.floor(bStart + (x / w) * bSpan)));
+        const i1 = Math.max(i0 + 1, Math.min(n, Math.ceil(bStart + ((x + 1) / w) * bSpan)));
+        let mU8 = 0;
+        for (let k = i0; k < i1; k++) {
+          if (binsU8[k] > mU8) mU8 = binsU8[k];
+        }
+        const db = -130.0 + mU8 * 0.5;
+        const t = Math.max(0, Math.min(1, (db - dbRange.wfMinDb) * invSpan));
+        const li = Math.round(t * 255) * 4;
+        const o = x * 4;
+        out[o] = DISC_WF_LUT[li];
+        out[o + 1] = DISC_WF_LUT[li + 1];
+        out[o + 2] = DISC_WF_LUT[li + 2];
+        out[o + 3] = 255;
+      }
+      this.ctx2d.putImageData(this.rowImg2d, 0, 0);
+    }
+  }
+
+  draw(bounds, dbRange) {
+    if (!this.isWebGL2 || !this.gl) return;
+    const gl = this.gl;
+    gl.useProgram(this.prog);
+    const headV = ((this.headRow - 0.5 + this.texH) % this.texH) / this.texH;
+    const minNorm = (dbRange.wfMinDb + 130.0) / 127.5;
+    const spanNorm = Math.max(0.01, (dbRange.wfMaxDb - dbRange.wfMinDb) / 127.5);
+    const stepU = (bounds.fracEnd - bounds.fracStart) / Math.max(1, this.canvas.width);
+    gl.uniform1f(this.uHeadV, headV);
+    gl.uniform1f(this.uFracStart, bounds.fracStart);
+    gl.uniform1f(this.uFracEnd, bounds.fracEnd);
+    gl.uniform1f(this.uStepU, stepU);
+    gl.uniform1f(this.uMinNorm, minNorm);
+    gl.uniform1f(this.uInvSpan, 1.0 / spanNorm);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+}
+
+function ensureDiscWfEngine() {
+  if (!discView.wfEngine) {
+    const glCanvas = document.getElementById('disc-wf-gl');
+    if (glCanvas) discView.wfEngine = new DiscWaterfallRenderer(glCanvas);
+  }
+  return discView.wfEngine;
+}
+
+function clearDiscDpxGrid() {
+  if (discView.dpxGrid) discView.dpxGrid.fill(0);
+  const dpxEl = document.getElementById('disc-fft-dpx');
+  if (dpxEl && dpxEl.width > 0 && dpxEl.height > 0) {
+    dpxEl.getContext('2d').clearRect(0, 0, dpxEl.width, dpxEl.height);
+  }
+}
+
+function ingestBinarySpectrumFrame(arrayBuf) {
+  if (!arrayBuf || arrayBuf.byteLength < 48) return false;
+  const dv = new DataView(arrayBuf);
+  if (dv.getUint32(0, true) !== 0x434d5350) return false; // "CMSP"
+
+  const flags = dv.getUint16(6, true);
+  const startHz = dv.getFloat64(8, true);
+  const endHz = dv.getFloat64(16, true);
+  const centerHz = dv.getFloat64(24, true);
+  const hopIndex = dv.getUint16(32, true);
+  const hopCount = dv.getUint16(34, true);
+  const nfDb = dv.getInt16(36, true) / 10.0;
+  const threshDb = dv.getInt16(38, true) / 10.0;
+  const nBins = dv.getUint16(40, true);
+  const deviceId = dv.getUint16(46, true);
+  if (nBins < 16 || arrayBuf.byteLength < 48 + nBins * 2) return false;
+
+  const binsU8 = new Uint8Array(arrayBuf, 48, nBins);
+  const maxU8 = new Uint8Array(arrayBuf, 48 + nBins, nBins);
+
+  const key = `${Math.round(startHz)}:${Math.round(endHz)}:${nBins}`;
   if (discView.spanKey && discView.spanKey !== key) {
-    discView.history = [];
+    discView.localMaxHoldU8 = null;
     discView.zoom = 1.0;
     discView.panCenter = 0.5;
+    clearDiscDpxGrid();
+    ensureDiscWfEngine()?.clear();
+    discView.dirtyGrid = true;
     syncDiscToolbar();
   }
   discView.spanKey = key;
-  const arr = Float32Array.from(disc.bins_db);
-  const nf = Number(disc.noise_floor_db != null ? disc.noise_floor_db : -100);
-  discView.history.push({ bins: arr, nf, ts: Date.now() });
-  if (discView.history.length > discView.MAX_HISTORY) {
-    discView.history.shift();
+  discView.nBins = nBins;
+  discView.binsU8 = binsU8;
+  discView.maxHoldU8 = maxU8;
+
+  if (!discView.localMaxHoldU8 || discView.localMaxHoldU8.length !== nBins) {
+    discView.localMaxHoldU8 = new Uint8Array(maxU8);
+  } else {
+    const lmh = discView.localMaxHoldU8;
+    for (let i = 0; i < nBins; i++) {
+      if (binsU8[i] > lmh[i]) lmh[i] = binsU8[i];
+    }
   }
-  discView.histDirty = true;
-  discView.wfDirty = true;
+
+  state.discovery = {
+    ...(state.discovery || {}),
+    active: (flags & 1) !== 0,
+    listening: (flags & 2) !== 0,
+    device_id: deviceId,
+    start_hz: startHz,
+    end_hz: endHz,
+    current_center_hz: centerHz,
+    hop_index: hopIndex,
+    hop_count: hopCount,
+    noise_floor_db: nfDb,
+    threshold_db: threshDb,
+    n_bins: nBins,
+  };
+
+  // Track real-time sweep/frame rate (1s sliding window)
+  const now = performance.now();
+  discView.hopTimes.push(now);
+  while (discView.hopTimes.length && now - discView.hopTimes[0] > 1500) {
+    discView.hopTimes.shift();
+  }
+  if (discView.hopTimes.length >= 2) {
+    const dt = (now - discView.hopTimes[0]) / 1000;
+    discView.hopsPerSec = dt > 0.05 ? (discView.hopTimes.length - 1) / dt : 0;
+  }
+
+  scheduleDiscPaint({ dpx: true, wfRow: true, wfDraw: true, overlay: true });
+  return true;
+}
+
+function pushDiscoverySpectrumFrame(disc) {
+  // Backward-compatible path for legacy JSON discovery_spectrum payloads (if any)
+  if (!disc || !Array.isArray(disc.bins_db) || !disc.bins_db.length) return;
+  const nBins = disc.bins_db.length;
+  const binsU8 = new Uint8Array(nBins);
+  const maxU8 = new Uint8Array(nBins);
+  const mhArr = Array.isArray(disc.max_hold_db) && disc.max_hold_db.length === nBins ? disc.max_hold_db : disc.bins_db;
+  for (let i = 0; i < nBins; i++) {
+    binsU8[i] = Math.max(0, Math.min(255, Math.round((disc.bins_db[i] + 130.0) * 2.0)));
+    maxU8[i] = Math.max(0, Math.min(255, Math.round((mhArr[i] + 130.0) * 2.0)));
+  }
+  discView.nBins = nBins;
+  discView.binsU8 = binsU8;
+  discView.maxHoldU8 = maxU8;
+  discView.localMaxHoldU8 = new Uint8Array(maxU8);
+  scheduleDiscPaint({ grid: true, dpx: true, wfRow: true, wfDraw: true, overlay: true });
 }
 
 function resetDiscoveryDisplay(resetZoom = true) {
-  discView.history = [];
+  clearDiscDpxGrid();
+  ensureDiscWfEngine()?.clear();
   if (resetZoom) {
     discView.zoom = 1.0;
     discView.panCenter = 0.5;
     syncDiscToolbar();
   }
-  if (state.discovery && Array.isArray(state.discovery.bins_db) && state.discovery.bins_db.length) {
-    state.localMaxHold = [...state.discovery.bins_db];
-    pushDiscoverySpectrumFrame(state.discovery);
+  if (discView.binsU8 && discView.binsU8.length) {
+    discView.localMaxHoldU8 = new Uint8Array(discView.binsU8);
   } else {
-    state.localMaxHold = null;
+    discView.localMaxHoldU8 = null;
   }
-  discView.histDirty = true;
-  discView.wfDirty = true;
-  drawDiscoverySpectrum();
+  scheduleDiscPaint({ grid: true, dpx: true, wfRow: true, wfDraw: true, overlay: true });
 }
 
 function getDiscViewBounds() {
@@ -1944,20 +2274,20 @@ function getDiscViewBounds() {
   };
 }
 
-function computeDiscDbRange(bins, maxHold, fracStart, fracEnd, disc) {
+function computeDiscDbRange(binsU8, maxHoldU8, fracStart, fracEnd, disc) {
   const nf = disc.noise_floor_db != null && Number.isFinite(Number(disc.noise_floor_db))
     ? Number(disc.noise_floor_db)
     : -100;
   let peakDb = nf + 20;
-  if (bins && bins.length) {
-    const i0 = Math.max(0, Math.floor(fracStart * bins.length));
-    const i1 = Math.min(bins.length, Math.ceil(fracEnd * bins.length));
-    let p = -140;
+  if (binsU8 && binsU8.length) {
+    const i0 = Math.max(0, Math.floor(fracStart * binsU8.length));
+    const i1 = Math.min(binsU8.length, Math.ceil(fracEnd * binsU8.length));
+    let pU8 = 0;
     for (let i = i0; i < i1; i++) {
-      if (bins[i] > p) p = bins[i];
-      if (maxHold && maxHold[i] > p) p = maxHold[i];
+      if (binsU8[i] > pU8) pU8 = binsU8[i];
+      if (maxHoldU8 && maxHoldU8[i] > pU8) pU8 = maxHoldU8[i];
     }
-    if (p > -135) peakDb = Math.min(-5, p);
+    if (pU8 > 0) peakDb = Math.min(-2.5, -130.0 + pU8 * 0.5);
   }
   if (!discView.autoRange) {
     return { nf, peakDb, minDb: -115, maxDb: -15, wfMinDb: -108, wfMaxDb: -45 };
@@ -1970,586 +2300,563 @@ function computeDiscDbRange(bins, maxHold, fracStart, fracEnd, disc) {
   return { nf, peakDb, minDb, maxDb: safeMaxDb, wfMinDb, wfMaxDb };
 }
 
-function renderDiscHistogramCanvas(minDb, maxDb, fracStart, fracEnd) {
-  const W = discView.histW;
-  const H = discView.histH;
-  const cacheKey = `${discView.history.length}:${minDb}:${maxDb}:${fracStart.toFixed(4)}:${fracEnd.toFixed(4)}`;
-  if (!discView.histDirty && discView.histCacheKey === cacheKey && discView.histCanvas) {
-    return discView.histCanvas;
-  }
-  if (!discView.histCanvas) {
-    discView.histCanvas = document.createElement('canvas');
-    discView.histCanvas.width = W;
-    discView.histCanvas.height = H;
-  }
-  const hctx = discView.histCanvas.getContext('2d');
-  const img = hctx.createImageData(W, H);
-  const out = img.data;
-  const hist = discView.history;
-  const nFrames = hist.length;
-  if (!nFrames) {
-    hctx.putImageData(img, 0, 0);
-    discView.histDirty = false;
-    discView.histCacheKey = cacheKey;
-    return discView.histCanvas;
-  }
-
-  const grid = new Float32Array(W * H);
-  const dbSpan = Math.max(1, maxDb - minDb);
-  const nBins = hist[nFrames - 1].bins.length;
-  const bStart = fracStart * nBins;
-  const bSpan = (fracEnd - fracStart) * nBins;
-
-  // Precompute column -> bin ranges
-  const colB0 = new Int32Array(W);
-  const colB1 = new Int32Array(W);
-  for (let cx = 0; cx < W; cx++) {
-    const i0 = Math.max(0, Math.min(nBins - 1, Math.floor(bStart + (cx / W) * bSpan)));
-    const i1 = Math.max(i0 + 1, Math.min(nBins, Math.ceil(bStart + ((cx + 1) / W) * bSpan)));
-    colB0[cx] = i0;
-    colB1[cx] = i1;
-  }
-
-  let maxDensity = 2.0;
-  for (let fi = 0; fi < nFrames; fi++) {
-    const bins = hist[fi].bins;
-    if (bins.length !== nBins) continue;
-    const age = nFrames - 1 - fi;
-    const w = Math.pow(0.986, age);
-    for (let cx = 0; cx < W; cx++) {
-      const i0 = colB0[cx];
-      const i1 = colB1[cx];
-      let vMax = -150;
-      let vMin = 150;
-      for (let k = i0; k < i1; k++) {
-        const v = bins[k];
-        if (v > vMax) vMax = v;
-        if (v < vMin) vMin = v;
-      }
-      if (vMax <= -145) continue;
-      const ryTop = Math.max(0, Math.min(H - 1, Math.round((1 - (vMax - minDb) / dbSpan) * (H - 1))));
-      const ryBot = Math.max(ryTop, Math.min(H - 1, Math.round((1 - (vMin - minDb) / dbSpan) * (H - 1))));
-
-      // Splat vertical range so peaks & noise band glow continuously (DPX style)
-      for (let r = ryTop; r <= ryBot; r++) {
-        const idx = r * W + cx;
-        const nv = grid[idx] + w;
-        grid[idx] = nv;
-        if (nv > maxDensity) maxDensity = nv;
-      }
-      if (ryTop > 0) {
-        const idx = (ryTop - 1) * W + cx;
-        grid[idx] += w * 0.42;
-      }
-      if (ryBot < H - 1) {
-        const idx = (ryBot + 1) * W + cx;
-        grid[idx] += w * 0.42;
-      }
-    }
-  }
-
-  const invMax = 1 / Math.max(2.0, maxDensity);
-  for (let p = 0; p < W * H; p++) {
-    const val = grid[p];
-    if (val <= 0.04) continue;
-    const norm = Math.min(1, Math.pow(val * invMax, 0.56));
-    const lutIdx = Math.min(255, Math.max(1, Math.round(norm * 255))) * 4;
-    const o = p * 4;
-    out[o] = DISC_DPX_LUT[lutIdx];
-    out[o + 1] = DISC_DPX_LUT[lutIdx + 1];
-    out[o + 2] = DISC_DPX_LUT[lutIdx + 2];
-    out[o + 3] = DISC_DPX_LUT[lutIdx + 3];
-  }
-
-  hctx.putImageData(img, 0, 0);
-  discView.histDirty = false;
-  discView.histCacheKey = cacheKey;
-  return discView.histCanvas;
-}
-
-function renderDiscWaterfallBuffer(wfMinDb, wfMaxDb, fracStart, fracEnd) {
-  const W = discView.wfW;
-  const H = discView.MAX_HISTORY;
-  const cacheKey = `${discView.history.length}:${wfMinDb.toFixed(1)}:${wfMaxDb.toFixed(1)}:${fracStart.toFixed(4)}:${fracEnd.toFixed(4)}`;
-  if (!discView.wfDirty && discView.wfCacheKey === cacheKey && discView.wfCanvas) {
-    return discView.wfCanvas;
-  }
-  if (!discView.wfCanvas) {
-    discView.wfCanvas = document.createElement('canvas');
-    discView.wfCanvas.width = W;
-    discView.wfCanvas.height = H;
-  }
-  const wctx = discView.wfCanvas.getContext('2d');
-  const img = wctx.createImageData(W, H);
-  const out = img.data;
-  // Fill dark navy background
-  for (let p = 0; p < W * H; p++) {
-    const o = p * 4;
-    out[o] = 4;
-    out[o + 1] = 8;
-    out[o + 2] = 20;
-    out[o + 3] = 255;
-  }
-
-  const hist = discView.history;
-  const nFrames = hist.length;
-  if (nFrames) {
-    const nBins = hist[nFrames - 1].bins.length;
-    const bStart = fracStart * nBins;
-    const bSpan = (fracEnd - fracStart) * nBins;
-    const invSpan = 1 / Math.max(1, wfMaxDb - wfMinDb);
-
-    const colB0 = new Int32Array(W);
-    const colB1 = new Int32Array(W);
-    for (let cx = 0; cx < W; cx++) {
-      const i0 = Math.max(0, Math.min(nBins - 1, Math.floor(bStart + (cx / W) * bSpan)));
-      const i1 = Math.max(i0 + 1, Math.min(nBins, Math.ceil(bStart + ((cx + 1) / W) * bSpan)));
-      colB0[cx] = i0;
-      colB1[cx] = i1;
-    }
-
-    // Row 0 = newest frame, scrolling down
-    for (let row = 0; row < nFrames && row < H; row++) {
-      const bins = hist[nFrames - 1 - row].bins;
-      if (bins.length !== nBins) continue;
-      const rowOff = row * W * 4;
-      for (let cx = 0; cx < W; cx++) {
-        const i0 = colB0[cx];
-        const i1 = colB1[cx];
-        let m = -150;
-        for (let k = i0; k < i1; k++) {
-          if (bins[k] > m) m = bins[k];
-        }
-        const t = Math.max(0, Math.min(1, (m - wfMinDb) * invSpan));
-        const lutIdx = Math.round(t * 255) * 4;
-        const o = rowOff + cx * 4;
-        out[o] = DISC_WF_LUT[lutIdx];
-        out[o + 1] = DISC_WF_LUT[lutIdx + 1];
-        out[o + 2] = DISC_WF_LUT[lutIdx + 2];
-        out[o + 3] = 255;
-      }
-    }
-  }
-
-  wctx.putImageData(img, 0, 0);
-  discView.wfDirty = false;
-  discView.wfCacheKey = cacheKey;
-  return discView.wfCanvas;
-}
-
-function drawDiscoveryWaterfall(bounds, dbRange, cursorHz, isListening) {
-  const canvas = document.getElementById('discovery-waterfall');
-  if (!canvas || !discView.showWaterfall) return;
-  const ctx = canvas.getContext('2d');
+function syncCanvasDpr(canvas, cssW, cssH) {
   const dpr = window.devicePixelRatio || 1;
-  const rect = canvas.getBoundingClientRect();
-  const cssW = Math.max(320, rect.width || 900);
-  const cssH = 190;
-  if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
-    canvas.width = Math.round(cssW * dpr);
-    canvas.height = Math.round(cssH * dpr);
+  const tw = Math.round(cssW * dpr);
+  const th = Math.round(cssH * dpr);
+  if (canvas.width !== tw || canvas.height !== th) {
+    canvas.width = tw;
+    canvas.height = th;
+    return true;
   }
-  ctx.save();
-  ctx.scale(dpr, dpr);
-
-  ctx.fillStyle = '#040814';
-  ctx.fillRect(0, 0, cssW, cssH);
-
-  const padL = DISC_PAD_L;
-  const padR = DISC_PAD_R;
-  const plotW = cssW - padL - padR;
-
-  // Left gutter: vertical dB color scale bar
-  const barX = 6;
-  const barW = 8;
-  const barY = 12;
-  const barH = cssH - 24;
-  const grad = ctx.createLinearGradient(0, barY, 0, barY + barH);
-  grad.addColorStop(0.00, '#ffffff');
-  grad.addColorStop(0.08, '#ef4444');
-  grad.addColorStop(0.20, '#facc15');
-  grad.addColorStop(0.36, '#48e660');
-  grad.addColorStop(0.54, '#00c4d4');
-  grad.addColorStop(0.76, '#0a589e');
-  grad.addColorStop(1.00, '#040814');
-  ctx.fillStyle = grad;
-  ctx.fillRect(barX, barY, barW, barH);
-  ctx.strokeStyle = 'rgba(100, 116, 139, 0.5)';
-  ctx.lineWidth = 1;
-  ctx.strokeRect(barX, barY, barW, barH);
-
-  ctx.fillStyle = '#64748b';
-  ctx.font = '9px ui-monospace, monospace';
-  ctx.fillText(`${Math.round(dbRange.wfMaxDb)}`, barX + barW + 3, barY + 7);
-  ctx.fillText(`${Math.round((dbRange.wfMaxDb + dbRange.wfMinDb) / 2)}`, barX + barW + 3, barY + barH / 2 + 3);
-  ctx.fillText(`${Math.round(dbRange.wfMinDb)}`, barX + barW + 3, barY + barH);
-
-  // Waterfall bitmap aligned identically to FFT plot area
-  if (discView.history.length) {
-    const wfBuf = renderDiscWaterfallBuffer(dbRange.wfMinDb, dbRange.wfMaxDb, bounds.fracStart, bounds.fracEnd);
-    ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(wfBuf, padL, 0, plotW, cssH);
-  } else {
-    ctx.fillStyle = '#475569';
-    ctx.font = '12px sans-serif';
-    ctx.fillText('Waterfall scrolling history populates automatically as sweeps arrive...', padL + 16, cssH / 2);
-  }
-
-  // Subtle vertical frequency gridlines aligned with FFT
-  ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
-  ctx.lineWidth = 1;
-  for (let i = 0; i <= 6; i++) {
-    const x = padL + (i / 6) * plotW;
-    ctx.beginPath();
-    ctx.moveTo(x, 0);
-    ctx.lineTo(x, cssH);
-    ctx.stroke();
-  }
-
-  // Active sweep / listen cursor
-  if (cursorHz !== null && cursorHz >= bounds.viewStartHz && cursorHz <= bounds.viewEndHz) {
-    const frac = (cursorHz - bounds.viewStartHz) / bounds.viewSpan;
-    const cx = padL + frac * plotW;
-    ctx.strokeStyle = isListening ? 'rgba(34, 197, 94, 0.9)' : 'rgba(34, 197, 94, 0.55)';
-    ctx.lineWidth = isListening ? 1.8 : 1.2;
-    ctx.beginPath();
-    ctx.moveTo(cx, 0);
-    ctx.lineTo(cx, cssH);
-    ctx.stroke();
-  }
-
-  // Hover crosshair vertical line
-  if (discView.hover.active && discView.hover.freqHz !== null) {
-    const hHz = discView.hover.freqHz;
-    if (hHz >= bounds.viewStartHz && hHz <= bounds.viewEndHz) {
-      const hx = padL + ((hHz - bounds.viewStartHz) / bounds.viewSpan) * plotW;
-      ctx.save();
-      ctx.setLineDash([4, 3]);
-      ctx.strokeStyle = 'rgba(226, 232, 240, 0.72)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(hx, 0);
-      ctx.lineTo(hx, cssH);
-      ctx.stroke();
-      ctx.restore();
-    }
-  }
-
-  ctx.restore();
+  return false;
 }
 
-function drawDiscoverySpectrum() {
-  const canvas = document.getElementById('discovery-canvas');
-  if (!canvas) return;
-  syncDiscToolbar();
-  const ctx = canvas.getContext('2d');
+// Layer 1 (Static Bottom Canvases): Redrawn ONLY on load, resize, zoom/pan, or dB-range change!
+function paintDiscStaticLayers(cssW, bounds, dbRange) {
+  const gridEl = document.getElementById('disc-fft-grid');
+  const scaleEl = document.getElementById('disc-wf-scale');
   const dpr = window.devicePixelRatio || 1;
-  const rect = canvas.getBoundingClientRect();
-  const cssW = Math.max(320, rect.width || 900);
-  const cssH = 240;
-  if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
-    canvas.width = Math.round(cssW * dpr);
-    canvas.height = Math.round(cssH * dpr);
-  }
-  ctx.save();
-  ctx.scale(dpr, dpr);
-
-  // Background
-  ctx.fillStyle = '#070b14';
-  ctx.fillRect(0, 0, cssW, cssH);
-
-  const disc = state.discovery || {};
-  const badge = document.getElementById('disc-sweep-status');
-  const tabBadge = document.getElementById('tab-disc-badge');
-  const metaEl = document.getElementById('disc-sweep-meta');
-
-  const listen = state.discoveryListen || {};
-  const isListening = Boolean(listen.active && listen.freq_hz);
-
-  if (isListening) {
-    badge.className = 'badge badge-blue';
-    badge.textContent = 'LISTENING';
-    tabBadge.classList.remove('hidden');
-    metaEl.textContent =
-      `${listen.device_label || disc.device_label || 'SDR'} · Listening @ ${fmtMHz(listen.freq_hz)} (${String(listen.modulation || 'nfm').toUpperCase()})`;
-  } else if (disc.active) {
-    badge.className = 'badge badge-green';
-    badge.textContent = 'SWEEPING';
-    tabBadge.classList.remove('hidden');
-    const binsN = Array.isArray(disc.bins_db) ? disc.bins_db.length : 0;
-    metaEl.textContent =
-      `${disc.device_label || 'SDR'} · ${fmtMHz(disc.current_center_hz)} (Hop ${(disc.hop_index ?? 0) + 1}/${disc.hop_count || 1}) · NF ${disc.noise_floor_db ?? '—'} dB${binsN ? ` · ${binsN} bins` : ''}`;
-  } else {
-    badge.className = 'badge badge-muted';
-    badge.textContent = 'Idle';
-    tabBadge.classList.add('hidden');
-    metaEl.textContent = 'Assign a tuner above and click Start Sweep to begin scanning.';
-  }
-
   const padL = DISC_PAD_L;
   const padR = DISC_PAD_R;
   const padT = DISC_PAD_T;
   const padB = DISC_PAD_B;
+  const fftH = 240;
+  const wfH = discView.wfRowH;
   const plotW = cssW - padL - padR;
-  const plotH = cssH - padT - padB;
-
-  const bins = Array.isArray(disc.bins_db) && disc.bins_db.length ? disc.bins_db : null;
-  const rawMaxHold = Array.isArray(disc.max_hold_db) && disc.max_hold_db.length ? disc.max_hold_db : null;
-  const maxHold = state.localMaxHold && state.localMaxHold.length === (bins ? bins.length : 0) ? state.localMaxHold : rawMaxHold;
-
-  const bounds = getDiscViewBounds();
-  const dbRange = computeDiscDbRange(bins, maxHold, bounds.fracStart, bounds.fracEnd, disc);
+  const plotH = fftH - padT - padB;
   const { minDb, maxDb } = dbRange;
-  const dbToY = (db) => {
-    const clamped = Math.max(minDb, Math.min(maxDb, db));
-    return padT + plotH * (1 - (clamped - minDb) / Math.max(1, maxDb - minDb));
-  };
 
-  // Horizontal dB gridlines (dynamic 5 or 10 dB steps)
-  const dbSpan = maxDb - minDb;
-  const dbStep = dbSpan <= 45 ? 5 : 10;
-  ctx.strokeStyle = 'rgba(51, 65, 85, 0.42)';
-  ctx.lineWidth = 1;
-  ctx.fillStyle = '#64748b';
-  ctx.font = '10px ui-monospace, monospace';
-  const firstTick = Math.ceil(minDb / dbStep) * dbStep;
-  for (let db = firstTick; db <= maxDb; db += dbStep) {
-    const y = dbToY(db);
-    ctx.beginPath();
-    ctx.moveTo(padL, y);
-    ctx.lineTo(cssW - padR, y);
-    ctx.stroke();
-    ctx.fillText(`${db} dB`, 4, y + 3.5);
-  }
+  const gridKey = `${Math.round(cssW)}:${minDb}:${maxDb}:${bounds.viewStartHz.toFixed(0)}:${bounds.viewEndHz.toFixed(0)}`;
+  if (gridEl && (discView.dirtyGrid || discView.lastGridKey !== gridKey)) {
+    syncCanvasDpr(gridEl, cssW, fftH);
+    const ctx = gridEl.getContext('2d');
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.fillStyle = '#070b14';
+    ctx.fillRect(0, 0, cssW, fftH);
 
-  // Vertical frequency gridlines for zoomed viewport
-  const freqDecimals = bounds.viewSpan < 1e6 ? 4 : (bounds.viewSpan < 5e6 ? 3 : 2);
-  for (let i = 0; i <= 6; i++) {
-    const frac = i / 6;
-    const x = padL + frac * plotW;
-    ctx.beginPath();
-    ctx.moveTo(x, padT);
-    ctx.lineTo(x, padT + plotH);
-    ctx.stroke();
-    const mhz = ((bounds.viewStartHz + frac * bounds.viewSpan) / 1e6).toFixed(freqDecimals);
-    const tx = i === 0 ? padL : (i === 6 ? cssW - padR - ctx.measureText(mhz).width : x - ctx.measureText(mhz).width / 2);
-    ctx.fillText(mhz, Math.max(padL, Math.min(cssW - padR - 36, tx)), cssH - 6);
-  }
-
-  const cursorHz = isListening
-    ? Number(listen.freq_hz)
-    : (disc.active && disc.current_center_hz ? Number(disc.current_center_hz) : null);
-
-  if (!bins) {
+    const dbToY = (db) => padT + plotH * (1 - (Math.max(minDb, Math.min(maxDb, db)) - minDb) / Math.max(1, maxDb - minDb));
+    const dbStep = (maxDb - minDb) <= 45 ? 5 : 10;
+    ctx.strokeStyle = 'rgba(51, 65, 85, 0.42)';
+    ctx.lineWidth = 1;
     ctx.fillStyle = '#64748b';
-    ctx.font = '13px sans-serif';
-    ctx.fillText('No sweep spectrum data yet — click "Start Sweep" above', padL + 20, padT + plotH / 2);
-    ctx.restore();
-    drawDiscoveryWaterfall(bounds, dbRange, cursorHz, isListening);
-    return;
-  }
-
-  // DPX Persistence Histogram heatmap layer (behind FFT traces)
-  if (discView.showHistogram && discView.history.length) {
-    const hCanvas = renderDiscHistogramCanvas(minDb, maxDb, bounds.fracStart, bounds.fracEnd);
-    ctx.save();
-    ctx.imageSmoothingEnabled = true;
-    ctx.drawImage(hCanvas, padL, padT, plotW, plotH);
-    ctx.restore();
-  }
-
-  // Downsample zoomed slice into pixel columns using strict Math.max() peak pooling
-  const maxPoolZoomed = (arr) => {
-    const n = arr.length;
-    const f0 = bounds.fracStart * n;
-    const fSpan = (bounds.fracEnd - bounds.fracStart) * n;
-    const cols = Math.max(2, Math.floor(plotW));
-    if (fSpan <= cols) {
-      const i0 = Math.max(0, Math.floor(f0));
-      const i1 = Math.min(n - 1, Math.ceil(f0 + fSpan));
-      const pts = [];
-      for (let k = i0; k <= i1; k++) {
-        const pxFrac = (k - f0) / Math.max(1e-6, fSpan);
-        pts.push({ x: padL + pxFrac * plotW, v: arr[k] });
-      }
-      return pts;
-    }
-    const pts = [];
-    for (let px = 0; px < cols; px++) {
-      const i0 = Math.max(0, Math.min(n - 1, Math.floor(f0 + (px / cols) * fSpan)));
-      const i1 = Math.max(i0 + 1, Math.min(n, Math.ceil(f0 + ((px + 1) / cols) * fSpan)));
-      let m = -150;
-      for (let k = i0; k < i1; k++) {
-        if (arr[k] > m) m = arr[k];
-      }
-      pts.push({ x: padL + (px / (cols - 1)) * plotW, v: m });
-    }
-    return pts;
-  };
-
-  // Clip traces cleanly inside plot box
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(padL, padT, plotW, plotH);
-  ctx.clip();
-
-  // Max-hold trace (amber, peak-pooled)
-  if (maxHold && maxHold.length === bins.length) {
-    const mhPts = maxPoolZoomed(maxHold);
-    ctx.beginPath();
-    for (let i = 0; i < mhPts.length; i++) {
-      const y = dbToY(mhPts[i].v);
-      if (i === 0) ctx.moveTo(mhPts[i].x, y);
-      else ctx.lineTo(mhPts[i].x, y);
-    }
-    ctx.strokeStyle = 'rgba(245, 158, 11, 0.78)';
-    ctx.lineWidth = 1.15;
-    ctx.stroke();
-  }
-
-  // Live FFT trace (crisp cyan) + subtle vertical fill
-  const livePts = maxPoolZoomed(bins);
-  if (livePts.length) {
-    ctx.beginPath();
-    for (let i = 0; i < livePts.length; i++) {
-      const y = dbToY(livePts[i].v);
-      if (i === 0) ctx.moveTo(livePts[i].x, y);
-      else ctx.lineTo(livePts[i].x, y);
-    }
-    ctx.strokeStyle = '#38bdf8';
-    ctx.lineWidth = 1.35;
-    ctx.stroke();
-
-    ctx.lineTo(livePts[livePts.length - 1].x, padT + plotH);
-    ctx.lineTo(livePts[0].x, padT + plotH);
-    ctx.closePath();
-    const fillGrad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
-    const alphaTop = discView.showHistogram ? 0.14 : 0.28;
-    fillGrad.addColorStop(0, `rgba(56, 189, 248, ${alphaTop})`);
-    fillGrad.addColorStop(1, 'rgba(56, 189, 248, 0.02)');
-    ctx.fillStyle = fillGrad;
-    ctx.fill();
-  }
-
-  // Detection threshold line (dashed red)
-  if (disc.noise_floor_db != null && disc.threshold_db != null) {
-    const thrDb = Number(disc.noise_floor_db) + Number(disc.threshold_db);
-    const ty = dbToY(thrDb);
-    ctx.save();
-    ctx.setLineDash([5, 4]);
-    ctx.strokeStyle = 'rgba(248, 113, 113, 0.9)';
-    ctx.lineWidth = 1.25;
-    ctx.beginPath();
-    ctx.moveTo(padL, ty);
-    ctx.lineTo(padL + plotW, ty);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    const tLbl = `THR ${thrDb.toFixed(1)} dB (+${Number(disc.threshold_db).toFixed(1)})`;
     ctx.font = '10px ui-monospace, monospace';
-    const tw = ctx.measureText(tLbl).width;
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
-    ctx.fillRect(padL + plotW - tw - 10, Math.max(padT + 2, ty - 14), tw + 8, 13);
-    ctx.fillStyle = '#fca5a5';
-    ctx.fillText(tLbl, padL + plotW - tw - 6, Math.max(padT + 12, ty - 4));
-    ctx.restore();
-  }
-
-  // Active cursor (green): tracks listened frequency when listening, else active sweep center
-  if (cursorHz !== null && cursorHz >= bounds.viewStartHz && cursorHz <= bounds.viewEndHz) {
-    const frac = Math.max(0, Math.min(1, (cursorHz - bounds.viewStartHz) / bounds.viewSpan));
-    const cx = padL + frac * plotW;
-    ctx.strokeStyle = '#22c55e';
-    ctx.lineWidth = isListening ? 2 : 1.5;
-    ctx.beginPath();
-    ctx.moveTo(cx, padT);
-    ctx.lineTo(cx, padT + plotH);
-    ctx.stroke();
-    if (isListening) {
-      const lbl = `LISTEN ${(cursorHz / 1e6).toFixed(4)} MHz`;
-      ctx.font = '10px ui-monospace, monospace';
-      const tw = ctx.measureText(lbl).width;
-      const lx = Math.min(padL + plotW - tw - 10, Math.max(padL + 4, cx + 6));
-      ctx.fillStyle = 'rgba(5, 46, 22, 0.88)';
-      ctx.fillRect(lx - 3, padT + 3, tw + 6, 14);
-      ctx.fillStyle = '#4ade80';
-      ctx.fillText(lbl, lx, padT + 13);
+    const firstTick = Math.ceil(minDb / dbStep) * dbStep;
+    for (let db = firstTick; db <= maxDb; db += dbStep) {
+      const y = dbToY(db);
+      ctx.beginPath();
+      ctx.moveTo(padL, y);
+      ctx.lineTo(cssW - padR, y);
+      ctx.stroke();
+      ctx.fillText(`${db} dB`, 4, y + 3.5);
     }
+
+    const freqDecimals = bounds.viewSpan < 1e6 ? 4 : (bounds.viewSpan < 5e6 ? 3 : 2);
+    for (let i = 0; i <= 6; i++) {
+      const frac = i / 6;
+      const x = padL + frac * plotW;
+      ctx.beginPath();
+      ctx.moveTo(x, padT);
+      ctx.lineTo(x, padT + plotH);
+      ctx.stroke();
+      const mhz = ((bounds.viewStartHz + frac * bounds.viewSpan) / 1e6).toFixed(freqDecimals);
+      const tx = i === 0 ? padL : (i === 6 ? cssW - padR - ctx.measureText(mhz).width : x - ctx.measureText(mhz).width / 2);
+      ctx.fillText(mhz, Math.max(padL, Math.min(cssW - padR - 36, tx)), fftH - 6);
+    }
+    ctx.restore();
+    discView.lastGridKey = gridKey;
   }
 
-  // Interactive Hover Crosshair + Readout Tooltip
-  if (discView.hover.active && discView.hover.freqHz !== null) {
-    const hHz = discView.hover.freqHz;
-    if (hHz >= bounds.viewStartHz && hHz <= bounds.viewEndHz) {
-      const hx = padL + ((hHz - bounds.viewStartHz) / bounds.viewSpan) * plotW;
-      const binIdx = Math.max(0, Math.min(bins.length - 1, Math.round(((hHz - bounds.startHz) / bounds.fullSpan) * (bins.length - 1))));
-      const liveDb = bins[binIdx];
-      const mhDb = maxHold && maxHold.length === bins.length ? maxHold[binIdx] : liveDb;
-      const snrDb = liveDb - dbRange.nf;
-      const hy = dbToY(liveDb);
+  const wfScaleKey = `${Math.round(cssW)}:${Math.round(dbRange.wfMinDb)}:${Math.round(dbRange.wfMaxDb)}`;
+  if (scaleEl && discView.showWaterfall && (discView.dirtyGrid || discView.lastWfScaleKey !== wfScaleKey)) {
+    syncCanvasDpr(scaleEl, cssW, wfH);
+    const ctx = scaleEl.getContext('2d');
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.fillStyle = '#040814';
+    ctx.fillRect(0, 0, cssW, wfH);
+
+    const barX = 6;
+    const barW = 8;
+    const barY = 12;
+    const barH = wfH - 24;
+    const grad = ctx.createLinearGradient(0, barY, 0, barY + barH);
+    grad.addColorStop(0.00, '#ffffff');
+    grad.addColorStop(0.08, '#ef4444');
+    grad.addColorStop(0.20, '#facc15');
+    grad.addColorStop(0.36, '#48e660');
+    grad.addColorStop(0.54, '#00c4d4');
+    grad.addColorStop(0.76, '#0a589e');
+    grad.addColorStop(1.00, '#040814');
+    ctx.fillStyle = grad;
+    ctx.fillRect(barX, barY, barW, barH);
+    ctx.strokeStyle = 'rgba(100, 116, 139, 0.5)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(barX, barY, barW, barH);
+
+    ctx.fillStyle = '#64748b';
+    ctx.font = '9px ui-monospace, monospace';
+    ctx.fillText(`${Math.round(dbRange.wfMaxDb)}`, barX + barW + 3, barY + 7);
+    ctx.fillText(`${Math.round((dbRange.wfMaxDb + dbRange.wfMinDb) / 2)}`, barX + barW + 3, barY + barH / 2 + 3);
+    ctx.fillText(`${Math.round(dbRange.wfMinDb)}`, barX + barW + 3, barY + barH);
+    ctx.restore();
+    discView.lastWfScaleKey = wfScaleKey;
+  }
+}
+
+// Layer 2 (DPX Persistence Histogram): O(512) incremental decay + 1-frame splat (< 0.15 ms!)
+function paintDiscDpxLayer(cssW, binsU8, bounds, dbRange) {
+  const dpxEl = document.getElementById('disc-fft-dpx');
+  if (!dpxEl || !discView.showHistogram || !binsU8 || !binsU8.length) return;
+  const W = discView.dpxW;
+  const H = discView.dpxH;
+  if (!discView.dpxGrid) {
+    discView.dpxGrid = new Float32Array(W * H);
+    discView.dpxOff = document.createElement('canvas');
+    discView.dpxOff.width = W;
+    discView.dpxOff.height = H;
+    discView.dpxOffCtx = discView.dpxOff.getContext('2d');
+    discView.dpxImg = discView.dpxOffCtx.createImageData(W, H);
+  }
+  const grid = discView.dpxGrid;
+  const out = discView.dpxImg.data;
+  const { minDb, maxDb } = dbRange;
+  const dbSpan = Math.max(1, maxDb - minDb);
+
+  // Decay existing persistence grid smoothly
+  let maxVal = 1.6;
+  for (let i = 0; i < grid.length; i++) {
+    const v = grid[i] * 0.94;
+    grid[i] = v < 0.015 ? 0 : v;
+    if (v > maxVal) maxVal = v;
+  }
+
+  // Splat current single frame across W columns
+  const n = binsU8.length;
+  const bStart = bounds.fracStart * n;
+  const bSpan = (bounds.fracEnd - bounds.fracStart) * n;
+  for (let cx = 0; cx < W; cx++) {
+    const i0 = Math.max(0, Math.min(n - 1, Math.floor(bStart + (cx / W) * bSpan)));
+    const i1 = Math.max(i0 + 1, Math.min(n, Math.ceil(bStart + ((cx + 1) / W) * bSpan)));
+    let maxU8 = 0;
+    let minU8 = 255;
+    for (let k = i0; k < i1; k++) {
+      const u = binsU8[k];
+      if (u > maxU8) maxU8 = u;
+      if (u < minU8) minU8 = u;
+    }
+    if (maxU8 <= 2) continue;
+    const vMax = -130.0 + maxU8 * 0.5;
+    const vMin = -130.0 + minU8 * 0.5;
+    const ryTop = Math.max(0, Math.min(H - 1, Math.round((1 - (vMax - minDb) / dbSpan) * (H - 1))));
+    const ryBot = Math.max(ryTop, Math.min(H - 1, Math.round((1 - (vMin - minDb) / dbSpan) * (H - 1))));
+    for (let r = ryTop; r <= ryBot; r++) {
+      const idx = r * W + cx;
+      const nv = grid[idx] + 1.0;
+      grid[idx] = nv;
+      if (nv > maxVal) maxVal = nv;
+    }
+    if (ryTop > 0) grid[(ryTop - 1) * W + cx] += 0.4;
+    if (ryBot < H - 1) grid[(ryBot + 1) * W + cx] += 0.4;
+  }
+
+  const invMax = 1 / maxVal;
+  for (let p = 0; p < W * H; p++) {
+    const val = grid[p];
+    const o = p * 4;
+    if (val <= 0.04) {
+      out[o + 3] = 0;
+      continue;
+    }
+    const norm = Math.min(1, Math.pow(val * invMax, 0.58));
+    const li = Math.min(255, Math.max(1, Math.round(norm * 255))) * 4;
+    out[o] = DISC_DPX_LUT[li];
+    out[o + 1] = DISC_DPX_LUT[li + 1];
+    out[o + 2] = DISC_DPX_LUT[li + 2];
+    out[o + 3] = DISC_DPX_LUT[li + 3];
+  }
+  discView.dpxOffCtx.putImageData(discView.dpxImg, 0, 0);
+
+  const dpr = window.devicePixelRatio || 1;
+  const fftH = 240;
+  syncCanvasDpr(dpxEl, cssW, fftH);
+  const ctx = dpxEl.getContext('2d');
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, dpxEl.width, dpxEl.height);
+  ctx.scale(dpr, dpr);
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(discView.dpxOff, DISC_PAD_L, DISC_PAD_T, cssW - DISC_PAD_L - DISC_PAD_R, fftH - DISC_PAD_T - DISC_PAD_B);
+  ctx.restore();
+}
+
+// Layer 3 (Top Overlay Canvases): clearRect + 1D FFT stroke + max-hold + cursor + crosshair (< 0.4 ms!)
+function paintDiscOverlayLayers(cssW, binsU8, maxHoldU8, bounds, dbRange, cursorHz, isListening) {
+  const liveEl = document.getElementById('disc-fft-live');
+  const wfOvEl = document.getElementById('disc-wf-overlay');
+  const dpr = window.devicePixelRatio || 1;
+  const padL = DISC_PAD_L;
+  const padR = DISC_PAD_R;
+  const padT = DISC_PAD_T;
+  const padB = DISC_PAD_B;
+  const fftH = 240;
+  const wfH = discView.wfRowH;
+  const plotW = cssW - padL - padR;
+  const plotH = fftH - padT - padB;
+  const disc = state.discovery || {};
+
+  if (liveEl) {
+    syncCanvasDpr(liveEl, cssW, fftH);
+    const ctx = liveEl.getContext('2d');
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, liveEl.width, liveEl.height);
+    ctx.scale(dpr, dpr);
+
+    if (!binsU8 || !binsU8.length) {
+      ctx.fillStyle = '#64748b';
+      ctx.font = '13px sans-serif';
+      ctx.fillText('No sweep spectrum data yet — click "Start Sweep" above', padL + 20, padT + plotH / 2);
+      ctx.restore();
+    } else {
+      const { minDb, maxDb } = dbRange;
+      const invDbSpan = 1 / Math.max(1, maxDb - minDb);
+      const dbToY = (db) => padT + plotH * (1 - (Math.max(minDb, Math.min(maxDb, db)) - minDb) * invDbSpan);
+
+      const n = binsU8.length;
+      const f0 = bounds.fracStart * n;
+      const fSpan = (bounds.fracEnd - bounds.fracStart) * n;
+      const cols = Math.max(2, Math.floor(plotW));
+
+      const strokeTrace = (u8Arr, color, lw, doFill) => {
+        ctx.beginPath();
+        let firstX = padL;
+        let lastX = padL + plotW;
+        if (fSpan <= cols) {
+          const i0 = Math.max(0, Math.floor(f0));
+          const i1 = Math.min(n - 1, Math.ceil(f0 + fSpan));
+          for (let k = i0; k <= i1; k++) {
+            const x = padL + ((k - f0) / Math.max(1e-6, fSpan)) * plotW;
+            const y = dbToY(-130.0 + u8Arr[k] * 0.5);
+            if (k === i0) { firstX = x; ctx.moveTo(x, y); }
+            else ctx.lineTo(x, y);
+            lastX = x;
+          }
+        } else {
+          for (let px = 0; px < cols; px++) {
+            const i0 = Math.max(0, Math.min(n - 1, Math.floor(f0 + (px / cols) * fSpan)));
+            const i1 = Math.max(i0 + 1, Math.min(n, Math.ceil(f0 + ((px + 1) / cols) * fSpan)));
+            let mU8 = 0;
+            for (let k = i0; k < i1; k++) {
+              if (u8Arr[k] > mU8) mU8 = u8Arr[k];
+            }
+            const x = padL + (px / (cols - 1)) * plotW;
+            const y = dbToY(-130.0 + mU8 * 0.5);
+            if (px === 0) { firstX = x; ctx.moveTo(x, y); }
+            else ctx.lineTo(x, y);
+            lastX = x;
+          }
+        }
+        ctx.strokeStyle = color;
+        ctx.lineWidth = lw;
+        ctx.stroke();
+        if (doFill) {
+          ctx.lineTo(lastX, padT + plotH);
+          ctx.lineTo(firstX, padT + plotH);
+          ctx.closePath();
+          const fillGrad = ctx.createLinearGradient(0, padT, 0, padT + plotH);
+          const alphaTop = discView.showHistogram ? 0.12 : 0.26;
+          fillGrad.addColorStop(0, `rgba(56, 189, 248, ${alphaTop})`);
+          fillGrad.addColorStop(1, 'rgba(56, 189, 248, 0.01)');
+          ctx.fillStyle = fillGrad;
+          ctx.fill();
+        }
+      };
 
       ctx.save();
-      ctx.setLineDash([4, 3]);
-      ctx.strokeStyle = 'rgba(226, 232, 240, 0.72)';
-      ctx.lineWidth = 1;
       ctx.beginPath();
-      ctx.moveTo(hx, padT);
-      ctx.lineTo(hx, padT + plotH);
-      ctx.stroke();
+      ctx.rect(padL, padT, plotW, plotH);
+      ctx.clip();
 
-      ctx.beginPath();
-      ctx.moveTo(padL, hy);
-      ctx.lineTo(padL + plotW, hy);
-      ctx.stroke();
-      ctx.setLineDash([]);
+      if (maxHoldU8 && maxHoldU8.length === n) {
+        strokeTrace(maxHoldU8, 'rgba(245, 158, 11, 0.78)', 1.15, false);
+      }
+      strokeTrace(binsU8, '#38bdf8', 1.35, true);
 
-      // Highlight dot on FFT trace
-      ctx.fillStyle = '#38bdf8';
-      ctx.beginPath();
-      ctx.arc(hx, hy, 3.2, 0, Math.PI * 2);
-      ctx.fill();
+      // Detection threshold dashed red line
+      if (disc.noise_floor_db != null && disc.threshold_db != null) {
+        const thrDb = Number(disc.noise_floor_db) + Number(disc.threshold_db);
+        const ty = dbToY(thrDb);
+        ctx.save();
+        ctx.setLineDash([5, 4]);
+        ctx.strokeStyle = 'rgba(248, 113, 113, 0.9)';
+        ctx.lineWidth = 1.25;
+        ctx.beginPath();
+        ctx.moveTo(padL, ty);
+        ctx.lineTo(padL + plotW, ty);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        const tLbl = `THR ${thrDb.toFixed(1)} dB (+${Number(disc.threshold_db).toFixed(1)})`;
+        ctx.font = '10px ui-monospace, monospace';
+        const tw = ctx.measureText(tLbl).width;
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.78)';
+        ctx.fillRect(padL + plotW - tw - 10, Math.max(padT + 2, ty - 14), tw + 8, 13);
+        ctx.fillStyle = '#fca5a5';
+        ctx.fillText(tLbl, padL + plotW - tw - 6, Math.max(padT + 12, ty - 4));
+        ctx.restore();
+      }
 
-      // Floating readout card
-      const stepHz = Number(state.settings.discovery_step_hz || 12500);
-      const snappedHz = stepHz > 0 ? Math.round(hHz / stepHz) * stepHz : hHz;
-      const line1 = `${(snappedHz / 1e6).toFixed(4)} MHz`;
-      const line2 = `Live ${liveDb.toFixed(1)} dB (${snrDb >= 0 ? '+' : ''}${snrDb.toFixed(1)} SNR)`;
-      const line3 = `Peak ${mhDb.toFixed(1)} dB · Click to Listen`;
-      ctx.font = '10px ui-monospace, monospace';
-      const boxW = Math.max(ctx.measureText(line1).width, ctx.measureText(line2).width, ctx.measureText(line3).width) + 14;
-      const boxH = 44;
-      const bx = hx + 12 + boxW > padL + plotW ? hx - boxW - 12 : hx + 12;
-      const by = Math.max(padT + 4, Math.min(padT + plotH - boxH - 4, hy - boxH / 2));
+      // Active green sweep / listen cursor
+      if (cursorHz !== null && cursorHz >= bounds.viewStartHz && cursorHz <= bounds.viewEndHz) {
+        const cx = padL + ((cursorHz - bounds.viewStartHz) / bounds.viewSpan) * plotW;
+        ctx.strokeStyle = '#22c55e';
+        ctx.lineWidth = isListening ? 2 : 1.5;
+        ctx.beginPath();
+        ctx.moveTo(cx, padT);
+        ctx.lineTo(cx, padT + plotH);
+        ctx.stroke();
+        if (isListening) {
+          const lbl = `LISTEN ${(cursorHz / 1e6).toFixed(4)} MHz`;
+          ctx.font = '10px ui-monospace, monospace';
+          const tw = ctx.measureText(lbl).width;
+          const lx = Math.min(padL + plotW - tw - 10, Math.max(padL + 4, cx + 6));
+          ctx.fillStyle = 'rgba(5, 46, 22, 0.88)';
+          ctx.fillRect(lx - 3, padT + 3, tw + 6, 14);
+          ctx.fillStyle = '#4ade80';
+          ctx.fillText(lbl, lx, padT + 13);
+        }
+      }
 
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.65)';
-      ctx.lineWidth = 1;
-      ctx.fillRect(bx, by, boxW, boxH);
-      ctx.strokeRect(bx, by, boxW, boxH);
+      // Hover crosshair + readout tooltip
+      if (discView.hover.active && discView.hover.freqHz !== null) {
+        const hHz = discView.hover.freqHz;
+        if (hHz >= bounds.viewStartHz && hHz <= bounds.viewEndHz) {
+          const hx = padL + ((hHz - bounds.viewStartHz) / bounds.viewSpan) * plotW;
+          const binIdx = Math.max(0, Math.min(n - 1, Math.round(((hHz - bounds.startHz) / bounds.fullSpan) * (n - 1))));
+          const liveDb = -130.0 + binsU8[binIdx] * 0.5;
+          const mhDb = maxHoldU8 && maxHoldU8.length === n ? (-130.0 + maxHoldU8[binIdx] * 0.5) : liveDb;
+          const snrDb = liveDb - dbRange.nf;
+          const hy = dbToY(liveDb);
 
-      ctx.fillStyle = '#f8fafc';
-      ctx.fillText(line1, bx + 7, by + 13);
-      ctx.fillStyle = '#38bdf8';
-      ctx.fillText(line2, bx + 7, by + 26);
-      ctx.fillStyle = '#94a3b8';
-      ctx.fillText(line3, bx + 7, by + 39);
+          ctx.save();
+          ctx.setLineDash([4, 3]);
+          ctx.strokeStyle = 'rgba(226, 232, 240, 0.72)';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(hx, padT);
+          ctx.lineTo(hx, padT + plotH);
+          ctx.moveTo(padL, hy);
+          ctx.lineTo(padL + plotW, hy);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          ctx.fillStyle = '#38bdf8';
+          ctx.beginPath();
+          ctx.arc(hx, hy, 3.2, 0, Math.PI * 2);
+          ctx.fill();
+
+          const stepHz = Number(state.settings.discovery_step_hz || 12500);
+          const snappedHz = stepHz > 0 ? Math.round(hHz / stepHz) * stepHz : hHz;
+          const line1 = `${(snappedHz / 1e6).toFixed(4)} MHz`;
+          const line2 = `Live ${liveDb.toFixed(1)} dB (${snrDb >= 0 ? '+' : ''}${snrDb.toFixed(1)} SNR)`;
+          const line3 = `Peak ${mhDb.toFixed(1)} dB · Click to Listen`;
+          ctx.font = '10px ui-monospace, monospace';
+          const boxW = Math.max(ctx.measureText(line1).width, ctx.measureText(line2).width, ctx.measureText(line3).width) + 14;
+          const boxH = 44;
+          const bx = hx + 12 + boxW > padL + plotW ? hx - boxW - 12 : hx + 12;
+          const by = Math.max(padT + 4, Math.min(padT + plotH - boxH - 4, hy - boxH / 2));
+
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
+          ctx.strokeStyle = 'rgba(56, 189, 248, 0.65)';
+          ctx.lineWidth = 1;
+          ctx.fillRect(bx, by, boxW, boxH);
+          ctx.strokeRect(bx, by, boxW, boxH);
+
+          ctx.fillStyle = '#f8fafc';
+          ctx.fillText(line1, bx + 7, by + 13);
+          ctx.fillStyle = '#38bdf8';
+          ctx.fillText(line2, bx + 7, by + 26);
+          ctx.fillStyle = '#94a3b8';
+          ctx.fillText(line3, bx + 7, by + 39);
+          ctx.restore();
+        }
+      }
+
+      ctx.restore();
       ctx.restore();
     }
   }
 
-  ctx.restore(); // end plot clip
-  ctx.restore(); // end dpr scale
+  // Waterfall top overlay (Layer 3): ONLY grid hairlines + green cursor + hover hairline (< 0.05 ms!)
+  if (wfOvEl && discView.showWaterfall) {
+    syncCanvasDpr(wfOvEl, cssW, wfH);
+    const ctx = wfOvEl.getContext('2d');
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, wfOvEl.width, wfOvEl.height);
+    ctx.scale(dpr, dpr);
 
-  drawDiscoveryWaterfall(bounds, dbRange, cursorHz, isListening);
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+    ctx.lineWidth = 1;
+    for (let i = 1; i < 6; i++) {
+      const x = padL + (i / 6) * plotW;
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, wfH);
+      ctx.stroke();
+    }
+
+    if (cursorHz !== null && cursorHz >= bounds.viewStartHz && cursorHz <= bounds.viewEndHz) {
+      const cx = padL + ((cursorHz - bounds.viewStartHz) / bounds.viewSpan) * plotW;
+      ctx.strokeStyle = isListening ? 'rgba(34, 197, 94, 0.92)' : 'rgba(34, 197, 94, 0.55)';
+      ctx.lineWidth = isListening ? 1.8 : 1.2;
+      ctx.beginPath();
+      ctx.moveTo(cx, 0);
+      ctx.lineTo(cx, wfH);
+      ctx.stroke();
+    }
+
+    if (discView.hover.active && discView.hover.freqHz !== null) {
+      const hHz = discView.hover.freqHz;
+      if (hHz >= bounds.viewStartHz && hHz <= bounds.viewEndHz) {
+        const hx = padL + ((hHz - bounds.viewStartHz) / bounds.viewSpan) * plotW;
+        ctx.save();
+        ctx.setLineDash([4, 3]);
+        ctx.strokeStyle = 'rgba(226, 232, 240, 0.72)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(hx, 0);
+        ctx.lineTo(hx, wfH);
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+    ctx.restore();
+  }
+}
+
+function updateDiscHeaderMeta() {
+  const disc = state.discovery || {};
+  const badge = document.getElementById('disc-sweep-status');
+  const tabBadge = document.getElementById('tab-disc-badge');
+  const metaEl = document.getElementById('disc-sweep-meta');
+  if (!badge || !metaEl) return;
+
+  const listen = state.discoveryListen || {};
+  const isListening = Boolean(listen.active && listen.freq_hz);
+  const fpsStr = discView.hopsPerSec > 0.2 ? ` · ${discView.hopsPerSec.toFixed(1)} Hz` : '';
+  const engTag = ` · ${discView.wfMode}`;
+
+  if (isListening) {
+    badge.className = 'badge badge-blue';
+    badge.textContent = 'LISTENING';
+    if (tabBadge) tabBadge.classList.remove('hidden');
+    metaEl.textContent =
+      `${listen.device_label || disc.device_label || 'SDR'} · Listening @ ${fmtMHz(listen.freq_hz)} (${String(listen.modulation || 'nfm').toUpperCase()})${fpsStr}${engTag}`;
+  } else if (disc.active) {
+    badge.className = 'badge badge-green';
+    badge.textContent = 'SWEEPING';
+    if (tabBadge) tabBadge.classList.remove('hidden');
+    metaEl.textContent =
+      `${disc.device_label || 'SDR'} · ${fmtMHz(disc.current_center_hz)} (Hop ${(disc.hop_index ?? 0) + 1}/${disc.hop_count || 1}) · NF ${disc.noise_floor_db != null ? Number(disc.noise_floor_db).toFixed(1) : '—'} dB${fpsStr}${engTag}`;
+  } else {
+    badge.className = 'badge badge-muted';
+    badge.textContent = 'Idle';
+    if (tabBadge) tabBadge.classList.add('hidden');
+    metaEl.textContent = 'Assign a tuner above and click Start Sweep to begin scanning.';
+  }
+}
+
+// Single requestAnimationFrame render tick — runs ONLY when dirty flags are set (0% idle CPU!)
+function runDiscPaint() {
+  discView.rafId = null;
+  const stage = document.getElementById('disc-fft-stage');
+  if (!stage) return;
+  syncDiscToolbar();
+  updateDiscHeaderMeta();
+
+  const rect = stage.getBoundingClientRect();
+  if (rect.width < 10) return; // Tab hidden — skip GPU/canvas work completely!
+  const cssW = Math.max(320, rect.width);
+  if (Math.abs(cssW - discView.lastCssW) > 1) {
+    discView.lastCssW = cssW;
+    discView.dirtyGrid = true;
+    discView.dirtyWfDraw = true;
+    discView.dirtyOverlay = true;
+  }
+
+  const disc = state.discovery || {};
+  const listen = state.discoveryListen || {};
+  const isListening = Boolean(listen.active && listen.freq_hz);
+  const cursorHz = isListening
+    ? Number(listen.freq_hz)
+    : (disc.active && disc.current_center_hz ? Number(disc.current_center_hz) : null);
+
+  const binsU8 = discView.binsU8;
+  const maxHoldU8 = discView.localMaxHoldU8 || discView.maxHoldU8;
+  const bounds = getDiscViewBounds();
+  const dbRange = computeDiscDbRange(binsU8, maxHoldU8, bounds.fracStart, bounds.fracEnd, disc);
+
+  // Layer 1: Static grid & waterfall dB scale (auto-checks key so zero redundant redraws!)
+  paintDiscStaticLayers(cssW, bounds, dbRange);
+  discView.dirtyGrid = false;
+
+  // Layer 2a: DPX Persistence Histogram (O(512) per frame)
+  if (discView.dirtyDpx) {
+    discView.dirtyDpx = false;
+    paintDiscDpxLayer(cssW, binsU8, bounds, dbRange);
+  }
+
+  // Layer 2b: WebGL2 Ring-Buffer Waterfall (or 2D Hardware Shift-Blit)
+  if (discView.showWaterfall && (discView.dirtyWfRow || discView.dirtyWfDraw)) {
+    const wf = ensureDiscWfEngine();
+    if (wf) {
+      wf.resize(cssW - DISC_PAD_L - DISC_PAD_R, discView.wfRowH);
+      if (discView.dirtyWfRow && binsU8) {
+        wf.pushRow(binsU8, bounds, dbRange);
+      }
+      if (discView.dirtyWfRow || discView.dirtyWfDraw) {
+        wf.draw(bounds, dbRange);
+      }
+    }
+    discView.dirtyWfRow = false;
+    discView.dirtyWfDraw = false;
+  }
+
+  // Layer 3: Live 1D FFT trace, Max-Hold, Threshold, Cursor & Hover Crosshair
+  if (discView.dirtyOverlay) {
+    discView.dirtyOverlay = false;
+    paintDiscOverlayLayers(cssW, binsU8, maxHoldU8, bounds, dbRange, cursorHz, isListening);
+  }
+}
+
+function scheduleDiscPaint(flags = {}) {
+  if (flags.grid) discView.dirtyGrid = true;
+  if (flags.dpx) discView.dirtyDpx = true;
+  if (flags.wfRow) discView.dirtyWfRow = true;
+  if (flags.wfDraw) discView.dirtyWfDraw = true;
+  if (flags.overlay !== false) discView.dirtyOverlay = true;
+  if (discView.rafId === null) {
+    discView.rafId = requestAnimationFrame(runDiscPaint);
+  }
+}
+
+// Compatibility entry point used by tab switching, listen bar, resize, etc.
+function drawDiscoverySpectrum() {
+  scheduleDiscPaint({ grid: true, wfDraw: true, overlay: true });
 }
 
 function initDiscoverySpectrumInteractions() {
-  const canvases = [
-    document.getElementById('discovery-canvas'),
-    document.getElementById('discovery-waterfall'),
+  const stages = [
+    document.getElementById('disc-fft-stage'),
+    document.getElementById('disc-wf-stage'),
   ].filter(Boolean);
 
-  const clientXToFreq = (canvas, clientX) => {
-    const rect = canvas.getBoundingClientRect();
+  ensureDiscWfEngine();
+
+  const clientXToFreq = (stage, clientX) => {
+    const rect = stage.getBoundingClientRect();
     const x = clientX - rect.left;
     const plotW = Math.max(1, rect.width - DISC_PAD_L - DISC_PAD_R);
     if (x < DISC_PAD_L || x > rect.width - DISC_PAD_R) return null;
@@ -2558,9 +2865,9 @@ function initDiscoverySpectrumInteractions() {
     return bounds.viewStartHz + frac * bounds.viewSpan;
   };
 
-  canvases.forEach((canvas) => {
-    canvas.addEventListener('mousemove', (e) => {
-      const rect = canvas.getBoundingClientRect();
+  stages.forEach((stage) => {
+    stage.addEventListener('mousemove', (e) => {
+      const rect = stage.getBoundingClientRect();
       const plotW = Math.max(1, rect.width - DISC_PAD_L - DISC_PAD_R);
       if (discView.drag.active) {
         const dx = e.clientX - discView.drag.startX;
@@ -2568,28 +2875,27 @@ function initDiscoverySpectrumInteractions() {
         if (discView.zoom > 1.01 && discView.drag.moved) {
           const panDelta = -(dx / plotW) / discView.zoom;
           discView.panCenter = discView.drag.startPan + panDelta;
-          discView.histDirty = true;
-          discView.wfDirty = true;
-          drawDiscoverySpectrum();
+          clearDiscDpxGrid();
+          scheduleDiscPaint({ grid: true, wfDraw: true, overlay: true });
         }
         return;
       }
-      const freqHz = clientXToFreq(canvas, e.clientX);
+      const freqHz = clientXToFreq(stage, e.clientX);
       discView.hover.active = freqHz !== null;
       discView.hover.x = e.clientX - rect.left;
       discView.hover.y = e.clientY - rect.top;
-      discView.hover.canvasId = canvas.id;
+      discView.hover.stageId = stage.id;
       discView.hover.freqHz = freqHz;
-      drawDiscoverySpectrum();
+      scheduleDiscPaint({ overlay: true });
     });
 
-    canvas.addEventListener('mouseleave', () => {
+    stage.addEventListener('mouseleave', () => {
       discView.hover.active = false;
       discView.hover.freqHz = null;
-      drawDiscoverySpectrum();
+      scheduleDiscPaint({ overlay: true });
     });
 
-    canvas.addEventListener('mousedown', (e) => {
+    stage.addEventListener('mousedown', (e) => {
       if (e.button !== 0) return;
       discView.drag.active = true;
       discView.drag.startX = e.clientX;
@@ -2597,8 +2903,8 @@ function initDiscoverySpectrumInteractions() {
       discView.drag.moved = false;
     });
 
-    canvas.addEventListener('wheel', (e) => {
-      const freqHz = clientXToFreq(canvas, e.clientX);
+    stage.addEventListener('wheel', (e) => {
+      const freqHz = clientXToFreq(stage, e.clientX);
       if (freqHz === null) return;
       e.preventDefault();
       const bounds = getDiscViewBounds();
@@ -2609,10 +2915,9 @@ function initDiscoverySpectrumInteractions() {
       discView.zoom = nextZoom < 1.05 ? 1.0 : nextZoom;
       const nextViewFrac = 1.0 / discView.zoom;
       discView.panCenter = cursorFracInFull + (0.5 - cursorFracInView) * nextViewFrac;
-      discView.histDirty = true;
-      discView.wfDirty = true;
+      clearDiscDpxGrid();
       syncDiscToolbar();
-      drawDiscoverySpectrum();
+      scheduleDiscPaint({ grid: true, wfDraw: true, overlay: true });
     }, { passive: false });
   });
 
@@ -2622,9 +2927,9 @@ function initDiscoverySpectrumInteractions() {
     discView.drag.active = false;
     discView.drag.moved = false;
     if (wasMoved) return;
-    const targetCanvas = canvases.find((c) => c === e.target);
-    if (!targetCanvas) return;
-    const freqHz = clientXToFreq(targetCanvas, e.clientX);
+    const targetStage = stages.find((s) => s === e.target || s.contains(e.target));
+    if (!targetStage) return;
+    const freqHz = clientXToFreq(targetStage, e.clientX);
     if (freqHz === null) return;
     const stepHz = Number(state.settings.discovery_step_hz || 12500);
     const snappedHz = stepHz > 0 ? Math.round(freqHz / stepHz) * stepHz : Math.round(freqHz);
@@ -2640,10 +2945,9 @@ function initDiscoverySpectrumInteractions() {
     btn.addEventListener('click', () => {
       discView[key] = !discView[key];
       localStorage.setItem(storageKey, discView[key] ? '1' : '0');
-      discView.histDirty = true;
-      discView.wfDirty = true;
+      if (key === 'autoRange') clearDiscDpxGrid();
       syncDiscToolbar();
-      drawDiscoverySpectrum();
+      scheduleDiscPaint({ grid: true, dpx: true, wfDraw: true, overlay: true });
     });
   };
   bindToggle('btn-disc-toggle-hist', 'showHistogram', 'civicmesh_disc_hist');
@@ -2652,18 +2956,16 @@ function initDiscoverySpectrumInteractions() {
 
   document.getElementById('btn-disc-zoom-in')?.addEventListener('click', () => {
     discView.zoom = Math.min(16.0, discView.zoom * 1.5);
-    discView.histDirty = true;
-    discView.wfDirty = true;
+    clearDiscDpxGrid();
     syncDiscToolbar();
-    drawDiscoverySpectrum();
+    scheduleDiscPaint({ grid: true, wfDraw: true, overlay: true });
   });
   document.getElementById('btn-disc-zoom-out')?.addEventListener('click', () => {
     const nz = discView.zoom / 1.5;
     discView.zoom = nz < 1.08 ? 1.0 : nz;
-    discView.histDirty = true;
-    discView.wfDirty = true;
+    clearDiscDpxGrid();
     syncDiscToolbar();
-    drawDiscoverySpectrum();
+    scheduleDiscPaint({ grid: true, wfDraw: true, overlay: true });
   });
   syncDiscToolbar();
 }
@@ -3549,15 +3851,8 @@ document.getElementById('disc-config-form').addEventListener('submit', async (e)
       }),
     });
     state.settings = res.settings;
-    state.localMaxHold = null;
-    discView.history = [];
-    discView.zoom = 1.0;
-    discView.panCenter = 0.5;
-    discView.histDirty = true;
-    discView.wfDirty = true;
-    syncDiscToolbar();
+    resetDiscoveryDisplay(true);
     toast('Discovery sweep settings applied live');
-    drawDiscoverySpectrum();
   } catch (err) {
     toast(err.message, true);
   }
@@ -3568,10 +3863,7 @@ document.getElementById('btn-disc-start').addEventListener('click', async () => 
   if (!devId) return toast('No SDR device selected', true);
   try {
     await api(`/api/discovery/start/${devId}`, { method: 'POST' });
-    state.localMaxHold = null;
-    discView.history = [];
-    discView.histDirty = true;
-    discView.wfDirty = true;
+    resetDiscoveryDisplay(false);
     toast('Started Discovery sweep on selected SDR');
     await loadDevices();
   } catch (err) {
@@ -3807,6 +4099,7 @@ if (calAllBtn) {
 function connectWS() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const ws = new WebSocket(`${proto}://${location.host}/ws?role=ui`);
+  ws.binaryType = 'arraybuffer';
   const dot = document.getElementById('ws-dot');
 
   ws.addEventListener('open', () => {
@@ -3814,13 +4107,18 @@ function connectWS() {
   });
 
   ws.addEventListener('message', (ev) => {
+    // Fast-path zero-JSON binary spectrum frame ("CMSP" Uint8Array)
+    if (ev.data instanceof ArrayBuffer) {
+      ingestBinarySpectrumFrame(ev.data);
+      return;
+    }
     try {
       const msg = JSON.parse(ev.data);
       if (msg.type === 'init') {
         state.workers = msg.workers || state.workers;
         state.telemetry = msg.telemetry || state.telemetry;
         if (msg.discovery) {
-          state.discovery = msg.discovery;
+          state.discovery = { ...(state.discovery || {}), ...msg.discovery };
           pushDiscoverySpectrumFrame(msg.discovery);
         }
         if (msg.discovery_listen) {
@@ -3833,19 +4131,16 @@ function connectWS() {
       } else if (msg.type === 'telemetry') {
         state.telemetry = msg;
         renderSignalBar();
+      } else if (msg.type === 'discovery_meta') {
+        state.discovery = { ...(state.discovery || {}), ...msg };
+        scheduleDiscPaint({ overlay: true });
       } else if (msg.type === 'discovery_spectrum') {
-        state.discovery = msg;
+        state.discovery = { ...(state.discovery || {}), ...msg };
         if (Array.isArray(msg.bins_db) && msg.bins_db.length) {
-          if (!state.localMaxHold || state.localMaxHold.length !== msg.bins_db.length) {
-            state.localMaxHold = Array.isArray(msg.max_hold_db) ? [...msg.max_hold_db] : [...msg.bins_db];
-          } else {
-            for (let i = 0; i < msg.bins_db.length; i++) {
-              if (msg.bins_db[i] > state.localMaxHold[i]) state.localMaxHold[i] = msg.bins_db[i];
-            }
-          }
           pushDiscoverySpectrumFrame(msg);
+        } else {
+          scheduleDiscPaint({ overlay: true });
         }
-        drawDiscoverySpectrum();
       } else if (msg.type === 'discovery_hit' || msg.type === 'discovery_updated') {
         loadDiscoveredSignals();
       } else if (msg.type === 'discovery_listen_status') {

@@ -28,6 +28,7 @@ import queue
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -2409,6 +2410,53 @@ class TunerThread(threading.Thread):
             log.info("Tuner %d (%s) stopped and hardware released", self.device_id, self.device_cfg["label"])
 
 
+SPECTRUM_BIN_MAGIC = 0x434D5350  # "CMSP"
+SPECTRUM_HDR_STRUCT = struct.Struct("<IHHdddHHhhHHHH")
+
+
+def pack_discovery_spectrum_binary(
+    *,
+    active: bool,
+    listening: bool,
+    device_id: int,
+    start_hz: int,
+    end_hz: int,
+    center_hz: int,
+    hop_index: int,
+    hop_count: int,
+    noise_floor_db: float,
+    threshold_db: float,
+    sweep_bins: np.ndarray,
+    max_hold_bins: np.ndarray,
+    slice_b0: int = 0,
+    slice_b1: int = 0,
+) -> bytes:
+    """Pack 2048-bin spectrum + max-hold into a 4.1 KB binary Uint8 frame (0.5 dB/step, -130..-2.5 dB)."""
+    n_bins = int(sweep_bins.size)
+    flags = (1 if active else 0) | (2 if listening else 0)
+    nf_x10 = int(max(-32000, min(32000, round(float(noise_floor_db) * 10.0))))
+    thr_x10 = int(max(-32000, min(32000, round(float(threshold_db) * 10.0))))
+    hdr = SPECTRUM_HDR_STRUCT.pack(
+        SPECTRUM_BIN_MAGIC,
+        1,
+        flags,
+        float(start_hz),
+        float(end_hz),
+        float(center_hz),
+        int(hop_index) & 0xFFFF,
+        max(1, int(hop_count)) & 0xFFFF,
+        nf_x10,
+        thr_x10,
+        n_bins & 0xFFFF,
+        max(0, min(n_bins, int(slice_b0))) & 0xFFFF,
+        max(0, min(n_bins, int(slice_b1))) & 0xFFFF,
+        int(device_id) & 0xFFFF,
+    )
+    b_u8 = np.clip(np.rint((sweep_bins + 130.0) * 2.0), 0.0, 255.0).astype(np.uint8)
+    m_u8 = np.clip(np.rint((max_hold_bins + 130.0) * 2.0), 0.0, 255.0).astype(np.uint8)
+    return hdr + b_u8.tobytes() + m_u8.tobytes()
+
+
 class DiscoveryThread(threading.Thread):
     """Sweeps a configured frequency range on a discovery-role SDR, detects unknown signals,
     and streams live stitched spectrum & peak hits over WebSocket."""
@@ -2460,7 +2508,7 @@ class DiscoveryThread(threading.Thread):
         end_hz = max(start_hz + 50_000, int(float(settings.get("discovery_end_hz", 174_000_000))))
         step_hz = max(2500, int(float(settings.get("discovery_step_hz", 12_500))))
         thresh_db = max(3.0, min(40.0, float(settings.get("discovery_threshold_db", 12.0))))
-        dwell_ms = max(100, min(5000, int(float(settings.get("discovery_dwell_ms", 350)))))
+        dwell_ms = max(25, min(5000, int(float(settings.get("discovery_dwell_ms", 45)))))
         ignore_known = str(settings.get("discovery_ignore_known", "1")) == "1"
 
         known = [int(c["freq_hz"]) for c in self.db.get_channels(enabled_only=False)]
@@ -2699,9 +2747,9 @@ class DiscoveryThread(threading.Thread):
                 if y_bb.size == 0:
                     continue
 
-                # Keep live FFT/waterfall updating ~3x/sec around the listened frequency
+                # Keep live FFT/waterfall updating smoothly (~15 Hz) via 4.1 KB binary frames while listening
                 now_l = time.monotonic()
-                if (now_l - last_spec_mono) >= 0.30 and self.event_callback:
+                if (now_l - last_spec_mono) >= 0.065 and self.event_callback:
                     last_spec_mono = now_l
                     try:
                         with self.cfg_lock:
@@ -2709,8 +2757,9 @@ class DiscoveryThread(threading.Thread):
                             l_end = self.cfg.get("end_hz", freq_hz + 1_000_000)
                             l_step = self.cfg.get("step_hz", 12500)
                             l_thresh = self.cfg.get("threshold_db", 11.0)
+                        fft_iq = iq_slice[:32768] if iq_slice.size > 32768 else iq_slice
                         _, l_nf, u_f, u_d = analyze_discovery_spectrum(
-                            iq=iq_slice,
+                            iq=fft_iq,
                             sample_rate=actual_sr,
                             center_hz=center_hz,
                             step_hz=l_step,
@@ -2733,33 +2782,31 @@ class DiscoveryThread(threading.Thread):
                                     0,
                                     self.NUM_SPECTRUM_BINS - 1,
                                 )
+                                hop_bins = np.full(self.NUM_SPECTRUM_BINS, -150.0, dtype=np.float32)
+                                np.maximum.at(hop_bins, b_ids, d_in)
+                                mask_upd = hop_bins > -149.0
+                                b0 = int(np.min(b_ids))
+                                b1 = int(np.max(b_ids)) + 1
                                 with self.cfg_lock:
-                                    for b in np.unique(b_ids):
-                                        val = float(np.max(d_in[b_ids == b]))
-                                        self.sweep_bins[b] = val
-                                        if val > self.max_hold_bins[b]:
-                                            self.max_hold_bins[b] = val
-                                    b_snap = [round(float(x), 1) for x in self.sweep_bins]
-                                    m_snap = [round(float(x), 1) for x in self.max_hold_bins]
-                                self.event_callback(
-                                    {
-                                        "type": "discovery_spectrum",
-                                        "timestamp": utc_now_iso(),
-                                        "active": True,
-                                        "device_id": self.device_id,
-                                        "device_label": self.device_cfg["label"],
-                                        "start_hz": l_start,
-                                        "end_hz": l_end,
-                                        "current_center_hz": freq_hz,
-                                        "hop_index": 0,
-                                        "hop_count": 1,
-                                        "progress_pct": 100.0,
-                                        "noise_floor_db": round(l_nf, 1),
-                                        "threshold_db": l_thresh,
-                                        "bins_db": b_snap,
-                                        "max_hold_db": m_snap,
-                                    }
-                                )
+                                    self.sweep_bins[mask_upd] = hop_bins[mask_upd]
+                                    np.maximum(self.max_hold_bins, self.sweep_bins, out=self.max_hold_bins)
+                                    bin_frame = pack_discovery_spectrum_binary(
+                                        active=True,
+                                        listening=True,
+                                        device_id=self.device_id,
+                                        start_hz=l_start,
+                                        end_hz=l_end,
+                                        center_hz=freq_hz,
+                                        hop_index=0,
+                                        hop_count=1,
+                                        noise_floor_db=l_nf,
+                                        threshold_db=l_thresh,
+                                        sweep_bins=self.sweep_bins,
+                                        max_hold_bins=self.max_hold_bins,
+                                        slice_b0=b0,
+                                        slice_b1=b1,
+                                    )
+                                self.event_callback(bin_frame)
                     except Exception:
                         pass
 
@@ -2866,10 +2913,20 @@ class DiscoveryThread(threading.Thread):
             )
 
             hop_idx = 0
-            settle_chunk = np.empty(min(32_768, max(8192, int(actual_sr * 0.015))), dtype=np.complex64)
-            settle_target = int(actual_sr * 0.045)  # Flush 45 ms post-retune PLL/AGC settling transient
-            read_chunk = min(131_072, max(16_384, int(actual_sr * 0.05)))
+            settle_chunk = np.empty(min(32_768, max(8192, int(actual_sr * 0.012))), dtype=np.complex64)
+            settle_target = int(actual_sr * 0.025)  # Fast 25 ms post-retune PLL/AGC settling flush
+            read_chunk = min(131_072, max(16_384, int(actual_sr * 0.03)))
             local_buf = np.empty(read_chunk, dtype=np.complex64)
+            if self.event_callback:
+                self.event_callback(
+                    {
+                        "type": "discovery_meta",
+                        "active": True,
+                        "device_id": self.device_id,
+                        "device_label": self.device_cfg["label"],
+                        "sample_rate": actual_sr,
+                    }
+                )
 
             while not self.stop_event.is_set():
                 with self.cfg_lock:
@@ -2904,9 +2961,8 @@ class DiscoveryThread(threading.Thread):
                     if fl_res.ret > 0:
                         flushed += int(fl_res.ret)
 
-                # Capture dwell_ms of IQ samples (capped to ~200 ms worth of samples for fast FFT on Celeron)
-                target_samples = min(int(actual_sr * min(dwell_sec, 0.18)), int(actual_sr * dwell_sec))
-                target_samples = max(8192, target_samples)
+                # Capture dwell_ms of IQ samples (capped at 55 ms -> 40-55 full 4096/8192-pt FFT averages, super fast!)
+                target_samples = max(8192, int(actual_sr * min(dwell_sec, 0.055)))
                 collected: List[np.ndarray] = []
                 got = 0
                 t_start = time.monotonic()
@@ -2935,7 +2991,8 @@ class DiscoveryThread(threading.Thread):
                     dc_exclude_hz=dc_exclude_hz,
                 )
 
-                # Stitch PSD into fixed-grid sweep spectrum + max-hold
+                # Vectorized C-speed peak-preserving stitch into 2048-bin spectrum + binary Uint8 frame
+                bin_frame: Optional[bytes] = None
                 if u_freqs.size > 0 and end_hz > start_hz:
                     in_range = (u_freqs >= start_hz) & (u_freqs <= end_hz)
                     if np.any(in_range):
@@ -2946,23 +3003,48 @@ class DiscoveryThread(threading.Thread):
                             0,
                             self.NUM_SPECTRUM_BINS - 1,
                         )
+                        hop_bins = np.full(self.NUM_SPECTRUM_BINS, -150.0, dtype=np.float32)
+                        np.maximum.at(hop_bins, bin_ids, d_in)
+                        mask_upd = hop_bins > -149.0
+                        b0 = int(np.min(b_ids)) if (b_ids := bin_ids).size else 0
+                        b1 = int(np.max(bin_ids)) + 1
                         with self.cfg_lock:
-                            # Peak-preserve downsampling into canvas bins
-                            touched = np.unique(bin_ids)
-                            for b in touched:
-                                val = float(np.max(d_in[bin_ids == b]))
-                                self.sweep_bins[b] = val
-                                if val > self.max_hold_bins[b]:
-                                    self.max_hold_bins[b] = val
-                            bins_snapshot = [round(float(x), 1) for x in self.sweep_bins]
-                            max_snapshot = [round(float(x), 1) for x in self.max_hold_bins]
+                            self.sweep_bins[mask_upd] = hop_bins[mask_upd]
+                            np.maximum(self.max_hold_bins, self.sweep_bins, out=self.max_hold_bins)
+                            bin_frame = pack_discovery_spectrum_binary(
+                                active=True,
+                                listening=False,
+                                device_id=self.device_id,
+                                start_hz=start_hz,
+                                end_hz=end_hz,
+                                center_hz=center_hz,
+                                hop_index=hop_idx,
+                                hop_count=len(centers),
+                                noise_floor_db=med_nf,
+                                threshold_db=thresh_db,
+                                sweep_bins=self.sweep_bins,
+                                max_hold_bins=self.max_hold_bins,
+                                slice_b0=b0,
+                                slice_b1=b1,
+                            )
                     else:
                         with self.cfg_lock:
-                            bins_snapshot = [round(float(x), 1) for x in self.sweep_bins]
-                            max_snapshot = [round(float(x), 1) for x in self.max_hold_bins]
-                else:
-                    bins_snapshot = []
-                    max_snapshot = []
+                            bin_frame = pack_discovery_spectrum_binary(
+                                active=True,
+                                listening=False,
+                                device_id=self.device_id,
+                                start_hz=start_hz,
+                                end_hz=end_hz,
+                                center_hz=center_hz,
+                                hop_index=hop_idx,
+                                hop_count=len(centers),
+                                noise_floor_db=med_nf,
+                                threshold_db=thresh_db,
+                                sweep_bins=self.sweep_bins,
+                                max_hold_bins=self.max_hold_bins,
+                                slice_b0=0,
+                                slice_b1=0,
+                            )
 
                 # Persist & broadcast discovered hits within [start_hz, end_hz]
                 for h in hits:
@@ -2983,27 +3065,9 @@ class DiscoveryThread(threading.Thread):
                     if self.event_callback:
                         self.event_callback({"type": "discovery_hit", "signal": row})
 
-                # Push live spectrum frame to UI
-                if self.event_callback:
-                    self.event_callback(
-                        {
-                            "type": "discovery_spectrum",
-                            "timestamp": utc_now_iso(),
-                            "active": True,
-                            "device_id": self.device_id,
-                            "device_label": self.device_cfg["label"],
-                            "start_hz": start_hz,
-                            "end_hz": end_hz,
-                            "current_center_hz": center_hz,
-                            "hop_index": hop_idx,
-                            "hop_count": len(centers),
-                            "progress_pct": round(((hop_idx + 1) / len(centers)) * 100.0, 1),
-                            "noise_floor_db": round(med_nf, 1),
-                            "threshold_db": thresh_db,
-                            "bins_db": bins_snapshot,
-                            "max_hold_db": max_snapshot,
-                        }
-                    )
+                # Push zero-JSON 4.1 KB binary spectrum frame directly to UI clients
+                if self.event_callback and bin_frame is not None:
+                    self.event_callback(bin_frame)
 
                 # Honor remaining dwell pacing if FFT finished early (interrupt immediately on listen request!)
                 elapsed = time.monotonic() - t_start
@@ -4068,8 +4132,11 @@ class DSPManager:
                                 await ws.send(json.dumps(payload))
                                 last_telem = now
                             try:
-                                evt = await asyncio.wait_for(self.ws_outbound.get(), timeout=0.05)
-                                await ws.send(json.dumps(evt))
+                                evt = await asyncio.wait_for(self.ws_outbound.get(), timeout=0.03)
+                                if isinstance(evt, (bytes, bytearray)):
+                                    await ws.send(evt)
+                                else:
+                                    await ws.send(json.dumps(evt))
                             except asyncio.TimeoutError:
                                 pass
 

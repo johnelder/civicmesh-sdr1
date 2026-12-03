@@ -1506,22 +1506,48 @@ tr.disc-row-listening {
   color: var(--text);
 }
 
-#discovery-canvas {
-  display: block;
+.disc-fft-stage {
+  position: relative;
   width: 100%;
   height: 240px;
+  background: #070b14;
   cursor: crosshair;
   user-select: none;
+  overflow: hidden;
 }
 
-#discovery-waterfall {
-  display: block;
+.disc-wf-stage {
+  position: relative;
   width: 100%;
   height: 190px;
+  background: #040814;
+  border-top: 1px solid rgba(51, 65, 85, 0.75);
   cursor: crosshair;
   user-select: none;
-  border-top: 1px solid rgba(51, 65, 85, 0.75);
-  background: #040814;
+  overflow: hidden;
+}
+
+.disc-layer {
+  position: absolute;
+  inset: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.disc-layer-overlay {
+  pointer-events: none;
+}
+
+.disc-layer-wfplot {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 48px;
+  width: calc(100% - 62px);
+  height: 100%;
+  display: block;
+  pointer-events: none;
 }
 
 .leg-grad {

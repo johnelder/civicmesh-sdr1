@@ -35,6 +35,7 @@ let dspSocket = null;
 let sttSocket = null;
 let latestTelemetry = { timestamp: null, devices: [], channels: [] };
 let latestDiscovery = { timestamp: null, active: false, devices: [], spectrum: null };
+let latestDiscoveryBinary = null;
 let latestDiscoveryListen = { active: false, freq_hz: null, modulation: 'nfm', bandwidth_hz: 12500, device_id: null };
 
 function broadcastUI(payload) {
@@ -42,6 +43,14 @@ function broadcastUI(payload) {
   for (const client of uiClients) {
     if (client.readyState === WebSocket.OPEN) {
       client.send(raw);
+    }
+  }
+}
+
+function broadcastUIBinary(buf) {
+  for (const client of uiClients) {
+    if (client.readyState === WebSocket.OPEN && client.bufferedAmount < 65536) {
+      client.send(buf, { binary: true });
     }
   }
 }
@@ -89,7 +98,16 @@ wss.on('connection', (ws, req) => {
     supervisor.markConnected('dsp', true);
     broadcastUI({ type: 'workers_status', workers: supervisor.getStatus() });
 
-    ws.on('message', (data) => {
+    ws.on('message', (data, isBinary) => {
+      // Fast-path zero-parse binary relay for 4.1 KB Uint8 discovery spectrum frames ("CMSP")
+      if (isBinary) {
+        const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+        if (buf.length >= 48 && buf.readUInt32LE(0) === 0x434d5350) {
+          latestDiscoveryBinary = buf;
+          broadcastUIBinary(buf);
+        }
+        return;
+      }
       try {
         const msg = JSON.parse(data.toString());
         if (msg.type === 'telemetry') {
@@ -98,8 +116,12 @@ wss.on('connection', (ws, req) => {
           broadcastUI(msg);
         } else if (msg.type === 'recording_created') {
           broadcastUI(msg);
+        } else if (msg.type === 'discovery_meta') {
+          latestDiscovery = { ...latestDiscovery, ...msg };
+          broadcastUI(msg);
         } else if (msg.type === 'discovery_spectrum') {
           latestDiscovery = msg;
+          if (!msg.active) latestDiscoveryBinary = null;
           broadcastUI(msg);
         } else if (msg.type === 'discovery_hit') {
           broadcastUI(msg);
@@ -171,6 +193,9 @@ wss.on('connection', (ws, req) => {
         stats: db.getStats(),
       })
     );
+    if (latestDiscoveryBinary && ws.readyState === WebSocket.OPEN) {
+      ws.send(latestDiscoveryBinary, { binary: true });
+    }
     ws.on('close', () => uiClients.delete(ws));
   }
 });
