@@ -46,6 +46,7 @@ CREATE TABLE IF NOT EXISTS channels (
     enabled INTEGER NOT NULL DEFAULT 1,
     preferred_device_id INTEGER DEFAULT NULL REFERENCES devices(id) ON DELETE SET NULL,
     cw_filter INTEGER NOT NULL DEFAULT 1,
+    invert_polarity INTEGER NOT NULL DEFAULT 0,
     whisper_prompt TEXT NOT NULL DEFAULT '',
     group_name TEXT NOT NULL DEFAULT '',
     ctcss_hz REAL DEFAULT NULL,
@@ -69,6 +70,7 @@ CREATE TABLE IF NOT EXISTS transcriptions (
     transcript TEXT NOT NULL DEFAULT '',
     model_used TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'queued',
+    metadata_json TEXT DEFAULT NULL,
     created_at TEXT NOT NULL
 );
 
@@ -209,13 +211,15 @@ function safeJsonParse(str, fallback = null) {
 
 const VALID_MODULATIONS = [
   'nfm', 'fm', 'wfm', 'am', 'usb', 'lsb', 'cw', 'pocsag', 'aprs', 'eas',
-  'dmr', 'p25', 'nxdn', 'ysf', 'dstar', 'digital',
+  'dmr', 'p25', 'nxdn48', 'nxdn96', 'nxdn', 'ysf', 'dstar', 'digital',
   'lora', 'meshtastic', 'meshcore', 'lorawan', 'cdp',
-  'ism',
+  'ism', 'rtl_433',
 ];
 
 function normalizeModulation(v) {
   const m = String(v || 'nfm').toLowerCase().trim();
+  if (m === 'nxdn') return 'nxdn48';
+  if (m === 'rtl_433') return 'ism';
   return VALID_MODULATIONS.includes(m) ? m : 'nfm';
 }
 
@@ -250,6 +254,13 @@ class CivicMeshDB {
     }
     if (!chCols.has('ctcss_hz')) {
       this.db.exec('ALTER TABLE channels ADD COLUMN ctcss_hz REAL DEFAULT NULL');
+    }
+    if (!chCols.has('invert_polarity')) {
+      this.db.exec('ALTER TABLE channels ADD COLUMN invert_polarity INTEGER NOT NULL DEFAULT 0');
+    }
+    const txCols = new Set(this.db.prepare('PRAGMA table_info(transcriptions)').all().map((c) => c.name));
+    if (!txCols.has('metadata_json')) {
+      this.db.exec('ALTER TABLE transcriptions ADD COLUMN metadata_json TEXT DEFAULT NULL');
     }
     const discCols = new Set(this.db.prepare('PRAGMA table_info(discovered_signals)').all().map((c) => c.name));
     if (!discCols.has('detected_mode')) {
@@ -302,6 +313,32 @@ class CivicMeshDB {
       });
       tx(SEED_CHANNELS);
     }
+
+    // Safe idempotent startup migration:
+    // 1) Raise Silke% squelch to 18.0/12.0 when on old 10.0-12.0 default OR transitioning off legacy 'nxdn'
+    //    (preserving any user-customized value above 12.0 on already-migrated nxdn48 channels).
+    // 2) Migrate legacy 'nxdn' and Silke% channels to 'nxdn48' (6.25 kHz NEXEDGE 4800).
+    const nowMig = nowIso();
+    this.db
+      .prepare(`
+        UPDATE channels
+        SET squelch_open_db = 18.0,
+            squelch_close_db = 12.0,
+            updated_at = ?
+        WHERE label LIKE 'Silke%'
+          AND (squelch_open_db <= 12.0 OR LOWER(modulation) = 'nxdn')
+      `)
+      .run(nowMig);
+    this.db
+      .prepare(`
+        UPDATE channels
+        SET modulation = 'nxdn48',
+            bandwidth_hz = CASE WHEN bandwidth_hz = 12500 THEN 6250 ELSE bandwidth_hz END,
+            updated_at = ?
+        WHERE LOWER(modulation) = 'nxdn'
+           OR (label LIKE 'Silke%' AND LOWER(modulation) != 'nxdn48')
+      `)
+      .run(nowMig);
   }
 
   // ---- Devices ----
@@ -381,14 +418,20 @@ class CivicMeshDB {
     }
     const label = String(data.label || '').trim() || `CH_${(freqHz / 1e6).toFixed(4)}`;
     const modulation = normalizeModulation(data.modulation);
-    const defaultBwMap = { wfm: 200000, ism: 250000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000 };
+    const defaultBwMap = {
+      wfm: 200000, ism: 250000, lora: 250000, meshtastic: 250000,
+      meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000,
+      nxdn48: 6250, nxdn96: 12500, dmr: 12500, p25: 12500, ysf: 12500, dstar: 12500, digital: 12500,
+    };
+    const isNxdn = modulation === 'nxdn48' || modulation === 'nxdn96';
     const bandwidthHz = Math.max(2000, Math.min(500000, Math.round(Number(data.bandwidth_hz || defaultBwMap[modulation] || 12500))));
-    const sqOpen = Number(data.squelch_open_db ?? 10.0);
-    const sqClose = Number(data.squelch_close_db ?? 6.0);
+    const sqOpen = Number(data.squelch_open_db ?? (isNxdn ? 16.0 : 10.0));
+    const sqClose = Number(data.squelch_close_db ?? (isNxdn ? 10.0 : 6.0));
     const hangMs = Math.max(100, Math.min(10000, Math.round(Number(data.hangtime_ms ?? 1200))));
     const enabled = data.enabled === undefined ? 1 : data.enabled ? 1 : 0;
     const prefDev = data.preferred_device_id ? Number(data.preferred_device_id) : null;
     const cwFilter = data.cw_filter === undefined ? 1 : data.cw_filter ? 1 : 0;
+    const invertPolarity = (data.invert_polarity ?? data.invert) ? 1 : 0;
     const whisperPrompt = String(data.whisper_prompt || '').trim();
     const groupName = String(data.group_name ?? data.group ?? '').trim();
     const ctcssHz = normalizeCtcss(data.ctcss_hz);
@@ -398,10 +441,10 @@ class CivicMeshDB {
         INSERT INTO channels (
           freq_hz, label, modulation, bandwidth_hz,
           squelch_open_db, squelch_close_db, hangtime_ms,
-          enabled, preferred_device_id, cw_filter, whisper_prompt, group_name, ctcss_hz, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          enabled, preferred_device_id, cw_filter, invert_polarity, whisper_prompt, group_name, ctcss_hz, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
-      .run(freqHz, label, modulation, bandwidthHz, sqOpen, sqClose, hangMs, enabled, prefDev, cwFilter, whisperPrompt, groupName, ctcssHz, now, now);
+      .run(freqHz, label, modulation, bandwidthHz, sqOpen, sqClose, hangMs, enabled, prefDev, cwFilter, invertPolarity, whisperPrompt, groupName, ctcssHz, now, now);
 
     return this.getChannel(info.lastInsertRowid);
   }
@@ -421,17 +464,23 @@ class CivicMeshDB {
       enabled: (v) => (v ? 1 : 0),
       preferred_device_id: (v) => (v === null || v === '' ? null : Number(v)),
       cw_filter: (v) => (v ? 1 : 0),
+      invert_polarity: (v) => (v ? 1 : 0),
       whisper_prompt: (v) => String(v ?? '').trim(),
       group_name: (v) => String(v ?? '').trim(),
       ctcss_hz: (v) => normalizeCtcss(v),
     };
 
+    const normalizedPatch = { ...patch };
+    if (normalizedPatch.invert_polarity === undefined && normalizedPatch.invert !== undefined) {
+      normalizedPatch.invert_polarity = normalizedPatch.invert;
+    }
+
     const sets = [];
     const params = [];
     for (const [k, coerce] of Object.entries(fields)) {
-      if (patch[k] !== undefined) {
+      if (normalizedPatch[k] !== undefined) {
         sets.push(`${k} = ?`);
-        params.push(coerce(patch[k]));
+        params.push(coerce(normalizedPatch[k]));
       }
     }
     if (sets.length === 0) return existing;
@@ -455,17 +504,23 @@ class CivicMeshDB {
       enabled: (v) => (v ? 1 : 0),
       preferred_device_id: (v) => (v === null || v === '' ? null : Number(v)),
       cw_filter: (v) => (v ? 1 : 0),
+      invert_polarity: (v) => (v ? 1 : 0),
       whisper_prompt: (v) => String(v ?? '').trim(),
       group_name: (v) => String(v ?? '').trim(),
       ctcss_hz: (v) => normalizeCtcss(v),
     };
 
+    const normalizedPatch = { ...patch };
+    if (normalizedPatch.invert_polarity === undefined && normalizedPatch.invert !== undefined) {
+      normalizedPatch.invert_polarity = normalizedPatch.invert;
+    }
+
     const sets = [];
     const params = [];
     for (const [k, coerce] of Object.entries(fields)) {
-      if (patch[k] !== undefined) {
+      if (normalizedPatch[k] !== undefined) {
         sets.push(`${k} = ?`);
-        params.push(coerce(patch[k]));
+        params.push(coerce(normalizedPatch[k]));
       }
     }
     if (sets.length === 0) return 0;
@@ -501,16 +556,19 @@ class CivicMeshDB {
             errors.push(`Row ${idx + 2}: invalid frequency`);
             continue;
           }
+          const normMod = normalizeModulation(raw.modulation);
+          const isNxdnImp = normMod === 'nxdn48' || normMod === 'nxdn96';
           const clean = {
             freq_hz: freqHz,
             label: String(raw.label || '').trim() || `CH_${(freqHz / 1e6).toFixed(4)}`,
-            modulation: normalizeModulation(raw.modulation),
-            bandwidth_hz: raw.bandwidth_hz !== undefined && raw.bandwidth_hz !== '' ? Number(raw.bandwidth_hz) : 12500,
-            squelch_open_db: raw.squelch_open_db !== undefined && raw.squelch_open_db !== '' ? Number(raw.squelch_open_db) : 10.0,
-            squelch_close_db: raw.squelch_close_db !== undefined && raw.squelch_close_db !== '' ? Number(raw.squelch_close_db) : 6.0,
+            modulation: normMod,
+            bandwidth_hz: raw.bandwidth_hz !== undefined && raw.bandwidth_hz !== '' ? Number(raw.bandwidth_hz) : (normMod === 'nxdn48' ? 6250 : 12500),
+            squelch_open_db: raw.squelch_open_db !== undefined && raw.squelch_open_db !== '' ? Number(raw.squelch_open_db) : (isNxdnImp ? 16.0 : 10.0),
+            squelch_close_db: raw.squelch_close_db !== undefined && raw.squelch_close_db !== '' ? Number(raw.squelch_close_db) : (isNxdnImp ? 10.0 : 6.0),
             hangtime_ms: raw.hangtime_ms !== undefined && raw.hangtime_ms !== '' ? Number(raw.hangtime_ms) : 1200,
             enabled: raw.enabled !== undefined && raw.enabled !== '' ? (String(raw.enabled).toLowerCase() === '0' || String(raw.enabled).toLowerCase() === 'false' ? 0 : 1) : 1,
             cw_filter: raw.cw_filter !== undefined && raw.cw_filter !== '' ? (String(raw.cw_filter).toLowerCase() === '0' || String(raw.cw_filter).toLowerCase() === 'false' ? 0 : 1) : 1,
+            invert_polarity: (raw.invert_polarity ?? raw.invert) !== undefined && (raw.invert_polarity ?? raw.invert) !== '' ? (String(raw.invert_polarity ?? raw.invert).toLowerCase() === '1' || String(raw.invert_polarity ?? raw.invert).toLowerCase() === 'true' ? 1 : 0) : 0,
             preferred_device_id:
               raw.preferred_device_id !== undefined && raw.preferred_device_id !== '' && validDevIds.has(Number(raw.preferred_device_id))
                 ? Number(raw.preferred_device_id)
@@ -575,13 +633,22 @@ class CivicMeshDB {
       .prepare(
         `SELECT * FROM transcriptions ${whereSql} ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?`
       )
-      .all(...params, safeLimit, safeOffset);
+      .all(...params, safeLimit, safeOffset)
+      .map((r) => ({
+        ...r,
+        metadata: safeJsonParse(r.metadata_json, null),
+      }));
 
     return { total, items };
   }
 
   getTranscription(id) {
-    return this.db.prepare('SELECT * FROM transcriptions WHERE id = ?').get(id) || null;
+    const row = this.db.prepare('SELECT * FROM transcriptions WHERE id = ?').get(id);
+    if (!row) return null;
+    return {
+      ...row,
+      metadata: safeJsonParse(row.metadata_json, null),
+    };
   }
 
   deleteTranscriptions(ids, recordingsDir) {

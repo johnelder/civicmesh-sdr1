@@ -83,7 +83,8 @@ DIGITAL_TEXT_MODES = {"pocsag", "aprs", "eas", "cw"}
 LORA_MODES = {"lora", "meshtastic", "meshcore", "lorawan", "cdp"}
 ISM_MODES = {"ism"}
 FSK_DATA_MODES = {"pocsag", "aprs", "eas"} | LORA_MODES | ISM_MODES
-DIGITAL_VOICE_MODES = {"dmr", "p25", "nxdn", "ysf", "dstar", "digital"}
+NXDN_MODES = {"nxdn", "nxdn48", "nxdn96"}
+DIGITAL_VOICE_MODES = {"dmr", "p25", "nxdn", "nxdn48", "nxdn96", "ysf", "dstar", "digital"}
 ANALOG_VOICE_MODES = {"nfm", "fm", "am", "usb", "lsb"}
 ANALOG_VOICE_FFMPEG_AF = (
     "highpass=f=280,"
@@ -443,6 +444,8 @@ def parse_dsd_metadata(log_text: str, mode: str) -> Tuple[str, bool, str, bool, 
         "Synthesizing ",
         "WAV ",
         "Using ",
+        "Notice:",
+        "Use -x",
         "█",
         "╚",
     )
@@ -455,7 +458,13 @@ def parse_dsd_metadata(log_text: str, mode: str) -> Tuple[str, bool, str, bool, 
     body = "\n".join(body_lines)
     had_sync = bool(body and _DSD_SYNC_TOKEN_RE.search(body))
 
-    proto = mode.upper()
+    mode_norm = (mode or "digital").lower()
+    if mode_norm == "nxdn":
+        proto = "NXDN48"
+    elif mode_norm in ("nxdn48", "nxdn96"):
+        proto = mode_norm.upper()
+    else:
+        proto = mode_norm.upper()
     if had_sync:
         if re.search(r"\bdPMR\b", body, re.I):
             proto = "dPMR"
@@ -467,8 +476,10 @@ def parse_dsd_metadata(log_text: str, mode: str) -> Tuple[str, bool, str, bool, 
             proto = "P25"
         elif re.search(r"\bNXDN96\b", body, re.I):
             proto = "NXDN96"
-        elif re.search(r"\bNXDN48\b|\bNXDN\b|\bRAN\s*[:=]?\s*\d+|\bSCCH\b|\bFACCH\b|\bVCALL\b|\bIDAS\b", body, re.I):
-            proto = "NXDN48" if re.search(r"NXDN48", body, re.I) else "NXDN"
+        elif re.search(r"\bNXDN48\b", body, re.I):
+            proto = "NXDN48"
+        elif re.search(r"\bNXDN\b|\bRAN\s*[:=]?\s*\d+|\bSCCH\b|\bFACCH\b|\bSACCH\b|\bVCALL\b|\bIDAS\b", body, re.I):
+            proto = "NXDN96" if mode_norm == "nxdn96" else "NXDN48"
         elif re.search(r"\bYSF\b|\bFusion\b|\bDG-ID\b|\bFICH\b", body, re.I):
             proto = "YSF"
         elif re.search(r"\bD-?STAR\b|\bRPT[12]:", body, re.I):
@@ -504,7 +515,7 @@ def parse_dsd_metadata(log_text: str, mode: str) -> Tuple[str, bool, str, bool, 
         parts.append(f"S{'/'.join(slots)}")
 
     # Talkgroup (prefer non-zero)
-    tgs_all = [t for t in re.findall(r"\b(?:TGT|Dst/TG|TG)\s*[:=]\s*(\d+)", body) if t != "0"]
+    tgs_all = [t for t in re.findall(r"\b(?:TGT|Dst/TG|TG|Group(?:\s*ID)?)\s*[:=]\s*(\d+)", body, re.I) if t != "0"]
     tgs_uniq: List[str] = []
     for t in tgs_all:
         if t not in tgs_uniq:
@@ -512,14 +523,31 @@ def parse_dsd_metadata(log_text: str, mode: str) -> Tuple[str, bool, str, bool, 
     if tgs_uniq:
         parts.append(f"TG:{tgs_uniq[0]}")
 
-    # Source radio ID (prefer non-zero)
-    srcs_all = [s for s in re.findall(r"\b(?:SRC|Src|Source)\s*[:=]\s*(\d+)", body) if s != "0"]
+    # Source radio ID / RID (prefer non-zero)
+    srcs_all = [s for s in re.findall(r"\b(?:SRC|Src|Source|RID|Unit(?:\s*ID)?)\s*[:=]\s*(\d+)", body, re.I) if s != "0"]
     srcs_uniq: List[str] = []
     for s in srcs_all:
         if s not in srcs_uniq:
             srcs_uniq.append(s)
     if srcs_uniq:
-        parts.append(f"SRC:{srcs_uniq[0]}")
+        parts.append(f"RID:{srcs_uniq[0]}")
+
+    # Validate whether at least one real NXDN SACCH / FACCH / SCCH / CAC frame passed CRC
+    # (explicitly rejecting IDLE, [FF] filler bytes, CRC/FEC ERR lines, and bare PF X/4 false-sync noise)
+    valid_nxdn_frame = False
+    for ln in body_lines:
+        if re.search(r"(?:CRC|FEC)\s+ERR|\bIDLE\b|\[FF\]", ln, re.I):
+            continue
+        if re.search(
+            r"\b(?:SACCH|FACCH[123]?|SCCH|CAC)\b.*(?:\bRAN\s*[:=]?\s*\d+|\bVCALL\b|\bDCALL\b|\bTX_REL\b|\b(?:TGT|TG|SRC|RID|Group|Unit)\s*[:=]\s*[1-9]\d*|Sys\s+Code|Site\s+Code|Station\s+ID|Location\s+Information|Voice\s+Call|Data\s+Call)"
+            r"|\b(?:VCALL|DCALL|TX_REL)\b.*(?:\b(?:TGT|TG|SRC|RID|Group|Unit)\s*[:=]\s*[1-9]\d*|\bRAN\s*[:=]?\s*\d+)"
+            r"|\bLocation\s+Information\s*-\s*Cat:"
+            r"|NXDN\s+Digital\s+Station\s+ID:",
+            ln,
+            re.I,
+        ):
+            valid_nxdn_frame = True
+            break
 
     # Callsigns / Station IDs (P25, NXDN, D-STAR, YSF)
     callsign: Optional[str] = None
@@ -565,12 +593,16 @@ def parse_dsd_metadata(log_text: str, mode: str) -> Tuple[str, bool, str, bool, 
             re.I,
         )
         m_tiii_tag = re.search(r"\bTIII\s+([A-Za-z]+):(\d+)-([0-9.]+);([0-9A-Fa-f]{3,6})", body)
+        m_tiii_sys = re.search(r"\bSYS:\s*([0-9A-Fa-f]{2,6})\b", body, re.I)
         if m_tiii:
-            system_type = f"DMR TIII ({m_tiii.group(1).strip()})"
+            is_capmax = bool(re.search(r"\bCapacity\s+Max\b", body, re.I))
+            system_type = f"DMR {'CapMax' if is_capmax else 'TIII'} ({m_tiii.group(1).strip()})"
             net_id = int(m_tiii.group(2))
             site_id = m_tiii.group(3).strip()
             if m_tiii.group(4):
                 category = m_tiii.group(4).strip()
+            if m_tiii_sys:
+                sys_id = m_tiii_sys.group(1).upper()
             is_cc = True
         elif m_tiii_tag:
             system_type = f"DMR TIII ({m_tiii_tag.group(1).strip()})"
@@ -738,6 +770,7 @@ def parse_dsd_metadata(log_text: str, mode: str) -> Tuple[str, bool, str, bool, 
             "frequencies": freqs[:12],
             "neighbors": neighbors[:10],
             "encrypted": is_encrypted,
+            "valid_nxdn_frame": valid_nxdn_frame,
         }
         site_info["summary"] = format_site_summary(site_info)
 
@@ -751,13 +784,16 @@ def run_dsd_fme(
     bandwidth_hz: int = 12500,
     freq_hz: Optional[float] = None,
     context: str = "",
+    invert_polarity: bool = False,
 ) -> Tuple[Optional[np.ndarray], str, bool, str, bool, Optional[Dict[str, Any]]]:
     """
-    Decode digital voice & trunked control-channel site data (DMR, P25, NXDN, YSF, D-STAR, EDACS)
-    from 48 kHz DC-coupled FM discriminator audio via dsd-fme.
+    Decode digital voice & trunked control-channel site data (DMR, P25, NXDN48/96, YSF, D-STAR, EDACS)
+    from 48 kHz DC-coupled FM discriminator audio via dsd-fme (-o null -w <wav>).
     Returns (voice_16k_or_none, meta_summary, is_encrypted, detected_proto, had_sync, site_info).
     """
     mode_l = (mode or "digital").lower()
+    if mode_l == "nxdn":
+        mode_l = "nxdn48"
     if not DSD_FME_BIN:
         return None, "", False, mode_l.upper(), False, None
     if raw_48k is None or raw_48k.size < int(DSD_RATE * 0.2):
@@ -765,12 +801,15 @@ def run_dsd_fme(
 
     flag_attempts: List[List[str]]
     if mode_l == "dmr":
-        flag_attempts = [["-fs"]]
+        flag_attempts = [["-fs", "-xr"]] if invert_polarity else [["-fs"]]
     elif mode_l == "p25":
         flag_attempts = [["-ft"], ["-f1"]]
-    elif mode_l == "nxdn":
-        # NXDN48 (6.25 kHz) and NXDN96 (12.5 kHz) cannot be auto-detected; try bandwidth match first
-        flag_attempts = [["-fi"], ["-fn"]] if int(bandwidth_hz) <= 9000 else [["-fn"], ["-fi"]]
+    elif mode_l == "nxdn48":
+        # NEXEDGE 4800 (2400 baud / 6.25 kHz): -fi normal polarity; only add -xn when explicitly inverted
+        flag_attempts = [["-fi", "-xn"]] if invert_polarity else [["-fi"]]
+    elif mode_l == "nxdn96":
+        # NEXEDGE 9600 (4800 baud / 12.5 kHz): -fn normal polarity; only add -xn when explicitly inverted
+        flag_attempts = [["-fn", "-xn"]] if invert_polarity else [["-fn"]]
     elif mode_l == "ysf":
         flag_attempts = [["-fy"]]
     elif mode_l == "dstar":
@@ -781,11 +820,13 @@ def run_dsd_fme(
     else:
         flag_attempts = [["-fa"]]
 
-    # Center carrier frequency-error DC bias (4FSK symbols are symmetric around 0) & scale cleanly for dsd-fme
+    # Center carrier frequency-error DC bias (4FSK symbols are symmetric around 0) and scale the
+    # 95th-percentile symbol rail (immune to transient squelch spikes) to ~34% FS (~+/-11,100 int16)
+    # so dsd-fme's C4FM slicer sits cleanly inside its optimal dynamic range with minimal FEC/CRC errors.
     dc_off = float(np.median(raw_48k))
     centered = raw_48k - dc_off
-    p995 = float(np.percentile(np.abs(centered), 99.5) + 1e-6)
-    scaled = np.clip(centered / max(p995, 0.25) * 0.52, -0.98, 0.98).astype(np.float32)
+    p95 = float(np.percentile(np.abs(centered), 95.0) + 1e-6)
+    scaled = np.clip(centered / max(p95, 0.15) * 0.34, -0.95, 0.95).astype(np.float32)
 
     best_meta = ""
     best_enc = False
@@ -798,7 +839,7 @@ def run_dsd_fme(
         out_wav = os.path.join(tmpdir, "voice_out.wav")
         sf.write(in_wav, scaled, DSD_RATE, subtype="PCM_16")
 
-        def _invoke(flags: List[str]) -> Tuple[str, bool, str, bool, Optional[Dict[str, Any]], Optional[np.ndarray]]:
+        def _invoke(flags: List[str]) -> Tuple[str, bool, str, bool, Optional[Dict[str, Any]], Optional[np.ndarray], int]:
             if os.path.exists(out_wav):
                 os.remove(out_wav)
             cmd = [DSD_FME_BIN, *flags, "-i", in_wav, "-s", str(DSD_RATE), "-o", "null", "-w", out_wav]
@@ -811,9 +852,10 @@ def run_dsd_fme(
                 )
             except Exception as exc:
                 log.warning("dsd-fme (%s %s) error: %s", mode_l, flags, exc)
-                return "", False, mode_l.upper(), False, None, None
+                return "", False, mode_l.upper(), False, None, None, 0
 
             meta_s, enc_b, pr_s, sync_b, si_d = parse_dsd_metadata(combined_log, mode_l)
+            err_cnt = len(re.findall(r"(?:CRC|FEC)\s+ERR", combined_log, re.I))
             voice_out: Optional[np.ndarray] = None
             if os.path.exists(out_wav) and os.path.getsize(out_wav) > 44:
                 try:
@@ -856,7 +898,7 @@ def run_dsd_fme(
                     ln.strip()
                     for ln in _ANSI_RE.sub("", combined_log).splitlines()
                     if ln.strip() and "██" not in ln and "╚" not in ln and "══" not in ln
-                    and not ln.strip().startswith(("Build Version:", "MBElib Version:", "Audio In", "Audio Out", "Output ", "Writing ", "Decoding ", "Assuming ", "Setting ", "Demodulating ", "Synthesizing ", "End of ", "Total ", "Exiting"))
+                    and not ln.strip().startswith(("Build Version:", "MBElib Version:", "Audio In", "Audio Out", "Output ", "Writing ", "Decoding ", "Assuming ", "Setting ", "Demodulating ", "Synthesizing ", "End of ", "Total ", "Exiting", "Notice:", "Use -x"))
                 ]
                 hdr = (
                     f"[{ctx_lbl}] {f_lbl} | mode={mode_l} flags={' '.join(flags)} | "
@@ -869,17 +911,17 @@ def run_dsd_fme(
                     dsd_log.info("%s", hdr)
             except Exception:
                 pass
-            return meta_s, enc_b, pr_s, sync_b, si_d, voice_out
+            return meta_s, enc_b, pr_s, sync_b, si_d, voice_out, err_cnt
 
         for flags in flag_attempts:
-            meta_summary, is_enc, proto, had_sync, site_info, voice_16k = _invoke(flags)
+            meta_summary, is_enc, proto, had_sync, site_info, voice_16k, _err_cnt = _invoke(flags)
             if had_sync or meta_summary or is_enc:
                 best_meta, best_enc, best_proto, best_sync = meta_summary, is_enc, proto, had_sync
                 best_site = merge_site_info(best_site, site_info)
 
             # If DMR RAS is active without Site/Net ID yet, relax RAS CSBK check (-F) to pull TIII/Cap+/Con+ site parms!
             if had_sync and best_site and best_site.get("ras") and best_site.get("site_id") is None and "-F" not in flags:
-                m2, e2, p2, s2, si2, _ = _invoke([*flags, "-F"])
+                m2, e2, p2, s2, si2, _, _ = _invoke([*flags, "-F"])
                 if s2 and si2:
                     best_site = merge_site_info(best_site, si2)
                     if best_site and best_site.get("summary"):
@@ -887,7 +929,7 @@ def run_dsd_fme(
 
             # If -fa locked onto P25 without WACN/RFSS/Site yet, run -ft (TDMA/P25 trunking) to pull TSBK site info!
             if had_sync and proto.startswith("P25") and best_site and not best_site.get("wacn") and "-ft" not in flags:
-                m2, e2, p2, s2, si2, _ = _invoke(["-ft"])
+                m2, e2, p2, s2, si2, _, _ = _invoke(["-ft"])
                 if s2 and si2:
                     best_site = merge_site_info(best_site, si2)
                     if best_site and best_site.get("summary"):
@@ -1161,13 +1203,18 @@ class ChannelPipeline:
         self.channel_id = int(channel["id"])
         self.freq_hz = int(channel["freq_hz"])
         self.label = str(channel["label"])
-        self.modulation = (channel.get("modulation") or "nfm").lower()
+        raw_mod = (channel.get("modulation") or "nfm").lower()
+        self.modulation = "nxdn48" if raw_mod == "nxdn" else raw_mod
         self.gate_policy = resolve_gate_policy(self.modulation)
-        self.bandwidth_hz = int(channel.get("bandwidth_hz") or 12500)
-        self.squelch_open_db = float(channel.get("squelch_open_db") or 10.0)
-        self.squelch_close_db = float(channel.get("squelch_close_db") or 6.0)
+        default_bw = 6250 if self.modulation == "nxdn48" else 12500
+        self.bandwidth_hz = int(channel.get("bandwidth_hz") or default_bw)
+        default_sq_open = 16.0 if self.modulation in NXDN_MODES else 10.0
+        default_sq_close = 10.0 if self.modulation in NXDN_MODES else 6.0
+        self.squelch_open_db = float(channel["squelch_open_db"]) if channel.get("squelch_open_db") is not None else default_sq_open
+        self.squelch_close_db = float(channel["squelch_close_db"]) if channel.get("squelch_close_db") is not None else default_sq_close
         self.hangtime_ms = int(channel.get("hangtime_ms") or 1200)
         self.cw_filter = int(channel.get("cw_filter") if channel.get("cw_filter") is not None else 1)
+        self.invert_polarity = bool(channel.get("invert_polarity"))
         raw_ctcss = channel.get("ctcss_hz")
         self.ctcss_hz: Optional[float] = float(raw_ctcss) if raw_ctcss not in (None, "") else None
         self.device_id = device_id
@@ -1189,6 +1236,8 @@ class ChannelPipeline:
             max_dev = 5000.0
         elif self.modulation == "pocsag":
             max_dev = 4500.0
+        elif self.modulation == "nxdn48":
+            max_dev = 1500.0
         elif self.modulation in DIGITAL_VOICE_MODES:
             max_dev = 3000.0
         else:
@@ -1322,8 +1371,10 @@ class ChannelPipeline:
             log.warning("Calibration for %s ended with too few idle samples (%d)", self.label, len(samples))
             return
         jitter_peak = float(np.percentile(samples, 98))
-        new_open = min(30.0, round(max(6.0, jitter_peak + 3.0) * 2.0) / 2.0)
-        new_close = max(1.0, round((new_open - 3.0) * 2.0) / 2.0)
+        min_open = 16.0 if self.modulation in NXDN_MODES else 6.0
+        min_close = 10.0 if self.modulation in NXDN_MODES else 1.0
+        new_open = min(30.0, round(max(min_open, jitter_peak + 3.0) * 2.0) / 2.0)
+        new_close = max(min_close, round((new_open - 3.0) * 2.0) / 2.0)
         self.squelch_open_db = new_open
         self.squelch_close_db = new_close
         log.info(
@@ -1339,10 +1390,13 @@ class ChannelPipeline:
 
     def update_params(self, channel: Dict[str, Any], global_offset_db: Optional[float] = None) -> None:
         self.label = str(channel["label"])
-        self.squelch_open_db = float(channel.get("squelch_open_db") or 10.0)
-        self.squelch_close_db = float(channel.get("squelch_close_db") or 6.0)
+        default_sq_open = 16.0 if self.modulation in NXDN_MODES else 10.0
+        default_sq_close = 10.0 if self.modulation in NXDN_MODES else 6.0
+        self.squelch_open_db = float(channel["squelch_open_db"]) if channel.get("squelch_open_db") is not None else default_sq_open
+        self.squelch_close_db = float(channel["squelch_close_db"]) if channel.get("squelch_close_db") is not None else default_sq_close
         self.hangtime_ms = int(channel.get("hangtime_ms") or 1200)
         self.cw_filter = int(channel.get("cw_filter") if channel.get("cw_filter") is not None else 1)
+        self.invert_polarity = bool(channel.get("invert_polarity"))
         raw_ctcss = channel.get("ctcss_hz")
         self.ctcss_hz = float(raw_ctcss) if raw_ctcss not in (None, "") else None
         if global_offset_db is not None:
@@ -1476,9 +1530,8 @@ class ChannelPipeline:
                 # AFSK/EAS decodes best without 75 us de-emphasis rolloff
                 self.digital_chunks_22k.append(resample_linear_1d(raw_fm, self.fs_ch, MULTIMON_RATE))
             elif mod in DIGITAL_VOICE_MODES and self.squelch_open:
-                # DC-coupled, un-deemphasized FM discriminator at native fs_ch (polyphase-resampled once per clip/window!)
-                dv_raw, self.dv_lp_zi = sp_signal.sosfilt(self.dv_lp_sos, raw_fm, zi=self.dv_lp_zi)
-                self.digital_voice_chunks_48k.append(dv_raw.astype(np.float32, copy=False))
+                # Pure unfiltered DC-coupled FM discriminator at native fs_ch (zero IIR phase distortion before dsd-fme's RRC filter)
+                self.digital_voice_chunks_48k.append(raw_fm.astype(np.float32, copy=False))
 
             # 75 us de-emphasis + audio filter (full-fidelity 7 kHz for Broadcast WFM, 300-3400 Hz for NFM/FM)
             raw, self.deemph_zi = sp_signal.lfilter(
@@ -1545,8 +1598,9 @@ class ChannelPipeline:
                 self.rtl433_pipe.feed(iq)
             return None
 
-        # Wait brief warmup (~5 blocks) so initial noise floor settles before opening
-        if self.warmup_blocks < 5:
+        # Wait brief warmup so initial noise floor & RSPduo window-hop AGC settle before opening
+        warmup_target = 8 if self.modulation in NXDN_MODES else 5
+        if self.warmup_blocks < warmup_target:
             self._push_pre_iq(iq)
             return None
 
@@ -1786,6 +1840,7 @@ class ChannelPipeline:
             "freq_hz": self.freq_hz,
             "modulation": self.modulation,
             "bandwidth_hz": self.bandwidth_hz,
+            "invert_polarity": self.invert_polarity,
             "started_dt": started_dt,
             "duration_sec": duration_sec,
             "peak_snr_db": self.tx_peak_snr_db,
@@ -1807,6 +1862,8 @@ class ChannelPipeline:
             "channel_id": self.channel_id,
             "label": self.label,
             "freq_hz": self.freq_hz,
+            "modulation": self.modulation,
+            "invert_polarity": self.invert_polarity,
             "device_id": self.device_id,
             "rssi_db": round(self.rssi_db, 1),
             "noise_floor_db": round(self.noise_floor_db, 1),
@@ -1921,12 +1978,20 @@ class FFTChannelizer:
 
             # Time-limited zero-phase Kaiser FIR lowpass filter (eliminates frame-rate aliasing)
             ch_mod = str(ch.get("modulation") or "nfm").lower()
-            bw = float(ch.get("bandwidth_hz") or 12500)
+            if ch_mod == "nxdn":
+                ch_mod = "nxdn48"
+            bw = float(ch.get("bandwidth_hz") or (6250 if ch_mod == "nxdn48" else 12500))
             if ch_mod in ("dmr", "p25", "ysf", "digital"):
                 # Never choke 12.5 kHz 4FSK/C4FM symbols even if channel was saved with narrower BW (e.g. 6250 Hz)
                 bw = max(bw, 12500.0)
                 cutoff_hz = min(self.fs_ch * 0.42, max(6500.0, bw * 0.55))
-            elif ch_mod in ("nxdn", "dstar"):
+            elif ch_mod == "nxdn48":
+                # Tight +/-3.8 kHz (~7.6 kHz passband) channelizer low-pass tuned for 6.25 kHz NEXEDGE 4800
+                cutoff_hz = min(self.fs_ch * 0.42, 3800.0)
+            elif ch_mod == "nxdn96":
+                # +/-6.25 kHz (12.5 kHz passband) channelizer low-pass for NEXEDGE 9600
+                cutoff_hz = min(self.fs_ch * 0.42, 6250.0)
+            elif ch_mod == "dstar":
                 bw = max(bw, 8000.0)
                 cutoff_hz = min(self.fs_ch * 0.42, max(4500.0, bw * 0.55))
             else:
@@ -2144,10 +2209,12 @@ class AudioClipWriter(threading.Thread):
         digital_text = ""
         digital_model = ""
         dv_meta = ""
-        dv_proto = mod.upper()
+        dv_proto = ("NXDN48" if mod == "nxdn" else mod.upper())
         dv_encrypted = False
         dv_sync = False
         dv_voice_decoded = False
+        dv_site: Optional[Dict[str, Any]] = None
+        clip_metadata: Optional[Dict[str, Any]] = None
 
         if is_lora_mode:
             lora_iq = clip.get("lora_iq")
@@ -2172,14 +2239,52 @@ class AudioClipWriter(threading.Thread):
                 raw_22k = resample_linear_1d(audio_16k, AUDIO_RATE, MULTIMON_RATE)
             digital_text, digital_model = run_multimon_ng(mod, raw_22k)
         elif is_digital_voice:
-            dv_voice, dv_meta, dv_encrypted, dv_proto, dv_sync, _dv_site = run_dsd_fme(
-                mod, clip.get("raw_48k"), int(clip.get("bandwidth_hz") or 12500),
-                freq_hz=clip.get("freq_hz"), context=f"clip:{clip.get('label', '')}",
+            dv_voice, dv_meta, dv_encrypted, dv_proto, dv_sync, dv_site = run_dsd_fme(
+                mod,
+                clip.get("raw_48k"),
+                int(clip.get("bandwidth_hz") or (6250 if mod in ("nxdn", "nxdn48") else 12500)),
+                freq_hz=clip.get("freq_hz"),
+                context=f"clip:{clip.get('label', '')}",
+                invert_polarity=bool(clip.get("invert_polarity")),
             )
-            if dv_voice is not None and dv_voice.size >= int(AUDIO_RATE * 0.25):
+            dv_voice_sec = (dv_voice.size / float(AUDIO_RATE)) if dv_voice is not None else 0.0
+            dv_valid_nxdn = bool(dv_site and dv_site.get("valid_nxdn_frame"))
+            if dv_voice is not None and dv_voice_sec >= 0.25:
                 audio_16k = dv_voice
-                clip_duration_sec = float(dv_voice.size / AUDIO_RATE)
+                clip_duration_sec = float(dv_voice_sec)
                 dv_voice_decoded = True
+            elif DSD_FME_BIN and not dv_encrypted:
+                # NXDN false-sync guardrail: drop clips with voice < 0.25s AND no valid CRC-passed SACCH/FACCH/SCCH frame
+                # (i.e. IDLE / [FF] filler / CRC ERR / hop noise bursts).
+                # Other digital voice modes (e.g. DMR): drop idle beacons & no-voice control bursts.
+                should_drop = (not dv_valid_nxdn) if (mod in NXDN_MODES) else True
+                if should_drop:
+                    log.info(
+                        "Dropped no-voice %s burst on %s (%.4f MHz, %.2fs, sync=%s%s)",
+                        dv_proto,
+                        clip.get("label", ""),
+                        float(clip.get("freq_hz") or 0) / 1e6,
+                        clip_duration_sec,
+                        dv_sync,
+                        f", {dv_meta}" if dv_meta else "",
+                    )
+                    return
+
+            # Build structured clip metadata (proto, RAN, TG, RID, CC, NAC, slots, encrypted) for DB & Live UI badges
+            clip_metadata = {
+                "proto": dv_proto,
+                "mode": "nxdn48" if mod == "nxdn" else mod,
+                "ran": dv_site.get("ran") if dv_site else None,
+                "tg": (dv_site.get("talkgroups")[0] if (dv_site and dv_site.get("talkgroups")) else None),
+                "rid": (dv_site.get("sources")[0] if (dv_site and dv_site.get("sources")) else None),
+                "cc": dv_site.get("cc") if dv_site else None,
+                "nac": dv_site.get("nac") if dv_site else None,
+                "slots": dv_site.get("slots") if dv_site else [],
+                "callsign": dv_site.get("callsign") if dv_site else None,
+                "system_type": dv_site.get("system_type") if dv_site else None,
+                "encrypted": bool(dv_encrypted),
+                "summary": dv_meta or (dv_site.get("summary") if dv_site else "") or dv_proto,
+            }
 
         if is_digital_voice:
             low_snr_skip = dv_voice_decoded and (peak_snr_db < min_whisper_snr_db)
@@ -2310,6 +2415,7 @@ class AudioClipWriter(threading.Thread):
         else:
             clip_label = clip["label"]
 
+        meta_json_str = json.dumps(clip_metadata) if clip_metadata else None
         tx_id = self.db.insert_transcription(
             channel_id=clip["channel_id"],
             label=clip_label,
@@ -2322,6 +2428,7 @@ class AudioClipWriter(threading.Thread):
             status=status,
             transcript=init_transcript,
             model_used=model_used,
+            metadata_json=meta_json_str,
         )
 
         # Write tiny sidecar JSON alongside queue WAV so stt_worker knows exact tx_id immediately
@@ -2366,6 +2473,8 @@ class AudioClipWriter(threading.Thread):
                         "status": status,
                         "model_used": model_used,
                         "transcript": init_transcript,
+                        "metadata_json": meta_json_str,
+                        "metadata": clip_metadata,
                     },
                 }
             )
@@ -3361,8 +3470,10 @@ def classify_signal_iq(
                 p_mode = "dmr"
             elif "p25" in p_low:
                 p_mode = "p25"
+            elif "nxdn96" in p_low:
+                p_mode = "nxdn96"
             elif "nxdn" in p_low:
-                p_mode = "nxdn"
+                p_mode = "nxdn48"
             elif "ysf" in p_low or "fusion" in p_low:
                 p_mode = "ysf"
             elif "dstar" in p_low or "d-star" in p_low:
@@ -3944,8 +4055,10 @@ class DiscoveryThread(threading.Thread):
             try:
                 v16, meta, is_enc, proto, had_sync, site_info = run_dsd_fme(cur_mod, buf_48k, cur_bw, freq_hz=freq_hz, context="listen")
                 proto_norm = (proto or cur_mod).lower().split()[0]
-                if proto_norm not in ("dmr", "p25", "nxdn", "ysf", "dstar"):
-                    proto_norm = cur_mod if cur_mod in ("dmr", "p25", "nxdn", "ysf", "dstar") else "digital"
+                if proto_norm == "nxdn":
+                    proto_norm = "nxdn96" if cur_mod == "nxdn96" else "nxdn48"
+                if proto_norm not in ("dmr", "p25", "nxdn48", "nxdn96", "ysf", "dstar"):
+                    proto_norm = cur_mod if cur_mod in ("dmr", "p25", "nxdn48", "nxdn96", "ysf", "dstar") else "digital"
                 if site_info:
                     _emit_site_info(site_info, proto_norm)
                 sum_txt = (acc_site_info[0].get("summary") if acc_site_info[0] else None) or meta
@@ -4465,8 +4578,10 @@ class DiscoveryThread(threading.Thread):
             try:
                 v16, meta, is_enc, proto, had_sync, site_info = run_dsd_fme(m_snap, buf_48k, bw_snap, freq_hz=v_snap, context="browse")
                 proto_norm = (proto or m_snap).lower().split()[0]
-                if proto_norm not in ("dmr", "p25", "nxdn", "ysf", "dstar"):
-                    proto_norm = m_snap if m_snap in ("dmr", "p25", "nxdn", "ysf", "dstar") else "digital"
+                if proto_norm == "nxdn":
+                    proto_norm = "nxdn96" if m_snap == "nxdn96" else "nxdn48"
+                if proto_norm not in ("dmr", "p25", "nxdn48", "nxdn96", "ysf", "dstar"):
+                    proto_norm = m_snap if m_snap in ("dmr", "p25", "nxdn48", "nxdn96", "ysf", "dstar") else "digital"
                 if site_info:
                     _emit_site_info(v_snap, site_info, proto_norm)
                 sum_txt = (acc_site_info[0].get("summary") if acc_site_info[0] and cur_vfo == v_snap else None) or meta

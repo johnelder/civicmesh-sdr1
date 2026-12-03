@@ -238,7 +238,8 @@
               <option value="eas">EAS / SAME (NOAA Alert Decoder)</option>
               <option value="dmr">DMR (Digital Voice — DSD-FME)</option>
               <option value="p25">P25 Phase 1 (Digital Voice — DSD-FME)</option>
-              <option value="nxdn">NXDN / IDAS (Digital Voice — DSD-FME)</option>
+              <option value="nxdn48">NXDN48 (6.25 kHz / NEXEDGE 4800)</option>
+              <option value="nxdn96">NXDN96 (12.5 kHz / NEXEDGE 9600)</option>
               <option value="ysf">YSF / System Fusion (Digital Voice)</option>
               <option value="dstar">D-STAR (Digital Voice — DSD-FME)</option>
               <option value="digital">Digital Voice Auto-Detect (DSD-FME)</option>
@@ -281,6 +282,10 @@
           <label class="checkbox-field">
             <input type="checkbox" id="ch-cw" checked />
             <span>Reject CW / Morse ID Bursts</span>
+          </label>
+          <label class="checkbox-field hidden" id="ch-invert-wrap" title="Pass -xn (NXDN48/96) or -xr (DMR) to dsd-fme for inverted discriminator polarity">
+            <input type="checkbox" id="ch-invert-polarity" />
+            <span id="ch-invert-label">Invert Polarity (-xn)</span>
           </label>
           <label class="checkbox-field">
             <input type="checkbox" id="ch-enabled" checked />
@@ -347,7 +352,7 @@
           <p class="muted small" style="margin-bottom:12px">
             Supports CSV exported from CivicMesh or any custom CSV with <code>freq_mhz</code> (or <code>freq_hz</code>)
             and <code>label</code> columns. Optional columns: <code>group_name</code> (or <code>group</code>),
-            <code>modulation</code> (nfm/fm/am/usb/lsb/cw/pocsag/aprs/eas/dmr/p25/nxdn/ysf/dstar/digital),
+            <code>modulation</code> (nfm/fm/am/usb/lsb/cw/pocsag/aprs/eas/dmr/p25/nxdn48/nxdn96/ysf/dstar/digital/ism),
             <code>bandwidth_hz</code>, <code>squelch_open_db</code>,
             <code>squelch_close_db</code>, <code>hangtime_ms</code>, <code>enabled</code>, <code>cw_filter</code>,
             <code>ctcss_hz</code>,
@@ -430,7 +435,8 @@
                 <option value="eas">EAS / SAME (Weather Alert)</option>
                 <option value="dmr">DMR (Digital Voice)</option>
                 <option value="p25">P25 Phase 1 (Digital Voice)</option>
-                <option value="nxdn">NXDN / IDAS (Digital Voice)</option>
+                <option value="nxdn48">NXDN48 (6.25 kHz / NEXEDGE 4800)</option>
+                <option value="nxdn96">NXDN96 (12.5 kHz / NEXEDGE 9600)</option>
                 <option value="ysf">YSF / System Fusion</option>
                 <option value="dstar">D-STAR (Digital Voice)</option>
                 <option value="digital">Digital Voice Auto-Detect</option>
@@ -462,6 +468,14 @@
                 <option value="">— Keep existing —</option>
                 <option value="1">Enable CW Filter</option>
                 <option value="0">Disable CW Filter</option>
+              </select>
+            </label>
+            <label>
+              Invert Polarity (-xn / -xr)
+              <select id="bulk-invert-polarity">
+                <option value="">— Keep existing —</option>
+                <option value="1">Inverted (-xn / -xr)</option>
+                <option value="0">Normal Polarity</option>
               </select>
             </label>
             <label>
@@ -588,7 +602,8 @@
                 <option value="eas">EAS / SAME</option>
                 <option value="dmr">DMR</option>
                 <option value="p25">P25 Phase 1</option>
-                <option value="nxdn">NXDN</option>
+                <option value="nxdn48">NXDN48 (6.25 kHz)</option>
+                <option value="nxdn96">NXDN96 (12.5 kHz)</option>
                 <option value="ysf">YSF</option>
                 <option value="dstar">D-STAR</option>
                 <option value="digital">Digital Auto</option>
@@ -766,7 +781,8 @@
                 <option value="eas">EAS / SAME</option>
                 <option value="dmr">DMR (DSD-FME)</option>
                 <option value="p25">P25 Phase 1</option>
-                <option value="nxdn">NXDN / IDAS</option>
+                <option value="nxdn48">NXDN48 (6.25 kHz / NEXEDGE 4800)</option>
+                <option value="nxdn96">NXDN96 (12.5 kHz / NEXEDGE 9600)</option>
                 <option value="ysf">YSF / Fusion</option>
                 <option value="dstar">D-STAR</option>
                 <option value="digital">Digital Auto</option>

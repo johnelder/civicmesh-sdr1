@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS channels (
     enabled INTEGER NOT NULL DEFAULT 1,
     preferred_device_id INTEGER DEFAULT NULL REFERENCES devices(id) ON DELETE SET NULL,
     cw_filter INTEGER NOT NULL DEFAULT 1,
+    invert_polarity INTEGER NOT NULL DEFAULT 0,
     whisper_prompt TEXT NOT NULL DEFAULT '',
     group_name TEXT NOT NULL DEFAULT '',
     ctcss_hz REAL DEFAULT NULL,
@@ -78,6 +79,7 @@ CREATE TABLE IF NOT EXISTS transcriptions (
     transcript TEXT NOT NULL DEFAULT '',
     model_used TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'queued',
+    metadata_json TEXT DEFAULT NULL,
     created_at TEXT NOT NULL
 );
 
@@ -202,6 +204,11 @@ class DBClient:
                 conn.execute("ALTER TABLE channels ADD COLUMN group_name TEXT NOT NULL DEFAULT ''")
             if "ctcss_hz" not in cols:
                 conn.execute("ALTER TABLE channels ADD COLUMN ctcss_hz REAL DEFAULT NULL")
+            if "invert_polarity" not in cols:
+                conn.execute("ALTER TABLE channels ADD COLUMN invert_polarity INTEGER NOT NULL DEFAULT 0")
+            tx_cols = {r["name"] for r in conn.execute("PRAGMA table_info(transcriptions)").fetchall()}
+            if "metadata_json" not in tx_cols:
+                conn.execute("ALTER TABLE transcriptions ADD COLUMN metadata_json TEXT DEFAULT NULL")
             dcols = {r["name"] for r in conn.execute("PRAGMA table_info(discovered_signals)").fetchall()}
             if "detected_mode" not in dcols:
                 conn.execute("ALTER TABLE discovered_signals ADD COLUMN detected_mode TEXT DEFAULT NULL")
@@ -390,6 +397,7 @@ class DBClient:
         status: str = "queued",
         transcript: str = "",
         model_used: str = "",
+        metadata_json: Optional[str] = None,
     ) -> int:
         now = utc_now_iso()
         with self.connection() as conn:
@@ -398,8 +406,8 @@ class DBClient:
                 INSERT INTO transcriptions (
                     channel_id, label, freq_hz, started_at, duration_sec,
                     peak_snr_db, noise_floor_db, filename, transcript,
-                    model_used, status, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    model_used, status, metadata_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     channel_id,
@@ -413,6 +421,7 @@ class DBClient:
                     transcript,
                     model_used,
                     status,
+                    metadata_json,
                     now,
                 ),
             )

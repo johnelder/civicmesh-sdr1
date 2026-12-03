@@ -516,6 +516,116 @@ function scheduleSigSquelchSave(chId, closeDb, openDb, immediate = false) {
   else sigSquelchTimers.set(chId, setTimeout(doSave, 180));
 }
 
+function formatProtoPillHtml(protoRaw, { compact = false, invert = false } = {}) {
+  const p = String(protoRaw || '').toLowerCase().trim();
+  const sm = compact ? ' badge-sm' : '';
+  let cls = 'badge-muted';
+  let label = p.toUpperCase();
+  if (p === 'nxdn48' || p === 'nxdn') {
+    cls = 'badge-nxdn48';
+    label = 'NXDN48';
+  } else if (p === 'nxdn96') {
+    cls = 'badge-nxdn96';
+    label = 'NXDN96';
+  } else if (p === 'dmr') {
+    cls = 'badge-dmr';
+    label = 'DMR';
+  } else if (p === 'p25' || p === 'p25p1' || p === 'p25p2') {
+    cls = 'badge-p25';
+    label = p.toUpperCase();
+  } else if (p === 'ysf' || p === 'dstar' || p === 'digital') {
+    cls = 'badge-blue';
+    label = p === 'dstar' ? 'D-STAR' : p.toUpperCase();
+  } else if (p === 'ism' || p === 'rtl_433') {
+    cls = 'badge-green';
+    label = 'ISM';
+  } else if (['lora', 'meshtastic', 'meshcore', 'lorawan', 'cdp'].includes(p)) {
+    cls = 'badge-amber';
+    label = p.toUpperCase();
+  }
+  const invHtml = invert ? ` <span class="badge badge-amber${sm}" title="Inverted polarity (-xn / -xr)">INV</span>` : '';
+  return `<span class="badge ${cls}${sm}">${esc(label)}</span>${invHtml}`;
+}
+
+function parseTxMetadata(tx) {
+  if (tx && tx.metadata && typeof tx.metadata === 'object') return tx.metadata;
+  if (tx && typeof tx.metadata_json === 'string' && tx.metadata_json) {
+    try {
+      return JSON.parse(tx.metadata_json);
+    } catch {
+      // ignore malformed JSON
+    }
+  }
+  // Fallback: extract protocol/RAN/TG/RID tags from historical label suffix or channel modulation
+  const lbl = String((tx && tx.label) || '');
+  const mBr = lbl.match(/\[([^\]]+)\]\s*$/);
+  const tagStr = mBr ? mBr[1] : '';
+  const ch = state.channels.find((c) => Number(c.id) === Number(tx && tx.channel_id));
+  const modLow = String((ch && ch.modulation) || '').toLowerCase();
+  let proto = '';
+  if (/NXDN96/i.test(tagStr) || modLow === 'nxdn96') proto = 'NXDN96';
+  else if (/NXDN48|\bNXDN\b/i.test(tagStr) || modLow === 'nxdn48' || modLow === 'nxdn') proto = 'NXDN48';
+  else if (/\bDMR\b/i.test(tagStr) || modLow === 'dmr') proto = 'DMR';
+  else if (/\bP25/i.test(tagStr) || modLow === 'p25') proto = 'P25';
+  else if (/\bYSF\b/i.test(tagStr) || modLow === 'ysf') proto = 'YSF';
+  else if (/\bD-?STAR\b/i.test(tagStr) || modLow === 'dstar') proto = 'D-STAR';
+
+  if (!proto && !tagStr) return null;
+  const ranM = tagStr.match(/\bRAN\s*[:=]?\s*(\d+)/i);
+  const tgM = tagStr.match(/\bTG\s*[:=]?\s*(\d+)/i);
+  const ridM = tagStr.match(/\b(?:RID|SRC)\s*[:=]?\s*(\d+)/i);
+  const ccM = tagStr.match(/\bCC\s*[:=]?\s*(\d+)/i);
+  const nacM = tagStr.match(/\bNAC\s*[:=]?\s*([0-9A-Fa-f]{2,4})/i);
+  return {
+    proto: proto || null,
+    ran: ranM ? Number(ranM[1]) : null,
+    tg: tgM ? tgM[1] : null,
+    rid: ridM ? ridM[1] : null,
+    cc: ccM ? Number(ccM[1]) : null,
+    nac: nacM ? nacM[1].toUpperCase() : null,
+    encrypted: /\bENC\b|Encrypted/i.test(tagStr),
+  };
+}
+
+function txMetaPillsHtml(tx) {
+  const md = parseTxMetadata(tx);
+  if (!md) return '';
+  const pills = [];
+  if (md.proto) pills.push(formatProtoPillHtml(md.proto, { compact: true }));
+  if (md.ran !== null && md.ran !== undefined && md.ran !== '') {
+    pills.push(`<span class="badge badge-dv-tag">RAN ${esc(md.ran)}</span>`);
+  }
+  if (md.cc !== null && md.cc !== undefined && md.cc !== '') {
+    pills.push(`<span class="badge badge-dv-tag">CC ${esc(md.cc)}</span>`);
+  }
+  if (md.nac) {
+    pills.push(`<span class="badge badge-dv-tag">NAC ${esc(md.nac)}</span>`);
+  }
+  if (md.tg) {
+    pills.push(`<span class="badge badge-dv-tag">TG ${esc(md.tg)}</span>`);
+  }
+  if (md.rid) {
+    pills.push(`<span class="badge badge-dv-tag">RID ${esc(md.rid)}</span>`);
+  }
+  if (md.encrypted) {
+    pills.push('<span class="badge badge-red badge-sm">ENC</span>');
+  }
+  return pills.length ? `<div class="tx-meta-pills">${pills.join('')}</div>` : '';
+}
+
+function updateChannelInvertVisibility() {
+  const modEl = document.getElementById('ch-mod');
+  const wrap = document.getElementById('ch-invert-wrap');
+  const lbl = document.getElementById('ch-invert-label');
+  if (!modEl || !wrap) return;
+  const m = modEl.value;
+  const show = m === 'nxdn48' || m === 'nxdn96' || m === 'dmr';
+  wrap.classList.toggle('hidden', !show);
+  if (lbl) {
+    lbl.textContent = m === 'dmr' ? 'Invert Polarity (-xr)' : 'Invert Polarity (-xn)';
+  }
+}
+
 function renderSignalBar() {
   const grid = document.getElementById('signal-grid');
   const liveList = (state.telemetry && state.telemetry.channels) || [];
@@ -625,6 +735,7 @@ function renderSignalBar() {
           <div class="sig-title-wrap">
             <span class="sig-mon-dot"></span>
             <span class="sig-label"></span>
+            <span class="sig-proto-slot"></span>
           </div>
           <div class="sig-status-slot">
             <span class="sig-status-text"></span>
@@ -737,6 +848,18 @@ function renderSignalBar() {
     if (labelEl.textContent !== ch.label) {
       labelEl.textContent = ch.label;
       labelEl.title = ch.label;
+    }
+
+    const protoSlot = card.querySelector('.sig-proto-slot');
+    if (protoSlot) {
+      const modStr = String(ch.modulation || 'nfm').toLowerCase();
+      const invFlag = Boolean(ch.invert_polarity);
+      const showProtoPill = ['nxdn48', 'nxdn96', 'nxdn', 'dmr', 'p25', 'ysf', 'dstar', 'digital', 'ism', 'lora', 'meshtastic', 'meshcore', 'lorawan', 'cdp'].includes(modStr);
+      const protoKey = showProtoPill ? `${modStr}|${invFlag ? 1 : 0}` : '';
+      if (protoSlot.dataset.proto !== protoKey) {
+        protoSlot.dataset.proto = protoKey;
+        protoSlot.innerHTML = showProtoPill ? formatProtoPillHtml(modStr, { compact: true, invert: invFlag }) : '';
+      }
     }
 
     const statusText = card.querySelector('.sig-status-text');
@@ -1523,7 +1646,7 @@ function renderChannels() {
           ${c.whisper_prompt ? `<div class="small muted" title="${esc(c.whisper_prompt)}" style="max-width:260px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Prompt: ${esc(c.whisper_prompt)}</div>` : ''}
         </td>
         <td>${groupPillHtml(c.group_name)}</td>
-        <td>${esc(c.modulation.toUpperCase())} / ${(c.bandwidth_hz / 1000).toFixed(1)} kHz${c.ctcss_hz ? `<div class="small mono muted">PL ${Number(c.ctcss_hz).toFixed(1)} Hz</div>` : ''}</td>
+        <td>${formatProtoPillHtml(c.modulation, { compact: true, invert: Boolean(c.invert_polarity) })} <span class="small mono muted">${(c.bandwidth_hz / 1000).toFixed(2).replace(/\.00$/, '.0')} kHz</span>${c.ctcss_hz ? `<div class="small mono muted">PL ${Number(c.ctcss_hz).toFixed(1)} Hz</div>` : ''}</td>
         <td class="mono">${Number(c.squelch_open_db).toFixed(1)} / ${Number(c.squelch_close_db).toFixed(1)} dB</td>
         <td class="mono">${c.hangtime_ms} ms</td>
         <td><input type="checkbox" class="ch-toggle-cw" ${c.cw_filter ? 'checked' : ''} /></td>
@@ -1572,7 +1695,7 @@ function renderChannels() {
       document.getElementById('ch-freq').value = (ch.freq_hz / 1e6).toFixed(4);
       document.getElementById('ch-label').value = ch.label;
       document.getElementById('ch-group').value = ch.group_name || '';
-      document.getElementById('ch-mod').value = ch.modulation;
+      document.getElementById('ch-mod').value = ch.modulation === 'nxdn' ? 'nxdn48' : ch.modulation;
       document.getElementById('ch-bw').value = ch.bandwidth_hz;
       document.getElementById('ch-ctcss').value = ch.ctcss_hz != null ? Number(ch.ctcss_hz).toFixed(1) : '';
       document.getElementById('ch-sq-open').value = ch.squelch_open_db;
@@ -1582,6 +1705,8 @@ function renderChannels() {
       document.getElementById('ch-hang').value = ch.hangtime_ms;
       document.getElementById('ch-pref-dev').value = ch.preferred_device_id || '';
       document.getElementById('ch-cw').checked = Boolean(ch.cw_filter);
+      document.getElementById('ch-invert-polarity').checked = Boolean(ch.invert_polarity);
+      updateChannelInvertVisibility();
       document.getElementById('ch-enabled').checked = Boolean(ch.enabled);
       document.getElementById('ch-whisper-prompt').value = ch.whisper_prompt || '';
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -1650,6 +1775,12 @@ function updateTxRowInPlace(row, tx) {
   const metaEl = row.querySelector('.tx-file-meta');
   if (metaEl && metaEl.textContent !== metaVal) metaEl.textContent = metaVal;
 
+  const metaPillsHtml = txMetaPillsHtml(tx);
+  const metaPillsSlot = row.querySelector('.tx-meta-pills-slot');
+  if (metaPillsSlot && metaPillsSlot.innerHTML !== metaPillsHtml) {
+    metaPillsSlot.innerHTML = metaPillsHtml;
+  }
+
   const statusSlot = row.querySelector('.tx-status-slot');
   if (statusSlot && statusSlot.dataset.status !== tx.status) {
     statusSlot.dataset.status = tx.status;
@@ -1668,6 +1799,7 @@ function createTxRow(tx) {
   const audioSrc = `/recordings/${encodeURIComponent(tx.filename)}`;
   const textVal = tx.transcript || (tx.status === 'queued' ? 'Awaiting Whisper transcription...' : '');
   const metaVal = `${tx.filename}${tx.model_used ? ` · ${tx.model_used}` : ''}`;
+  const metaPillsHtml = txMetaPillsHtml(tx);
 
   row.innerHTML = `
     <td><input type="checkbox" class="tx-sel" ${state.selectedTxIds.has(tx.id) ? 'checked' : ''} /></td>
@@ -1675,6 +1807,7 @@ function createTxRow(tx) {
     <td>
       <strong>${esc(tx.label)}</strong>
       <div class="small mono muted">${fmtMHz(tx.freq_hz)}</div>
+      <div class="tx-meta-pills-slot">${metaPillsHtml}</div>
     </td>
     <td>
       ${snrBadge}
@@ -3846,7 +3979,7 @@ tbody.querySelectorAll('tr[data-sig-id]').forEach((row) => {
         document.getElementById('disc-mod').value ||
         'nfm';
       const detectedPl = (isActivelyListening && state.discoveryListen.detected_ctcss_hz) || sig.detected_ctcss_hz || null;
-      const bwMap = { wfm: 200000, ism: 250000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, dmr: 12500, p25: 12500, ysf: 12500, digital: 12500, nxdn: 12500, dstar: 12500, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+      const bwMap = { wfm: 200000, ism: 250000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, dmr: 12500, p25: 12500, ysf: 12500, digital: 12500, nxdn48: 6250, nxdn96: 12500, nxdn: 6250, dstar: 12500, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
       const bwHz = bwMap[detectedMod] || sig.est_bandwidth_hz || 12500;
       const plHint = detectedPl ? ` · PL ${Number(detectedPl).toFixed(1)} Hz` : '';
       const defaultLabel = `Disc_${(sig.freq_hz / 1e6).toFixed(4)}`;
@@ -4155,17 +4288,29 @@ document.getElementById('ch-sq-close').addEventListener('input', (e) => {
   document.getElementById('ch-sq-close-val').textContent = Number(e.target.value).toFixed(1);
 });
 document.getElementById('ch-mod').addEventListener('change', (e) => {
-  // Auto-suggest appropriate default bandwidth when adding a new channel
+  updateChannelInvertVisibility();
+  // Auto-suggest appropriate default bandwidth & NXDN squelch floor when adding a new channel
   if (document.getElementById('ch-id').value) return;
+  const modVal = e.target.value;
   const defaults = {
     nfm: 12500, fm: 25000, wfm: 200000, am: 10000, usb: 3000, lsb: 3000, cw: 2000,
     pocsag: 12500, aprs: 12500, eas: 25000,
-    dmr: 12500, p25: 12500, nxdn: 12500, ysf: 12500, dstar: 12500, digital: 12500,
+    dmr: 12500, p25: 12500, nxdn48: 6250, nxdn96: 12500, ysf: 12500, dstar: 12500, digital: 12500,
     lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000,
     ism: 250000,
   };
-  const bw = defaults[e.target.value];
+  const bw = defaults[modVal];
   if (bw) document.getElementById('ch-bw').value = String(bw);
+  if (modVal === 'nxdn48' || modVal === 'nxdn96') {
+    if (Number(document.getElementById('ch-sq-open').value) < 16.0) {
+      document.getElementById('ch-sq-open').value = '16.0';
+      document.getElementById('ch-sq-open-val').textContent = '16.0';
+    }
+    if (Number(document.getElementById('ch-sq-close').value) < 10.0) {
+      document.getElementById('ch-sq-close').value = '10.0';
+      document.getElementById('ch-sq-close-val').textContent = '10.0';
+    }
+  }
 });
 
 function resetChannelForm() {
@@ -4181,6 +4326,8 @@ function resetChannelForm() {
   document.getElementById('ch-sq-close-val').textContent = '6.0';
   document.getElementById('ch-hang').value = '1200';
   document.getElementById('ch-cw').checked = true;
+  document.getElementById('ch-invert-polarity').checked = false;
+  updateChannelInvertVisibility();
   document.getElementById('ch-enabled').checked = true;
   document.getElementById('ch-group').value = '';
   document.getElementById('ch-whisper-prompt').value = '';
@@ -4358,6 +4505,8 @@ document.getElementById('bulk-ch-form').addEventListener('submit', async (e) => 
   if (prefVal !== '__keep__') patch.preferred_device_id = prefVal === '' ? null : Number(prefVal);
   const cwVal = document.getElementById('bulk-cw').value;
   if (cwVal !== '') patch.cw_filter = Number(cwVal);
+  const invEl = document.getElementById('bulk-invert-polarity');
+  if (invEl && invEl.value !== '') patch.invert_polarity = Number(invEl.value);
   const enVal = document.getElementById('bulk-enabled').value;
   if (enVal !== '') patch.enabled = Number(enVal);
   if (document.getElementById('bulk-apply-group').checked) {
@@ -4405,6 +4554,7 @@ document.getElementById('channel-form').addEventListener('submit', async (e) => 
     hangtime_ms: Number(document.getElementById('ch-hang').value),
     preferred_device_id: document.getElementById('ch-pref-dev').value || null,
     cw_filter: document.getElementById('ch-cw').checked ? 1 : 0,
+    invert_polarity: document.getElementById('ch-invert-polarity').checked ? 1 : 0,
     enabled: document.getElementById('ch-enabled').checked ? 1 : 0,
     whisper_prompt: document.getElementById('ch-whisper-prompt').value.trim(),
   };
@@ -4756,7 +4906,7 @@ document.getElementById('btn-disc-listen-promote').addEventListener('click', asy
   const sig = state.discoveredSignals.find((x) => Math.abs(Number(x.freq_hz) - freqHz) <= 2000);
   const chosenMod = dl.detected_mode || (dl.modulation && dl.modulation !== 'auto' ? dl.modulation : null) || (sig && sig.detected_mode) || 'nfm';
   const chosenPl = dl.detected_ctcss_hz || (sig && sig.detected_ctcss_hz) || null;
-  const bwMap = { wfm: 200000, ism: 250000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, dmr: 12500, p25: 12500, ysf: 12500, digital: 12500, nxdn: 12500, dstar: 12500, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+  const bwMap = { wfm: 200000, ism: 250000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, dmr: 12500, p25: 12500, ysf: 12500, digital: 12500, nxdn48: 6250, nxdn96: 12500, nxdn: 6250, dstar: 12500, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
   const chosenBw = bwMap[chosenMod] || dl.bandwidth_hz || 12500;
   const plHint = chosenPl ? ` · PL ${Number(chosenPl).toFixed(1)} Hz` : '';
   const defaultLabel = `${isBrowse ? 'Browse' : 'Disc'}_${(freqHz / 1e6).toFixed(4)}`;

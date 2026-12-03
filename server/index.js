@@ -396,6 +396,7 @@ app.get('/api/channels/export', (_req, res) => {
     'hangtime_ms',
     'enabled',
     'cw_filter',
+    'invert_polarity',
     'ctcss_hz',
     'preferred_device_id',
     'whisper_prompt',
@@ -414,6 +415,7 @@ app.get('/api/channels/export', (_req, res) => {
       c.hangtime_ms,
       c.enabled,
       c.cw_filter,
+      c.invert_polarity ? 1 : 0,
       c.ctcss_hz ?? '',
       c.preferred_device_id ?? '',
       c.whisper_prompt || '',
@@ -774,8 +776,10 @@ app.post('/api/discovery/signals/:id/promote', (req, res) => {
     const rawMod = (body.modulation && body.modulation !== 'auto')
       ? body.modulation
       : (sig.detected_mode || settings.discovery_modulation || 'nfm');
-    const defaultBwMap = { wfm: 200000, ism: 250000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, dmr: 12500, p25: 12500, ysf: 12500, digital: 12500, nxdn: 12500, dstar: 12500, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
-    const defaultBw = defaultBwMap[String(rawMod).toLowerCase()] || sig.est_bandwidth_hz || 12500;
+    const defaultBwMap = { wfm: 200000, ism: 250000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, dmr: 12500, p25: 12500, ysf: 12500, digital: 12500, nxdn48: 6250, nxdn96: 12500, nxdn: 6250, dstar: 12500, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+    const modKey = String(rawMod).toLowerCase();
+    const isNxdn = modKey === 'nxdn48' || modKey === 'nxdn96' || modKey === 'nxdn';
+    const defaultBw = defaultBwMap[modKey] || sig.est_bandwidth_hz || 12500;
     const ctcssVal = body.ctcss_hz !== undefined && body.ctcss_hz !== '' && body.ctcss_hz !== null
       ? Number(body.ctcss_hz)
       : (sig.detected_ctcss_hz ?? null);
@@ -785,11 +789,12 @@ app.post('/api/discovery/signals/:id/promote', (req, res) => {
       modulation: rawMod,
       bandwidth_hz: Number(body.bandwidth_hz || defaultBw),
       ctcss_hz: ctcssVal,
-      squelch_open_db: Number(body.squelch_open_db ?? 10.0),
-      squelch_close_db: Number(body.squelch_close_db ?? 6.0),
+      squelch_open_db: Number(body.squelch_open_db ?? (isNxdn ? 16.0 : 10.0)),
+      squelch_close_db: Number(body.squelch_close_db ?? (isNxdn ? 10.0 : 6.0)),
       hangtime_ms: Number(body.hangtime_ms ?? 1200),
       enabled: body.enabled === undefined ? 1 : body.enabled ? 1 : 0,
       cw_filter: body.cw_filter === undefined ? 1 : body.cw_filter ? 1 : 0,
+      invert_polarity: body.invert_polarity ? 1 : 0,
     });
     // Remove promoted frequency from discovery list
     db.deleteDiscoveredSignal(id);
