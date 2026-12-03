@@ -161,6 +161,68 @@ def cluster_channels_into_windows(
     return windows
 
 
+def find_densest_parked_window(
+    channels: List[Dict[str, Any]],
+    usable_bw_hz: int,
+    anchor_lo: Optional[int] = None,
+    anchor_hi: Optional[int] = None,
+) -> Tuple[Optional[PassbandWindow], List[Dict[str, Any]]]:
+    """Find the single passband window (<= usable_bw_hz) that maximizes the number
+    of monitored channels (tie-breaking on narrowest frequency span).
+    When anchor_lo/anchor_hi are provided, restricts candidate windows to those
+    covering [anchor_lo, anchor_hi] so pinned channels are always retained while
+    opportunistically packing nearby channels for free.
+    Returns (best_window, overflow_channels)."""
+    if not channels:
+        return None, []
+
+    sorted_chs = sorted(channels, key=lambda c: int(c["freq_hz"]))
+    n = len(sorted_chs)
+    effective_bw = max(50_000, usable_bw_hz - 25_000)
+
+    best_i = -1
+    best_j = -1
+    best_count = 0
+    best_span = 1 << 62
+
+    right = 0
+    for left in range(n):
+        f_left = int(sorted_chs[left]["freq_hz"])
+        if anchor_lo is not None and f_left > anchor_lo:
+            break
+        while right < n and (int(sorted_chs[right]["freq_hz"]) - f_left) <= effective_bw:
+            right += 1
+        if right <= left:
+            continue
+        f_right = int(sorted_chs[right - 1]["freq_hz"])
+        if anchor_hi is not None and f_right < anchor_hi:
+            continue
+        count = right - left
+        span = f_right - f_left
+        if count > best_count or (count == best_count and span < best_span):
+            best_count = count
+            best_span = span
+            best_i = left
+            best_j = right
+
+    if best_i < 0:
+        return None, list(sorted_chs)
+
+    chosen = sorted_chs[best_i:best_j]
+    overflow = sorted_chs[:best_i] + sorted_chs[best_j:]
+    lo = int(chosen[0]["freq_hz"])
+    hi = int(chosen[-1]["freq_hz"])
+    center = _choose_center_avoiding_dc(chosen, usable_bw_hz)
+    win = PassbandWindow(
+        center_hz=center,
+        min_freq_hz=lo,
+        max_freq_hz=hi,
+        span_hz=hi - lo,
+        channels=chosen,
+    )
+    return win, overflow
+
+
 def _band_key(freq_hz: int) -> str:
     mhz = freq_hz / 1e6
     if mhz < 54:
@@ -211,30 +273,15 @@ def _device_band_affinity(device: Dict[str, Any], band: str, span_hz: int, usabl
     return score
 
 
-def build_tuner_plans(
-    devices: List[Dict[str, Any]],
-    channels: List[Dict[str, Any]],
-    default_ratio: float = 0.82,
-    sdrplay_ratio: float = 0.92,
+def _build_standard_tuner_plans(
+    active_devices: List[Dict[str, Any]],
+    enabled_channels: List[Dict[str, Any]],
+    usable_map: Dict[int, int],
 ) -> Tuple[List[TunerPlan], List[Dict[str, Any]]]:
-    """
-    Build optimal passband plans for all enabled non-standby devices.
-    Returns (plans, unassigned_channels).
-    """
-    active_devices = [
-        d for d in devices
-        if int(d.get("enabled") or 0) == 1
-        and (d.get("role") or "multichannel") not in ("standby", "discovery")
-    ]
-    enabled_channels = [c for c in channels if int(c.get("enabled") or 0) == 1]
-
+    """Untouched baseline passband planner for standard 'multichannel' & 'window_scan' tuners."""
     if not active_devices:
-        return [], enabled_channels
+        return [], list(enabled_channels)
 
-    usable_map = {
-        d["id"]: get_usable_bandwidth(d, default_ratio=default_ratio, sdrplay_ratio=sdrplay_ratio)
-        for d in active_devices
-    }
     device_by_id = {d["id"]: d for d in active_devices}
 
     # Per-device assigned channel lists
@@ -342,3 +389,150 @@ def build_tuner_plans(
         )
 
     return plans, []
+
+
+def build_tuner_plans(
+    devices: List[Dict[str, Any]],
+    channels: List[Dict[str, Any]],
+    default_ratio: float = 0.82,
+    sdrplay_ratio: float = 0.92,
+) -> Tuple[List[TunerPlan], List[Dict[str, Any]]]:
+    """
+    Build optimal passband plans for all enabled non-standby devices.
+    Uses a strictly isolated two-pass strategy:
+      - Pass 1: 'multichannel-parked' tuners each claim a single optimal parked window
+        (anchored to pinned preferred_device_id channels if any, plus nearby unpinned
+        channels that fit inside the same passband for free; otherwise the densest
+        single window on their best-affinity band). Never enters 'window_scan'.
+      - Pass 2: Standard 'multichannel' / 'window_scan' tuners run the untouched
+        baseline planner on all remaining unclaimed channels.
+    Returns (plans, unassigned_channels).
+    """
+    active_devices = [
+        d for d in devices
+        if int(d.get("enabled") or 0) == 1
+        and (d.get("role") or "multichannel").lower() not in ("standby", "discovery")
+    ]
+    enabled_channels = [c for c in channels if int(c.get("enabled") or 0) == 1]
+
+    if not active_devices:
+        return [], enabled_channels
+
+    usable_map = {
+        d["id"]: get_usable_bandwidth(d, default_ratio=default_ratio, sdrplay_ratio=sdrplay_ratio)
+        for d in active_devices
+    }
+
+    parked_devices = [
+        d for d in active_devices
+        if (d.get("role") or "multichannel").lower() == "multichannel-parked"
+    ]
+    standard_devices = [
+        d for d in active_devices
+        if (d.get("role") or "multichannel").lower() != "multichannel-parked"
+    ]
+
+    # Fast path: zero parked-only tuners -> run exact baseline planner untouched
+    if not parked_devices:
+        return _build_standard_tuner_plans(active_devices, enabled_channels, usable_map)
+
+    # Pass 1: Plan 'multichannel-parked' tuners (pinned ones first, then widest bandwidth first)
+    parked_ids = {d["id"] for d in parked_devices}
+    standard_ids = {d["id"] for d in standard_devices}
+
+    pinned_for_parked: Dict[int, List[Dict[str, Any]]] = {did: [] for did in parked_ids}
+    pinned_for_standard: List[Dict[str, Any]] = []
+    unpinned_pool: List[Dict[str, Any]] = []
+
+    for ch in enabled_channels:
+        pref_id = ch.get("preferred_device_id")
+        if pref_id is not None and pref_id in parked_ids:
+            pinned_for_parked[pref_id].append(ch)
+        elif pref_id is not None and pref_id in standard_ids:
+            pinned_for_standard.append(ch)
+        else:
+            unpinned_pool.append(ch)
+
+    parked_order = sorted(
+        parked_devices,
+        key=lambda d: (1 if pinned_for_parked[d["id"]] else 0, usable_map[d["id"]]),
+        reverse=True,
+    )
+
+    plan_by_id: Dict[int, TunerPlan] = {}
+    spilled_pinned: List[Dict[str, Any]] = []
+
+    for d in parked_order:
+        did = d["id"]
+        usable_bw = usable_map[did]
+        effective_bw = max(50_000, usable_bw - 25_000)
+        pinned = pinned_for_parked[did]
+        chosen_win: Optional[PassbandWindow] = None
+
+        if pinned:
+            # First fit as many pinned channels as physically fit inside one window
+            anchor_win, pin_overflow = find_densest_parked_window(pinned, usable_bw)
+            if pin_overflow:
+                spilled_pinned.extend(pin_overflow)
+            if anchor_win is not None:
+                anchor_lo = anchor_win.min_freq_hz
+                anchor_hi = anchor_win.max_freq_hz
+                # Opportunistically pack nearby unpinned channels that fit inside the same window
+                nearby = [
+                    c for c in unpinned_pool
+                    if (anchor_hi - effective_bw) <= int(c["freq_hz"]) <= (anchor_lo + effective_bw)
+                ]
+                combined = list(anchor_win.channels) + nearby
+                expanded_win, _ = find_densest_parked_window(
+                    combined, usable_bw, anchor_lo=anchor_lo, anchor_hi=anchor_hi
+                )
+                chosen_win = expanded_win if expanded_win is not None else anchor_win
+        else:
+            # No pinned channels: pick best-affinity band from remaining unpinned pool and park on densest window
+            if unpinned_pool:
+                bands: Dict[str, List[Dict[str, Any]]] = {}
+                for ch in unpinned_pool:
+                    bands.setdefault(_band_key(int(ch["freq_hz"])), []).append(ch)
+
+                best_band_score = (-1e9, -1)
+                best_band_win: Optional[PassbandWindow] = None
+                for band, b_chs in bands.items():
+                    cand_win, _ = find_densest_parked_window(b_chs, usable_bw)
+                    if cand_win is None:
+                        continue
+                    affinity = _device_band_affinity(d, band, cand_win.span_hz, usable_bw)
+                    # Favor strong band affinity AND high channel count in the parked window
+                    score = (affinity + len(cand_win.channels) * 12.0, len(cand_win.channels))
+                    if score > best_band_score:
+                        best_band_score = score
+                        best_band_win = cand_win
+                chosen_win = best_band_win
+
+        if chosen_win is not None:
+            claimed_ids = {c["id"] for c in chosen_win.channels}
+            unpinned_pool = [c for c in unpinned_pool if c["id"] not in claimed_ids]
+            plan_by_id[did] = TunerPlan(
+                device=d,
+                mode="parked",
+                usable_bw_hz=usable_bw,
+                windows=[chosen_win],
+            )
+        else:
+            plan_by_id[did] = TunerPlan(
+                device=d,
+                mode="idle",
+                usable_bw_hz=usable_bw,
+                windows=[],
+            )
+
+    # Pass 2: Standard 'multichannel' & 'window_scan' tuners handle everything remaining
+    remaining_for_standard = pinned_for_standard + unpinned_pool + spilled_pinned
+    std_plans, unassigned = _build_standard_tuner_plans(
+        standard_devices, remaining_for_standard, usable_map
+    )
+    for p in std_plans:
+        plan_by_id[p.device["id"]] = p
+
+    # Preserve original active_devices order
+    ordered_plans = [plan_by_id[d["id"]] for d in active_devices if d["id"] in plan_by_id]
+    return ordered_plans, unassigned

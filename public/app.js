@@ -1190,7 +1190,7 @@ function renderTunerDeck() {
             <label>
               Role
               <select class="dev-role">
-                ${['multichannel', 'window_scan', 'discovery', 'standby']
+                ${['multichannel', 'multichannel-parked', 'window_scan', 'discovery', 'standby']
           .map((r) => `<option value="${r}" ${d.role === r ? 'selected' : ''}>${r}</option>`)
           .join('')}
               </select>

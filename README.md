@@ -89,7 +89,7 @@ It combines a real-time **Python DSP & Embedded Whisper STT engine** with a **No
 
 ### 5. Tuner Deck
 - Live hardware cards showing driver, serial, active status (`running`, `stopped`, `busy`, `disconnected`), mode (`parked`, `window_scan`, `discovery`, `scheduled`), assigned frequency window, and overflow counters.
-- Configure **Label**, **Role** (`multichannel`, `window_scan`, `discovery`, `standby`), **Sample Rate**, **Gain**, **Hardware AGC**, **Antenna**, and per-tuner **Window Hop Dwell** (`150 ms – 5000 ms`, live zero-restart updates).
+- Configure **Label**, **Role** (`multichannel`, `multichannel-parked`, `window_scan`, `discovery`, `standby`), **Sample Rate**, **Gain**, **Hardware AGC**, **Antenna**, and per-tuner **Window Hop Dwell** (`150 ms – 5000 ms`, live zero-restart updates).
 
 ### 6. Channel Manager
 - Full live CRUD for channels (`freq_hz`, `label`, `group_name`, `modulation`, `bandwidth_hz`, `squelch_open_db`, `squelch_close_db`, `hangtime_ms`, `preferred_device_id`, `cw_filter`, `enabled`, `whisper_prompt`).

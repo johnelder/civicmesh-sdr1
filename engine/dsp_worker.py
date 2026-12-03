@@ -16,7 +16,9 @@ Features:
 
 import argparse
 import asyncio
+import fcntl
 import gc
+import glob
 import json
 import logging
 import math
@@ -1560,6 +1562,37 @@ def analyze_discovery_spectrum(
     return hits, med_nf, u_freqs, u_db
 
 
+def _usb_reset_by_serial(serial: str) -> bool:
+    """Issue Linux USBDEVFS_RESET ioctl on the specific USB device matching serial.
+    Revives wedged RTL2832U bulk-IN endpoints that otherwise return SOAPY_SDR_TIMEOUT (-1)
+    indefinitely until physically replugged."""
+    if not serial:
+        return False
+    USBDEVFS_RESET = 0x5514
+    for ser_path in glob.glob("/sys/bus/usb/devices/*/serial"):
+        try:
+            with open(ser_path, "r", encoding="utf-8", errors="ignore") as f:
+                if f.read().strip() != str(serial).strip():
+                    continue
+            dev_dir = os.path.dirname(ser_path)
+            with open(os.path.join(dev_dir, "busnum"), "r", encoding="utf-8") as bf:
+                bus = int(bf.read().strip())
+            with open(os.path.join(dev_dir, "devnum"), "r", encoding="utf-8") as df:
+                dev = int(df.read().strip())
+            dev_node = f"/dev/bus/usb/{bus:03d}/{dev:03d}"
+            fd = os.open(dev_node, os.O_WRONLY)
+            try:
+                fcntl.ioctl(fd, USBDEVFS_RESET, 0)
+            finally:
+                os.close(fd)
+            log.warning("Issued USBDEVFS_RESET on %s (serial=%s)", dev_node, serial)
+            time.sleep(1.2)
+            return True
+        except Exception as exc:
+            log.warning("USBDEVFS_RESET failed for serial=%s: %s", serial, exc)
+    return False
+
+
 def _open_soapy_device(device_cfg: Dict[str, Any]):
     """Shared safe SoapySDR opener used by both TunerThread and DiscoveryThread."""
     if SoapySDR is None:
@@ -1798,6 +1831,8 @@ class TunerThread(threading.Thread):
                 local_buf = np.empty(chunk_len, dtype=np.complex64)
                 ovf_code = getattr(SoapySDR, "SOAPY_SDR_OVERFLOW", -4)
                 to_code = getattr(SoapySDR, "SOAPY_SDR_TIMEOUT", -1)
+                last_rx_mono = time.monotonic()
+                last_ret = 0
                 while not self.stop_event.is_set():
                     if retune_req.is_set():
                         try:
@@ -1808,17 +1843,30 @@ class TunerThread(threading.Thread):
                             log.warning("Device %d retune error: %s", self.device_id, exc)
                         retune_req.clear()
                     sr_res = sdr.readStream(rx_stream, [local_buf], chunk_len, timeoutUs=500_000)
+                    last_ret = int(sr_res.ret)
                     if sr_res.ret > 0:
+                        last_rx_mono = time.monotonic()
                         try:
                             iq_queue.put_nowait(local_buf[: sr_res.ret].copy())
                         except queue.Full:
                             self.overflow_count += 1
-                    elif sr_res.ret == ovf_code:
-                        self.overflow_count += 1
-                    elif sr_res.ret == to_code:
-                        continue
                     else:
-                        time.sleep(0.02)
+                        if sr_res.ret == ovf_code:
+                            self.overflow_count += 1
+                        elif sr_res.ret != to_code:
+                            time.sleep(0.02)
+                        stall_sec = time.monotonic() - last_rx_mono
+                        if stall_sec >= 6.0:
+                            log.warning(
+                                "Device %d (%s) IQ stream stalled for %.1fs (last ret=%d); triggering auto-recovery",
+                                self.device_id,
+                                self.device_cfg["label"],
+                                stall_sec,
+                                last_ret,
+                            )
+                            self.last_error = f"IQ stream stalled ({last_ret}); recovering"
+                            self.stop_event.set()
+                            break
 
             reader_thread = threading.Thread(
                 target=_usb_reader, daemon=True, name=f"USBRead-{self.device_id}"
@@ -2655,17 +2703,47 @@ class DSPManager:
         except asyncio.QueueFull:
             pass
 
-    def discover_devices(self) -> List[Dict[str, Any]]:
-        """Enumerate SoapySDR hardware safely and sync with SQLite devices table."""
+    def discover_devices(self, release_active: bool = False) -> List[Dict[str, Any]]:
+        """Enumerate SoapySDR hardware safely in a bounded subprocess and sync with SQLite.
+        When release_active=True, temporarily stops active non-scheduled tuners first so
+        librtlsdr/sdrplay_api never deadlock or drop USB streams during enumeration."""
         seen_keys: List[str] = []
         if SoapySDR is None:
             log.error("SoapySDR not available: %s", _SOAPY_IMPORT_ERR)
             return self.db.get_devices()
 
+        if release_active:
+            with self.lock:
+                active_sched = bool(self.scheduled_recorders)
+                to_pause = list(self.tuners.values()) + list(self.discovery_threads.values())
+                self.tuners.clear()
+                self.discovery_threads.clear()
+            if active_sched:
+                log.warning("Skipping live USB re-enumeration while a scheduled recording is active")
+                return self.db.get_devices()
+            for t in to_pause:
+                t.stop()
+            for t in to_pause:
+                t.join(timeout=4.0)
+
+        enum_script = (
+            "import json, SoapySDR; "
+            "print(json.dumps([dict(r) for r in SoapySDR.Device.enumerate()]))"
+        )
         try:
-            found = SoapySDR.Device.enumerate()
+            proc = subprocess.run(
+                [sys.executable, "-c", enum_script],
+                capture_output=True,
+                text=True,
+                timeout=12,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(proc.stderr.strip() or f"exit code {proc.returncode}")
+            json_line = next((ln for ln in reversed(proc.stdout.splitlines()) if ln.strip().startswith("[")), "[]")
+            found = json.loads(json_line)
         except Exception as exc:
-            log.error("SoapySDR.Device.enumerate() failed: %s", exc)
+            log.error("SoapySDR.Device.enumerate() failed/timed out: %s", exc)
             return self.db.get_devices()
 
         for raw in found:
@@ -3112,7 +3190,7 @@ class DSPManager:
         cmd = msg.get("cmd") or msg.get("type")
         log.info("Received control command: %s", cmd)
         if cmd == "discover_devices":
-            devices = await asyncio.to_thread(self.discover_devices)
+            devices = await asyncio.to_thread(self.discover_devices, True)
             self.push_ws_event({"type": "devices_discovered", "devices": devices})
             plan = await asyncio.to_thread(self.reload_plan)
             self.push_ws_event({"type": "plan_updated", "plan": plan})
@@ -3178,10 +3256,27 @@ class DSPManager:
                             except Exception as exc:
                                 log.error("Error handling WS message: %s", exc)
 
+                    async def watchdog():
+                        while self.running:
+                            await asyncio.sleep(6.0)
+                            stalled_devs = []
+                            with self.lock:
+                                for did, t in self.tuners.items():
+                                    if not t.is_alive() and t.last_error and "stalled" in t.last_error.lower():
+                                        stalled_devs.append((did, t.device_cfg.get("driver"), t.device_cfg.get("serial")))
+                            if stalled_devs:
+                                log.warning("Auto-recovering stalled tuner(s): %s", [x[0] for x in stalled_devs])
+                                for did, drv, ser in stalled_devs:
+                                    if (drv or "").lower() == "rtlsdr" and ser:
+                                        await asyncio.to_thread(_usb_reset_by_serial, str(ser))
+                                plan = await asyncio.to_thread(self.reload_plan)
+                                self.push_ws_event({"type": "plan_updated", "plan": plan})
+
                     send_task = asyncio.create_task(sender())
                     recv_task = asyncio.create_task(receiver())
+                    wd_task = asyncio.create_task(watchdog())
                     done, pending = await asyncio.wait(
-                        {send_task, recv_task}, return_when=asyncio.FIRST_COMPLETED
+                        {send_task, recv_task, wd_task}, return_when=asyncio.FIRST_COMPLETED
                     )
                     for p in pending:
                         p.cancel()

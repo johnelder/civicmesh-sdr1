@@ -68,6 +68,61 @@ def test_planner():
     assert p_by_id3[3].mode == "parked" and len(p_by_id3[3].windows[0].channels) >= 1
     print(f"  [PASS] Second RTL offloads outlier window ({[c['label'] for c in p_by_id3[3].windows[0].channels]})")
 
+    # Test multichannel-parked: standalone locks densest window, never window_scan
+    dev_parked_only = [
+        {"id": 1, "driver": "rtlsdr", "serial": "00000001", "label": "RTL-VHF", "enabled": 1, "role": "multichannel-parked", "sample_rate": 2_048_000, "device_settings": {}},
+    ]
+    vhf_spread = [
+        {"id": 10, "freq_hz": 151_190_000, "label": "ODF", "enabled": 1, "modulation": "nfm", "bandwidth_hz": 12500},
+        {"id": 11, "freq_hz": 154_687_500, "label": "OSP1", "enabled": 1, "modulation": "nfm", "bandwidth_hz": 12500},
+        {"id": 12, "freq_hz": 154_920_000, "label": "OSP2", "enabled": 1, "modulation": "nfm", "bandwidth_hz": 12500},
+        {"id": 13, "freq_hz": 155_475_000, "label": "OSP3", "enabled": 1, "modulation": "nfm", "bandwidth_hz": 12500},
+        {"id": 14, "freq_hz": 156_225_000, "label": "OSP4", "enabled": 1, "modulation": "nfm", "bandwidth_hz": 12500},
+        {"id": 15, "freq_hz": 158_250_000, "label": "Sheridan", "enabled": 1, "modulation": "nfm", "bandwidth_hz": 12500},
+    ]
+    plans_po, un_po = build_tuner_plans(dev_parked_only, vhf_spread)
+    assert plans_po[0].mode == "parked" and len(plans_po[0].windows) == 1, plans_po[0].to_dict()
+    assert len(plans_po[0].windows[0].channels) == 4, plans_po[0].to_dict()
+    assert len(un_po) == 2, f"Expected 2 overflow unassigned, got {un_po}"
+    print("  [PASS] multichannel-parked standalone locks densest 4-ch window (2 overflow unassigned)")
+
+    # Test multichannel-parked + standard multichannel: overflow handed to Pass 2 cleanly
+    dev_parked_plus_std = dev_parked_only + [
+        {"id": 2, "driver": "rtlsdr", "serial": "00000002", "label": "RTL-VHF-2", "enabled": 1, "role": "multichannel", "sample_rate": 2_048_000, "device_settings": {}},
+    ]
+    plans_ps, un_ps = build_tuner_plans(dev_parked_plus_std, vhf_spread)
+    ps_by_id = {p.device["id"]: p for p in plans_ps}
+    assert ps_by_id[1].mode == "parked" and len(ps_by_id[1].windows) == 1 and len(ps_by_id[1].windows[0].channels) == 4
+    assert len(un_ps) == 0 and sum(len(w.channels) for w in ps_by_id[2].windows) == 2
+    print("  [PASS] multichannel-parked stays parked (4 ch) while multichannel tuner covers 2 overflow ch")
+
+    # Test pinned channel on multichannel-parked ALSO packs nearby unpinned channels for free!
+    vhf_pinned = [
+        {"id": 20, "freq_hz": 460_262_500, "label": "Fire_Pinned", "enabled": 1, "preferred_device_id": 1, "modulation": "nfm", "bandwidth_hz": 12500},
+        {"id": 21, "freq_hz": 460_525_000, "label": "Law_Nearby", "enabled": 1, "preferred_device_id": None, "modulation": "nfm", "bandwidth_hz": 12500},
+        {"id": 22, "freq_hz": 461_100_000, "label": "EMS_Nearby", "enabled": 1, "preferred_device_id": None, "modulation": "nfm", "bandwidth_hz": 12500},
+        {"id": 23, "freq_hz": 453_500_000, "label": "Far_UHF", "enabled": 1, "preferred_device_id": None, "modulation": "nfm", "bandwidth_hz": 12500},
+    ]
+    plans_pin, un_pin = build_tuner_plans(dev_parked_only, vhf_pinned)
+    got_ids = {c["id"] for c in plans_pin[0].windows[0].channels}
+    assert plans_pin[0].mode == "parked" and got_ids == {20, 21, 22}, f"Expected pinned + 2 nearby, got {got_ids}"
+    assert [c["id"] for c in un_pin] == [23], f"Expected Far_UHF unassigned, got {un_pin}"
+    print("  [PASS] Pinned multichannel-parked keeps pinned ch AND opportunistically packs nearby chs")
+
+    # Test greedy-trap sliding window optimality (2.048 MS/s -> ~1.65 MHz effective)
+    trap_chs = [
+        {"id": 30, "freq_hz": 154_000_000, "label": "A", "enabled": 1, "modulation": "nfm", "bandwidth_hz": 12500},
+        {"id": 31, "freq_hz": 155_300_000, "label": "B", "enabled": 1, "modulation": "nfm", "bandwidth_hz": 12500},
+        {"id": 32, "freq_hz": 155_400_000, "label": "C", "enabled": 1, "modulation": "nfm", "bandwidth_hz": 12500},
+        {"id": 33, "freq_hz": 155_500_000, "label": "D", "enabled": 1, "modulation": "nfm", "bandwidth_hz": 12500},
+        {"id": 34, "freq_hz": 155_600_000, "label": "E", "enabled": 1, "modulation": "nfm", "bandwidth_hz": 12500},
+        {"id": 35, "freq_hz": 156_500_000, "label": "F", "enabled": 1, "modulation": "nfm", "bandwidth_hz": 12500},
+    ]
+    plans_trap, un_trap = build_tuner_plans(dev_parked_only, trap_chs)
+    trap_ids = {c["id"] for c in plans_trap[0].windows[0].channels}
+    assert trap_ids == {31, 32, 33, 34, 35} and [c["id"] for c in un_trap] == [30], (trap_ids, un_trap)
+    print("  [PASS] Exact sliding window beats greedy left-to-right (5 ch vs 4 ch)")
+
 
 def synthesize_nfm(audio_baseband: np.ndarray, fs: float, offset_hz: float, max_dev_hz: float = 2500.0, amp: float = 0.08) -> np.ndarray:
     phase_mod = 2.0 * np.pi * max_dev_hz * np.cumsum(audio_baseband) / fs
