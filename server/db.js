@@ -120,6 +120,28 @@ CREATE TABLE IF NOT EXISTS scheduled_recordings (
 CREATE INDEX IF NOT EXISTS idx_sched_start ON scheduled_recordings(start_at ASC);
 CREATE INDEX IF NOT EXISTS idx_sched_status ON scheduled_recordings(status);
 
+CREATE TABLE IF NOT EXISTS ism_sensors (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sensor_key TEXT NOT NULL UNIQUE,
+    model TEXT NOT NULL,
+    sensor_id TEXT NOT NULL DEFAULT '',
+    channel TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT 'sensor',
+    freq_hz INTEGER NOT NULL DEFAULT 433920000,
+    protocol TEXT NOT NULL DEFAULT '',
+    modulation TEXT NOT NULL DEFAULT '',
+    hit_count INTEGER NOT NULL DEFAULT 1,
+    last_rssi_db REAL DEFAULT NULL,
+    last_snr_db REAL DEFAULT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ism_last_seen ON ism_sensors(last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ism_category ON ism_sensors(category);
+
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -189,6 +211,7 @@ const VALID_MODULATIONS = [
   'nfm', 'fm', 'wfm', 'am', 'usb', 'lsb', 'cw', 'pocsag', 'aprs', 'eas',
   'dmr', 'p25', 'nxdn', 'ysf', 'dstar', 'digital',
   'lora', 'meshtastic', 'meshcore', 'lorawan', 'cdp',
+  'ism',
 ];
 
 function normalizeModulation(v) {
@@ -358,7 +381,7 @@ class CivicMeshDB {
     }
     const label = String(data.label || '').trim() || `CH_${(freqHz / 1e6).toFixed(4)}`;
     const modulation = normalizeModulation(data.modulation);
-    const defaultBwMap = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000 };
+    const defaultBwMap = { wfm: 200000, ism: 250000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000 };
     const bandwidthHz = Math.max(2000, Math.min(500000, Math.round(Number(data.bandwidth_hz || defaultBwMap[modulation] || 12500))));
     const sqOpen = Number(data.squelch_open_db ?? 10.0);
     const sqClose = Number(data.squelch_close_db ?? 6.0);
@@ -859,6 +882,42 @@ class CivicMeshDB {
 
   deleteSchedule(id) {
     return this.db.prepare('DELETE FROM scheduled_recordings WHERE id = ?').run(id).changes > 0;
+  }
+
+  // ---- ISM / rtl_433 Sensors ----
+  listIsmSensors({ search = '', category = '', sort = 'last_seen', limit = 300 } = {}) {
+    const where = [];
+    const params = [];
+    if (category) {
+      where.push('category = ?');
+      params.push(String(category).toLowerCase());
+    }
+    if (search) {
+      where.push('(model LIKE ? OR sensor_id LIKE ? OR summary LIKE ? OR payload_json LIKE ?)');
+      const q = `%${search}%`;
+      params.push(q, q, q, q);
+    }
+    const orderMap = {
+      last_seen: 'last_seen_at DESC',
+      hits: 'hit_count DESC, last_seen_at DESC',
+      model: 'model ASC, sensor_id ASC',
+      freq: 'freq_hz ASC, model ASC',
+    };
+    const orderBy = orderMap[sort] || orderMap.last_seen;
+    const sql = `SELECT * FROM ism_sensors ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY ${orderBy} LIMIT ?`;
+    params.push(Math.max(1, Math.min(1000, Number(limit) || 300)));
+    return this.db.prepare(sql).all(...params).map((r) => ({
+      ...r,
+      payload: safeJsonParse(r.payload_json, {}),
+    }));
+  }
+
+  deleteIsmSensor(id) {
+    return this.db.prepare('DELETE FROM ism_sensors WHERE id = ?').run(id).changes > 0;
+  }
+
+  clearIsmSensors() {
+    return this.db.prepare('DELETE FROM ism_sensors').run().changes;
   }
 
   // ---- Settings ----

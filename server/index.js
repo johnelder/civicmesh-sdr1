@@ -157,6 +157,8 @@ wss.on('connection', (ws, req) => {
             if (changed > 0) broadcastUI({ type: 'discovery_updated' });
           }
           broadcastUI(msg);
+        } else if (msg.type === 'ism_sensor_reading') {
+          broadcastUI(msg);
         } else if (msg.type === 'discovery_site_info') {
           if (msg.site_info && msg.freq_hz) {
             if (latestDiscoveryListen.active && Math.abs(latestDiscoveryListen.freq_hz - Number(msg.freq_hz)) <= 12500) {
@@ -628,7 +630,7 @@ app.post('/api/discovery/browse', (req, res) => {
   }
   const vfoHz = body.vfo_hz != null ? Math.round(Number(body.vfo_hz)) : (latestDiscoveryBrowse.vfo_hz || centerHz);
   const modulation = String(body.modulation || latestDiscoveryBrowse.modulation || 'auto').toLowerCase().trim();
-  const browseBwMap = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+  const browseBwMap = { wfm: 200000, ism: 250000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
   const defaultBw = browseBwMap[modulation] || 12500;
   const bandwidthHz = Math.max(2000, Math.min(500000, Math.round(Number(body.bandwidth_hz || defaultBw))));
   const audioEnabled = body.audio_enabled !== undefined ? Boolean(body.audio_enabled) : Boolean(latestDiscoveryBrowse.audio_enabled);
@@ -693,7 +695,7 @@ app.post('/api/discovery/listen', (req, res) => {
     return res.status(400).json({ error: 'Invalid freq_hz' });
   }
   const modulation = String(body.modulation || 'nfm').toLowerCase().trim();
-  const listenBwMap = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+  const listenBwMap = { wfm: 200000, ism: 250000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
   const defaultBw = listenBwMap[modulation] || 12500;
   const bandwidthHz = Math.max(2000, Math.min(500000, Math.round(Number(body.bandwidth_hz || defaultBw))));
   const requestedDevId = body.device_id ? Number(body.device_id) : null;
@@ -772,7 +774,7 @@ app.post('/api/discovery/signals/:id/promote', (req, res) => {
     const rawMod = (body.modulation && body.modulation !== 'auto')
       ? body.modulation
       : (sig.detected_mode || settings.discovery_modulation || 'nfm');
-    const defaultBwMap = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, dmr: 12500, p25: 12500, ysf: 12500, digital: 12500, nxdn: 12500, dstar: 12500, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+    const defaultBwMap = { wfm: 200000, ism: 250000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, dmr: 12500, p25: 12500, ysf: 12500, digital: 12500, nxdn: 12500, dstar: 12500, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
     const defaultBw = defaultBwMap[String(rawMod).toLowerCase()] || sig.est_bandwidth_hz || 12500;
     const ctcssVal = body.ctcss_hz !== undefined && body.ctcss_hz !== '' && body.ctcss_hz !== null
       ? Number(body.ctcss_hz)
@@ -885,6 +887,30 @@ app.post('/api/discovery/stop/:deviceId', (req, res) => {
   sendToDSP({ cmd: 'reload_plan', device_id: id });
   broadcastUI({ type: 'devices_updated', devices: db.listDevices() });
   res.json({ ok: true, device: updated });
+});
+
+// ---- ISM / rtl_433 Sensors ----
+app.get('/api/ism/sensors', (req, res) => {
+  const sensors = db.listIsmSensors({
+    search: req.query.search || '',
+    category: req.query.category || '',
+    sort: req.query.sort || 'last_seen',
+    limit: req.query.limit || 300,
+  });
+  res.json({ sensors });
+});
+
+app.delete('/api/ism/sensors/:id', (req, res) => {
+  const ok = db.deleteIsmSensor(Number(req.params.id));
+  if (!ok) return res.status(404).json({ error: 'Sensor not found' });
+  broadcastUI({ type: 'ism_sensors_updated' });
+  res.json({ ok: true });
+});
+
+app.post('/api/ism/clear', (_req, res) => {
+  const deleted = db.clearIsmSensors();
+  broadcastUI({ type: 'ism_sensors_updated' });
+  res.json({ ok: true, deleted });
 });
 
 // ---- Scheduled Recordings ----

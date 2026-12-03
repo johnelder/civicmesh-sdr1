@@ -37,6 +37,7 @@ const state = {
   discUiMode: 'sweep',
   discoveredSignals: [],
   discoveredHiddenCount: 0,
+  ismSensors: [],
   schedules: [],
   localMaxHold: null,
   selectedTxIds: new Set(),
@@ -122,6 +123,8 @@ document.querySelectorAll('.tab').forEach((btn) => {
     document.getElementById(`tab-${btn.dataset.tab}`).classList.add('active');
     if (btn.dataset.tab === 'discovery') {
       requestAnimationFrame(drawDiscoverySpectrum);
+    } else if (btn.dataset.tab === 'ism') {
+      loadIsmSensors();
     }
   });
 });
@@ -2618,7 +2621,7 @@ function paintDiscOverlayLayers(cssW, binsU8, maxHoldU8, bounds, dbRange, cursor
     const src = isBrowsing ? browse : listen;
     vfoMuted = isBrowsing && !browse.audio_enabled;
     const m = String(src.detected_mode || src.active_modulation || src.modulation || 'nfm').toLowerCase();
-    const bwDefaults = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+    const bwDefaults = { wfm: 200000, ism: 250000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
     const bwHz = Number(bwDefaults[m] || src.bandwidth_hz || 12500);
     if (m === 'usb') {
       vfoLoHz = cursorHz;
@@ -3189,7 +3192,7 @@ function initDiscoverySpectrumInteractions() {
       : Math.round(freqHz / 100) * 100;
     const curSelMod = document.getElementById('disc-listen-mod')?.value || 'auto';
     const mod = (curSelMod !== 'auto' && targetHz >= 87500000 && targetHz <= 108500000 && (curSelMod === 'nfm' || curSelMod === 'fm')) ? 'wfm' : curSelMod;
-    const clickBwMap = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+    const clickBwMap = { wfm: 200000, ism: 250000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
     const bw = clickBwMap[mod] || 12500;
     if (state.discoveryBrowse.active) {
       discAudio.ensure();
@@ -3419,7 +3422,7 @@ async function enterDiscoveryBrowse(opts = {}) {
   const centerHz = opts.center_hz != null ? Math.round(Number(opts.center_hz)) : getDefaultBrowseCenterHz();
   const vfoHz = opts.vfo_hz != null ? Math.round(Number(opts.vfo_hz)) : centerHz;
   const mod = opts.modulation || document.getElementById('disc-listen-mod')?.value || 'auto';
-  const enterBwMap = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+  const enterBwMap = { wfm: 200000, ism: 250000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
   const bw = opts.bandwidth_hz || enterBwMap[mod] || 12500;
   const audioEnabled = opts.audio_enabled !== undefined ? Boolean(opts.audio_enabled) : false;
 
@@ -3465,7 +3468,7 @@ async function updateDiscoveryBrowse(patch = {}) {
   const nextCenter = patch.center_hz != null ? Math.round(Number(patch.center_hz)) : Number(db.center_hz);
   const nextVfo = patch.vfo_hz != null ? Math.round(Number(patch.vfo_hz)) : Number(db.vfo_hz || nextCenter);
   const nextMod = patch.modulation != null ? String(patch.modulation) : (db.modulation || 'auto');
-  const updBwMap = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+  const updBwMap = { wfm: 200000, ism: 250000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
   const defaultBw = updBwMap[nextMod] || 12500;
   const nextBw = patch.bandwidth_hz != null ? Number(patch.bandwidth_hz) : (patch.modulation ? defaultBw : Number(db.bandwidth_hz || defaultBw));
   const nextAudio = patch.audio_enabled !== undefined ? Boolean(patch.audio_enabled) : Boolean(db.audio_enabled);
@@ -3843,7 +3846,7 @@ tbody.querySelectorAll('tr[data-sig-id]').forEach((row) => {
         document.getElementById('disc-mod').value ||
         'nfm';
       const detectedPl = (isActivelyListening && state.discoveryListen.detected_ctcss_hz) || sig.detected_ctcss_hz || null;
-      const bwMap = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, dmr: 12500, p25: 12500, ysf: 12500, digital: 12500, nxdn: 12500, dstar: 12500, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+      const bwMap = { wfm: 200000, ism: 250000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, dmr: 12500, p25: 12500, ysf: 12500, digital: 12500, nxdn: 12500, dstar: 12500, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
       const bwHz = bwMap[detectedMod] || sig.est_bandwidth_hz || 12500;
       const plHint = detectedPl ? ` · PL ${Number(detectedPl).toFixed(1)} Hz` : '';
       const defaultLabel = `Disc_${(sig.freq_hz / 1e6).toFixed(4)}`;
@@ -4159,6 +4162,7 @@ document.getElementById('ch-mod').addEventListener('change', (e) => {
     pocsag: 12500, aprs: 12500, eas: 25000,
     dmr: 12500, p25: 12500, nxdn: 12500, ysf: 12500, dstar: 12500, digital: 12500,
     lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000,
+    ism: 250000,
   };
   const bw = defaults[e.target.value];
   if (bw) document.getElementById('ch-bw').value = String(bw);
@@ -4725,7 +4729,7 @@ document.getElementById('disc-sort').addEventListener('change', loadDiscoveredSi
 
 document.getElementById('disc-listen-mod').addEventListener('change', async (e) => {
   const newMod = e.target.value;
-  const selBwMap = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+  const selBwMap = { wfm: 200000, ism: 250000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
   const bw = selBwMap[newMod] || 12500;
   if (state.discoveryBrowse.active) {
     await updateDiscoveryBrowse({ modulation: newMod, bandwidth_hz: bw });
@@ -4752,7 +4756,7 @@ document.getElementById('btn-disc-listen-promote').addEventListener('click', asy
   const sig = state.discoveredSignals.find((x) => Math.abs(Number(x.freq_hz) - freqHz) <= 2000);
   const chosenMod = dl.detected_mode || (dl.modulation && dl.modulation !== 'auto' ? dl.modulation : null) || (sig && sig.detected_mode) || 'nfm';
   const chosenPl = dl.detected_ctcss_hz || (sig && sig.detected_ctcss_hz) || null;
-  const bwMap = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, dmr: 12500, p25: 12500, ysf: 12500, digital: 12500, nxdn: 12500, dstar: 12500, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+  const bwMap = { wfm: 200000, ism: 250000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, dmr: 12500, p25: 12500, ysf: 12500, digital: 12500, nxdn: 12500, dstar: 12500, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
   const chosenBw = bwMap[chosenMod] || dl.bandwidth_hz || 12500;
   const plHint = chosenPl ? ` · PL ${Number(chosenPl).toFixed(1)} Hz` : '';
   const defaultLabel = `${isBrowse ? 'Browse' : 'Disc'}_${(freqHz / 1e6).toFixed(4)}`;
@@ -4832,6 +4836,172 @@ document.querySelectorAll('#sig-view-toggle .seg-btn').forEach((btn) => {
   });
 });
 syncSigViewToggle();
+
+// ---- ISM / rtl_433 Sensors Tab ----
+function ismCatBadgeClass(cat) {
+  switch (String(cat || '').toLowerCase()) {
+    case 'weather': return 'badge-blue';
+    case 'tpms': return 'badge-amber';
+    case 'utility': return 'badge-green';
+    case 'security': return 'badge-red';
+    case 'remote': return 'badge-muted';
+    default: return 'badge-blue';
+  }
+}
+
+function buildIsmMetrics(p) {
+  if (!p || typeof p !== 'object') return [];
+  const out = [];
+  if (p.temperature_C != null) {
+    const tc = Number(p.temperature_C);
+    const tf = tc * 9 / 5 + 32;
+    out.push(['Temp', `${tf.toFixed(1)}°F`, `${tc.toFixed(1)}°C`]);
+  } else if (p.temperature_F != null) {
+    const tf = Number(p.temperature_F);
+    out.push(['Temp', `${tf.toFixed(1)}°F`]);
+  }
+  if (p.humidity != null) out.push(['Humidity', `${p.humidity}%`]);
+  if (p.pressure_PSI != null) out.push(['Pressure', `${Number(p.pressure_PSI).toFixed(1)} PSI`]);
+  else if (p.pressure_kPa != null) out.push(['Pressure', `${(Number(p.pressure_kPa) * 0.145038).toFixed(1)} PSI`]);
+  else if (p.pressure_hPa != null) out.push(['Pressure', `${Number(p.pressure_hPa).toFixed(1)} hPa`]);
+  if (p.wind_avg_km_h != null) out.push(['Wind', `${Number(p.wind_avg_km_h).toFixed(1)} km/h`]);
+  if (p.rain_mm != null) out.push(['Rain', `${Number(p.rain_mm).toFixed(1)} mm`]);
+  if (p.consumption != null) out.push(['Usage', String(p.consumption)]);
+  else if (p.consumption_data != null) out.push(['Usage', String(p.consumption_data)]);
+  if (p.state != null && p.state !== '') out.push(['State', String(p.state)]);
+  if (p.contact_open != null) out.push(['Contact', p.contact_open ? 'OPEN' : 'CLOSED']);
+  if (p.reed_open != null) out.push(['Reed', p.reed_open ? 'OPEN' : 'CLOSED']);
+  if (p.motion != null) out.push(['Motion', p.motion ? 'ACTIVE' : 'Clear']);
+  if (p.button != null) out.push(['Button', String(p.button)]);
+  if (p.battery_ok != null) out.push(['Battery', Number(p.battery_ok) ? 'OK' : 'LOW']);
+  return out;
+}
+
+function renderIsmSensors(flashId = null) {
+  const grid = document.getElementById('ism-sensor-grid');
+  const countBadge = document.getElementById('ism-count-badge');
+  const tabBadge = document.getElementById('tab-ism-badge');
+  const list = state.ismSensors || [];
+  if (countBadge) countBadge.textContent = `${list.length} Sensor${list.length === 1 ? '' : 's'}`;
+  if (tabBadge) {
+    tabBadge.textContent = String(list.length);
+    tabBadge.classList.toggle('hidden', list.length === 0);
+  }
+  if (!grid) return;
+  if (!list.length) {
+    grid.innerHTML = '<div class="empty-state">No ISM sensors decoded yet. Click a 1-Click ISM channel button above or tune 433.92 / 315 / 345 / 915 MHz in Live Spectrum Browse with Decoder set to ISM / rtl_433.</div>';
+    return;
+  }
+
+  grid.innerHTML = list.map((s) => {
+    const p = s.payload || {};
+    const metrics = buildIsmMetrics(p);
+    const metricHtml = metrics.length
+      ? `<div class="ism-metrics">${metrics.map(([k, v, tip]) => `<div class="ism-metric-pill" title="${esc(tip || v)}"><span class="ism-metric-k">${esc(k)}</span><span class="ism-metric-v">${esc(v)}</span></div>`).join('')}</div>`
+      : `<div class="small mono muted">${esc(s.summary || 'Decoded packet')}</div>`;
+    const rssiStr = s.last_rssi_db != null ? `RSSI ${Number(s.last_rssi_db).toFixed(1)} dB` : '';
+    const snrStr = s.last_snr_db != null ? `SNR ${Number(s.last_snr_db).toFixed(1)} dB` : '';
+    const sigMeta = [rssiStr, snrStr, s.modulation || '', s.protocol ? `P#${s.protocol}` : ''].filter(Boolean).join(' · ');
+    const freshCls = flashId && Number(s.id) === Number(flashId) ? ' ism-fresh' : '';
+    return `
+      <div class="ism-card${freshCls}" data-ism-id="${s.id}">
+        <div class="ism-card-hdr">
+          <div>
+            <div class="ism-card-title">${esc(s.model)}${s.sensor_id ? ` <span class="mono muted small">#${esc(s.sensor_id)}</span>` : ''}${s.channel ? ` <span class="badge badge-muted">Ch ${esc(s.channel)}</span>` : ''}</div>
+            <div class="small mono muted">${fmtMHz(s.freq_hz)}${sigMeta ? ` · ${esc(sigMeta)}` : ''}</div>
+          </div>
+          <span class="badge ${ismCatBadgeClass(s.category)}">${esc(String(s.category || 'sensor').toUpperCase())}</span>
+        </div>
+        ${metricHtml}
+        <details class="ism-raw-details">
+          <summary>Raw rtl_433 JSON</summary>
+          <pre class="ism-raw-pre mono">${esc(JSON.stringify(p, null, 2))}</pre>
+        </details>
+        <div class="ism-card-foot">
+          <span class="mono">${s.hit_count} pkt${s.hit_count === 1 ? '' : 's'} · ${esc(fmtTime(s.last_seen_at))}</span>
+          <button type="button" class="btn btn-danger btn-sm btn-ism-del">Delete</button>
+        </div>
+      </div>`;
+  }).join('');
+
+  grid.querySelectorAll('.ism-card').forEach((card) => {
+    const id = Number(card.dataset.ismId);
+    card.querySelector('.btn-ism-del')?.addEventListener('click', async () => {
+      try {
+        await api(`/api/ism/sensors/${id}`, { method: 'DELETE' });
+        await loadIsmSensors();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+  });
+}
+
+async function loadIsmSensors() {
+  try {
+    const search = document.getElementById('ism-search')?.value.trim() || '';
+    const category = document.getElementById('ism-filter-cat')?.value || '';
+    const sort = document.getElementById('ism-sort')?.value || 'last_seen';
+    const params = new URLSearchParams({ search, category, sort, limit: '300' });
+    const data = await api(`/api/ism/sensors?${params.toString()}`);
+    state.ismSensors = data.sensors || [];
+    renderIsmSensors();
+  } catch {
+    // ignore
+  }
+}
+
+let ismSearchTimer = null;
+document.getElementById('ism-search')?.addEventListener('input', () => {
+  clearTimeout(ismSearchTimer);
+  ismSearchTimer = setTimeout(loadIsmSensors, 200);
+});
+document.getElementById('ism-filter-cat')?.addEventListener('change', loadIsmSensors);
+document.getElementById('ism-sort')?.addEventListener('change', loadIsmSensors);
+document.getElementById('btn-ism-clear')?.addEventListener('click', async () => {
+  if (!confirm('Clear all decoded ISM sensors?')) return;
+  try {
+    await api('/api/ism/clear', { method: 'POST' });
+    toast('Cleared ISM sensor table');
+    await loadIsmSensors();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+document.getElementById('btn-ism-export')?.addEventListener('click', () => {
+  const blob = new Blob([JSON.stringify(state.ismSensors || [], null, 2)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `civicmesh-ism-sensors-${new Date().toISOString().slice(0, 10)}.json`;
+  a.click();
+});
+document.querySelectorAll('.ism-quick-add-btn').forEach((btn) => {
+  btn.addEventListener('click', async () => {
+    const freqHz = Number(btn.dataset.freq);
+    const label = btn.dataset.label || `ISM_${(freqHz / 1e6).toFixed(2)}`;
+    try {
+      await api('/api/channels', {
+        method: 'POST',
+        body: JSON.stringify({
+          freq_hz: freqHz,
+          label,
+          group_name: 'ISM Sensors',
+          modulation: 'ism',
+          bandwidth_hz: 250000,
+          squelch_open_db: 10.0,
+          squelch_close_db: 6.0,
+          hangtime_ms: 1000,
+          enabled: 1,
+          cw_filter: 0,
+        }),
+      });
+      toast(`Added ${label} (${(freqHz / 1e6).toFixed(2)} MHz) — rtl_433 streaming live!`);
+      await loadChannels();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+});
 
 // ---- Recording Scheduler Form & Live Local Clock ----
 function updateLocalClock() {
@@ -5042,6 +5212,17 @@ function connectWS() {
           };
           renderDiscoveryListenBar();
         }
+      } else if (msg.type === 'ism_sensor_reading') {
+        if (msg.sensor) {
+          const s = msg.sensor;
+          const idx = state.ismSensors.findIndex((x) => x.id === s.id || x.sensor_key === s.sensor_key);
+          if (idx >= 0) state.ismSensors[idx] = s;
+          else state.ismSensors.unshift(s);
+          state.ismSensors.sort((a, b) => String(b.last_seen_at || '').localeCompare(String(a.last_seen_at || '')));
+          renderIsmSensors(s.id);
+        }
+      } else if (msg.type === 'ism_sensors_updated') {
+        loadIsmSensors();
       } else if (msg.type === 'discovery_site_info') {
         if (msg.site_info && msg.freq_hz) {
           if (state.discoveryBrowse.active && Math.abs(Number(state.discoveryBrowse.vfo_hz || 0) - Number(msg.freq_hz)) <= 12500) {
@@ -5136,6 +5317,6 @@ function connectWS() {
 // ---- Boot ----
 initDiscoverySpectrumInteractions();
 (async function init() {
-  await Promise.all([loadDevices(), loadChannels(), loadTranscriptions(), loadSettings(), loadDiscoveredSignals(), loadSchedules()]);
+  await Promise.all([loadDevices(), loadChannels(), loadTranscriptions(), loadSettings(), loadDiscoveredSignals(), loadIsmSensors(), loadSchedules()]);
   connectWS();
 })();

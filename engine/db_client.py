@@ -551,6 +551,68 @@ class DBClient:
                 (site_j, det_mode, det_detail, freq_i),
             )
 
+    def upsert_ism_sensor(
+        self,
+        sensor_key: str,
+        model: str,
+        sensor_id: str,
+        channel: str,
+        category: str,
+        freq_hz: int,
+        protocol: str,
+        modulation: str,
+        rssi_db: Optional[float],
+        snr_db: Optional[float],
+        summary: str,
+        payload_json: str,
+    ) -> Dict[str, Any]:
+        now = utc_now_iso()
+        with self.connection() as conn:
+            existing = conn.execute(
+                "SELECT * FROM ism_sensors WHERE sensor_key = ?", (sensor_key,)
+            ).fetchone()
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE ism_sensors
+                    SET hit_count = hit_count + 1,
+                        channel = COALESCE(NULLIF(?, ''), channel),
+                        category = ?,
+                        freq_hz = ?,
+                        protocol = COALESCE(NULLIF(?, ''), protocol),
+                        modulation = COALESCE(NULLIF(?, ''), modulation),
+                        last_rssi_db = COALESCE(?, last_rssi_db),
+                        last_snr_db = COALESCE(?, last_snr_db),
+                        summary = ?,
+                        payload_json = ?,
+                        last_seen_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        channel, category, int(freq_hz), protocol, modulation,
+                        rssi_db, snr_db, summary[:240], payload_json[:8000], now,
+                        existing["id"],
+                    ),
+                )
+                row = conn.execute("SELECT * FROM ism_sensors WHERE id = ?", (existing["id"],)).fetchone()
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO ism_sensors (
+                        sensor_key, model, sensor_id, channel, category, freq_hz,
+                        protocol, modulation, hit_count, last_rssi_db, last_snr_db,
+                        summary, payload_json, first_seen_at, last_seen_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        sensor_key, model[:120], sensor_id[:64], channel[:32], category[:32],
+                        int(freq_hz), protocol[:32], modulation[:32], rssi_db, snr_db,
+                        summary[:240], payload_json[:8000], now, now,
+                    ),
+                )
+                row = conn.execute("SELECT * FROM ism_sensors WHERE sensor_key = ?", (sensor_key,)).fetchone()
+            return dict(row)
+
     def get_ignored_discovery_freqs(self) -> List[int]:
         with self.connection() as conn:
             rows = conn.execute(

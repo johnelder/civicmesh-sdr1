@@ -37,6 +37,8 @@
     <button class="tab" data-tab="channels">Channel Manager</button>
     <button class="tab" data-tab="discovery">Signal Discovery <span class="badge badge-blue hidden"
         id="tab-disc-badge">LIVE</span></button>
+    <button class="tab" data-tab="ism">ISM / Sensors <span class="badge badge-green hidden"
+        id="tab-ism-badge">0</span></button>
     <button class="tab" data-tab="scheduler">Scheduler <span class="badge badge-green hidden"
         id="tab-sched-badge">REC</span></button>
     <button class="tab" data-tab="settings">Whisper &amp; DSP Settings</button>
@@ -245,6 +247,7 @@
               <option value="meshcore">MeshCore (LoRa 0x12 · Adverts / Flood / Direct)</option>
               <option value="cdp">ClusterDuck CDP (LoRa 0x12 · Duck Mesh)</option>
               <option value="lorawan">LoRaWAN (LoRa 0x34 · Up/Down/Join)</option>
+              <option value="ism">ISM / rtl_433 (320+ Weather/TPMS/Utility/Security)</option>
             </select>
           </label>
           <label>
@@ -436,6 +439,7 @@
                 <option value="meshcore">MeshCore (LoRa 0x12)</option>
                 <option value="cdp">ClusterDuck CDP (LoRa 0x12)</option>
                 <option value="lorawan">LoRaWAN (LoRa 0x34)</option>
+                <option value="ism">ISM / rtl_433 (320+ Sensors)</option>
               </select>
             </label>
             <label>
@@ -500,11 +504,13 @@
         <div class="card-header wrap">
           <div>
             <h2 id="disc-card-title">Wideband Signal Discovery</h2>
-            <p class="muted small" id="disc-card-desc">Assign an SDR to sweep a band, detect unknown transmissions above noise floor, and
+            <p class="muted small" id="disc-card-desc">Assign an SDR to sweep a band, detect unknown transmissions above
+              noise floor, and
               promote hits directly to Channel Manager.</p>
           </div>
           <div class="feed-controls">
-            <div class="seg-toggle" id="disc-mode-toggle" title="Switch between automated wideband sweeping and live manual SDR spectrum browsing">
+            <div class="seg-toggle" id="disc-mode-toggle"
+              title="Switch between automated wideband sweeping and live manual SDR spectrum browsing">
               <button type="button" class="seg-btn active" data-mode="sweep">Wideband Sweep</button>
               <button type="button" class="seg-btn" data-mode="browse">Live Spectrum Browse</button>
             </div>
@@ -515,132 +521,163 @@
         </div>
 
         <div id="disc-sweep-panel">
-        <div class="preset-row" id="disc-presets">
-          <span class="muted small">Band Presets:</span>
-          <button type="button" class="preset-chip" data-start="150.0" data-end="174.0" data-step="12500"
-            data-mod="nfm">VHF Public Safety (150–174)</button>
-          <button type="button" class="preset-chip" data-start="450.0" data-end="470.0" data-step="12500"
-            data-mod="nfm">UHF Biz/Safety (450–470)</button>
-          <button type="button" class="preset-chip" data-start="118.0" data-end="137.0" data-step="25000"
-            data-mod="am">Airband AM (118–137)</button>
-          <button type="button" class="preset-chip" data-start="156.0" data-end="158.0" data-step="25000"
-            data-mod="nfm">VHF Marine (156–158)</button>
-          <button type="button" class="preset-chip" data-start="462.5" data-end="467.8" data-step="12500"
-            data-mod="nfm">GMRS / FRS (462.5–467.8)</button>
-          <button type="button" class="preset-chip" data-start="144.0" data-end="148.0" data-step="12500"
-            data-mod="nfm">2m Ham (144–148)</button>
-          <button type="button" class="preset-chip" data-start="420.0" data-end="450.0" data-step="12500"
-            data-mod="nfm">70cm Ham (420–450)</button>
-          <button type="button" class="preset-chip" data-start="88.0" data-end="108.0" data-step="100000"
-            data-mod="wfm">Broadcast FM (88–108)</button>
-          <button type="button" class="preset-chip" data-start="902.0" data-end="928.0" data-step="100000"
-            data-mod="lora">US 915 ISM / LoRa (902–928)</button>
-        </div>
-
-        <form id="disc-config-form" class="form-grid" style="margin-top:12px">
-          <label>
-            Start Frequency (MHz)
-            <input type="number" id="disc-start-mhz" step="" min="0" max="6000" required />
-          </label>
-          <label>
-            End Frequency (MHz)
-            <input type="number" id="disc-end-mhz" step="0.005" min="1" max="6000" required />
-          </label>
-          <label>
-            Channel Step / Grid Snap
-            <select id="disc-step-hz">
-              <option value="6250">6.25 kHz (Splinter)</option>
-              <option value="12500">12.5 kHz (NFM Standard)</option>
-              <option value="25000">25.0 kHz (VHF / Airband)</option>
-              <option value="100000">100 kHz (Broadcast FM)</option>
-              <option value="200000">200 kHz (US Broadcast FM)</option>
-              <option value="5000">5.0 kHz (Fine)</option>
-            </select>
-          </label>
-          <label>
-            Detection Threshold (SNR dB): <strong id="disc-thresh-val">11.0</strong>
-            <input type="range" id="disc-thresh-db" min="5" max="60" step="0.5" value="11.0" />
-          </label>
-          <label>
-            Dwell per Window (ms)
-            <input type="number" id="disc-dwell-ms" min="25" max="5000" step="5" value="45" />
-          </label>
-          <label>
-            Default Promote Modulation
-            <select id="disc-mod">
-              <option value="nfm">NFM</option>
-              <option value="fm">FM (25 kHz)</option>
-              <option value="wfm">WFM (Broadcast FM 200 kHz)</option>
-              <option value="am">AM</option>
-              <option value="usb">USB</option>
-              <option value="lsb">LSB</option>
-              <option value="cw">CW</option>
-              <option value="pocsag">POCSAG / FLEX</option>
-              <option value="aprs">APRS</option>
-              <option value="eas">EAS / SAME</option>
-              <option value="dmr">DMR</option>
-              <option value="p25">P25 Phase 1</option>
-              <option value="nxdn">NXDN</option>
-              <option value="ysf">YSF</option>
-              <option value="dstar">D-STAR</option>
-              <option value="digital">Digital Auto</option>
-              <option value="lora">LoRa CSS Auto</option>
-              <option value="meshtastic">Meshtastic (0x2B)</option>
-              <option value="meshcore">MeshCore (0x12)</option>
-              <option value="cdp">ClusterDuck CDP (0x12)</option>
-              <option value="lorawan">LoRaWAN (0x34)</option>
-            </select>
-          </label>
-          <label class="checkbox-field">
-            <input type="checkbox" id="disc-ignore-known" checked />
-            <span>Skip known configured channels</span>
-          </label>
-          <label class="checkbox-field">
-            <input type="checkbox" id="disc-rfi-gatekeeper" checked />
-            <span>Verify modulation &amp; reject RFI / birdies</span>
-          </label>
-          <div class="form-actions">
-            <button type="submit" class="btn btn-primary">Apply Sweep Settings</button>
+          <div class="preset-row" id="disc-presets">
+            <span class="muted small">Band Presets:</span>
+            <button type="button" class="preset-chip" data-start="150.0" data-end="174.0" data-step="12500"
+              data-mod="nfm">VHF Public Safety (150–174)</button>
+            <button type="button" class="preset-chip" data-start="450.0" data-end="470.0" data-step="12500"
+              data-mod="nfm">UHF Biz/Safety (450–470)</button>
+            <button type="button" class="preset-chip" data-start="118.0" data-end="137.0" data-step="25000"
+              data-mod="am">Airband AM (118–137)</button>
+            <button type="button" class="preset-chip" data-start="156.0" data-end="158.0" data-step="25000"
+              data-mod="nfm">VHF Marine (156–158)</button>
+            <button type="button" class="preset-chip" data-start="462.5" data-end="467.8" data-step="12500"
+              data-mod="nfm">GMRS / FRS (462.5–467.8)</button>
+            <button type="button" class="preset-chip" data-start="144.0" data-end="148.0" data-step="12500"
+              data-mod="nfm">2m Ham (144–148)</button>
+            <button type="button" class="preset-chip" data-start="420.0" data-end="450.0" data-step="12500"
+              data-mod="nfm">70cm Ham (420–450)</button>
+            <button type="button" class="preset-chip" data-start="88.0" data-end="108.0" data-step="100000"
+              data-mod="wfm">Broadcast FM (88–108)</button>
+            <button type="button" class="preset-chip" data-start="902.0" data-end="928.0" data-step="100000"
+              data-mod="lora">US 915 ISM / LoRa (902–928)</button>
+            <button type="button" class="preset-chip" data-start="433.0" data-end="435.0" data-step="25000"
+              data-mod="ism">433 MHz ISM Sensors (433–435)</button>
           </div>
-        </form>
+
+          <form id="disc-config-form" class="form-grid" style="margin-top:12px">
+            <label>
+              Start Frequency (MHz)
+              <input type="number" id="disc-start-mhz" step="" min="0" max="6000" required />
+            </label>
+            <label>
+              End Frequency (MHz)
+              <input type="number" id="disc-end-mhz" step="0.005" min="1" max="6000" required />
+            </label>
+            <label>
+              Channel Step / Grid Snap
+              <select id="disc-step-hz">
+                <option value="6250">6.25 kHz (Splinter)</option>
+                <option value="12500">12.5 kHz (NFM Standard)</option>
+                <option value="25000">25.0 kHz (VHF / Airband)</option>
+                <option value="100000">100 kHz (Broadcast FM)</option>
+                <option value="200000">200 kHz (US Broadcast FM)</option>
+                <option value="5000">5.0 kHz (Fine)</option>
+              </select>
+            </label>
+            <label>
+              Detection Threshold (SNR dB): <strong id="disc-thresh-val">11.0</strong>
+              <input type="range" id="disc-thresh-db" min="5" max="60" step="0.5" value="11.0" />
+            </label>
+            <label>
+              Dwell per Window (ms)
+              <input type="number" id="disc-dwell-ms" min="25" max="5000" step="5" value="45" />
+            </label>
+            <label>
+              Default Promote Modulation
+              <select id="disc-mod">
+                <option value="nfm">NFM</option>
+                <option value="fm">FM (25 kHz)</option>
+                <option value="wfm">WFM (Broadcast FM 200 kHz)</option>
+                <option value="am">AM</option>
+                <option value="usb">USB</option>
+                <option value="lsb">LSB</option>
+                <option value="cw">CW</option>
+                <option value="pocsag">POCSAG / FLEX</option>
+                <option value="aprs">APRS</option>
+                <option value="eas">EAS / SAME</option>
+                <option value="dmr">DMR</option>
+                <option value="p25">P25 Phase 1</option>
+                <option value="nxdn">NXDN</option>
+                <option value="ysf">YSF</option>
+                <option value="dstar">D-STAR</option>
+                <option value="digital">Digital Auto</option>
+                <option value="lora">LoRa CSS Auto</option>
+                <option value="meshtastic">Meshtastic (0x2B)</option>
+                <option value="meshcore">MeshCore (0x12)</option>
+                <option value="cdp">ClusterDuck CDP (0x12)</option>
+                <option value="lorawan">LoRaWAN (0x34)</option>
+                <option value="ism">ISM / rtl_433</option>
+              </select>
+            </label>
+            <label class="checkbox-field">
+              <input type="checkbox" id="disc-ignore-known" checked />
+              <span>Skip known configured channels</span>
+            </label>
+            <label class="checkbox-field">
+              <input type="checkbox" id="disc-rfi-gatekeeper" checked />
+              <span>Verify modulation &amp; reject RFI / birdies</span>
+            </label>
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary">Apply Sweep Settings</button>
+            </div>
+          </form>
         </div>
 
         <div id="disc-browse-panel" class="hidden">
           <div class="preset-row" id="browse-band-jumps">
             <span class="muted small">Quick Band Jump:</span>
-            <button type="button" class="preset-chip browse-jump-chip" data-center="100.3" data-mod="wfm">FM Broadcast (100.3)</button>
-            <button type="button" class="preset-chip browse-jump-chip" data-center="125.0" data-mod="am">Airband (125.0)</button>
-            <button type="button" class="preset-chip browse-jump-chip" data-center="146.0" data-mod="auto">2m Ham (146.0)</button>
-            <button type="button" class="preset-chip browse-jump-chip" data-center="155.0" data-mod="auto">VHF Safety (155.0)</button>
-            <button type="button" class="preset-chip browse-jump-chip" data-center="162.5" data-mod="nfm">NOAA WX (162.5)</button>
-            <button type="button" class="preset-chip browse-jump-chip" data-center="444.0" data-mod="auto">70cm Ham (444.0)</button>
-            <button type="button" class="preset-chip browse-jump-chip" data-center="453.5" data-mod="auto">UHF Safety (453.5)</button>
-            <button type="button" class="preset-chip browse-jump-chip" data-center="460.4" data-mod="auto">UHF Law/Fire (460.4)</button>
-            <button type="button" class="preset-chip browse-jump-chip" data-center="465.0" data-mod="auto">GMRS / FRS (465.0)</button>
-            <button type="button" class="preset-chip browse-jump-chip" data-center="906.875" data-mod="meshtastic">Meshtastic LF (906.875)</button>
-            <button type="button" class="preset-chip browse-jump-chip" data-center="910.525" data-mod="meshcore">MeshCore US (910.525)</button>
-            <button type="button" class="preset-chip browse-jump-chip" data-center="915.0" data-mod="lora">915 ISM / CDP (915.0)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="100.3" data-mod="wfm">FM Broadcast
+              (100.3)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="125.0" data-mod="am">Airband
+              (125.0)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="146.0" data-mod="auto">2m Ham
+              (146.0)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="155.0" data-mod="auto">VHF Safety
+              (155.0)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="162.5" data-mod="nfm">NOAA WX
+              (162.5)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="444.0" data-mod="auto">70cm Ham
+              (444.0)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="433.92" data-mod="ism">ISM
+              433.92</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="315.0" data-mod="ism">ISM/TPMS
+              315.0</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="345.0" data-mod="ism">Security
+              345.0</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="453.5" data-mod="auto">UHF Safety
+              (453.5)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="460.4" data-mod="auto">UHF Law/Fire
+              (460.4)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="465.0" data-mod="auto">GMRS / FRS
+              (465.0)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="906.875"
+              data-mod="meshtastic">Meshtastic LF (906.875)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="910.525"
+              data-mod="meshcore">MeshCore US (910.525)</button>
+            <button type="button" class="preset-chip browse-jump-chip" data-center="915.0" data-mod="lora">915 ISM / CDP
+              (915.0)</button>
           </div>
           <form id="browse-tune-form" class="browse-tuner-row">
-            <div class="browse-digit-tuner" id="browse-digit-tuner" title="Scroll wheel or click top/bottom of any digit to tune Center Frequency"></div>
+            <div class="browse-digit-tuner" id="browse-digit-tuner"
+              title="Scroll wheel or click top/bottom of any digit to tune Center Frequency"></div>
             <label class="disc-listen-inline">
               <span class="small muted">Center (MHz)</span>
-              <input type="number" id="browse-center-mhz" step="0.005" min="1" max="6000" placeholder="453.500" required />
+              <input type="number" id="browse-center-mhz" step="0.005" min="1" max="6000" placeholder="453.500"
+                required />
             </label>
             <button type="submit" class="btn btn-primary btn-sm">Tune</button>
             <div class="browse-pan-group" title="Pan center frequency by fixed frequency steps">
-              <button type="button" class="btn btn-secondary btn-sm browse-step-btn" data-step-hz="-1000000">−1M</button>
-              <button type="button" class="btn btn-secondary btn-sm browse-step-btn" data-step-hz="-100000">−100k</button>
-              <button type="button" class="btn btn-secondary btn-sm browse-step-btn" data-step-hz="100000">+100k</button>
+              <button type="button" class="btn btn-secondary btn-sm browse-step-btn"
+                data-step-hz="-1000000">−1M</button>
+              <button type="button" class="btn btn-secondary btn-sm browse-step-btn"
+                data-step-hz="-100000">−100k</button>
+              <button type="button" class="btn btn-secondary btn-sm browse-step-btn"
+                data-step-hz="100000">+100k</button>
               <button type="button" class="btn btn-secondary btn-sm browse-step-btn" data-step-hz="1000000">+1M</button>
             </div>
             <div class="browse-pan-group" title="Pan center frequency by percentage of live span">
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-browse-pan-ll" title="Pan left 50% of live span">≪ −50%</button>
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-browse-pan-l" title="Pan left 10% of live span">‹ −10%</button>
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-browse-pan-r" title="Pan right 10% of live span">› +10%</button>
-              <button type="button" class="btn btn-secondary btn-sm" id="btn-browse-pan-rr" title="Pan right 50% of live span">≫ +50%</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-browse-pan-ll"
+                title="Pan left 50% of live span">≪ −50%</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-browse-pan-l"
+                title="Pan left 10% of live span">‹ −10%</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-browse-pan-r"
+                title="Pan right 10% of live span">› +10%</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-browse-pan-rr"
+                title="Pan right 50% of live span">≫ +50%</button>
             </div>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-browse-center-vfo" title="Re-center SDR span on the current green VFO frequency">⌖ Center VFO</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-browse-center-vfo"
+              title="Re-center SDR span on the current green VFO frequency">⌖ Center VFO</button>
             <span class="mono small muted" id="browse-span-info">Live Span: —</span>
           </form>
         </div>
@@ -648,8 +685,8 @@
 
       <div class="card">
         <div class="card-header wrap">
-          <h2><span id="disc-spec-title">Live Sweep FFT, Histogram &amp; Waterfall</span> <span class="badge badge-muted"
-              id="disc-sweep-status">Idle</span></h2>
+          <h2><span id="disc-spec-title">Live Sweep FFT, Histogram &amp; Waterfall</span> <span
+              class="badge badge-muted" id="disc-sweep-status">Idle</span></h2>
           <div class="disc-spectrum-tools">
 
             <div class="disc-tool-group">
@@ -738,6 +775,7 @@
                 <option value="meshcore">MeshCore (LoRa 0x12)</option>
                 <option value="cdp">ClusterDuck CDP (LoRa 0x12)</option>
                 <option value="lorawan">LoRaWAN (LoRa 0x34)</option>
+                <option value="ism">ISM / rtl_433 (320+ Sensors + Pulse -A)</option>
               </select>
             </label>
             <label class="disc-listen-inline">
@@ -804,7 +842,64 @@
       </div>
     </section>
 
-    <!-- TAB 5: RECORDING SCHEDULER -->
+    <!-- TAB 5: ISM / RTL_433 SENSORS -->
+    <section class="tab-panel" id="tab-ism">
+      <div class="card">
+        <div class="card-header wrap">
+          <div>
+            <h2>ISM Band Telemetry &amp; Sensors <span class="badge badge-blue" id="ism-count-badge">0 Sensors</span>
+            </h2>
+            <p class="muted small">Live zero-contention <code>rtl_433</code> decoding across 320+ weather stations, TPMS
+              tire pressure sensors, utility meters, security contacts, and OOK/FSK telemetry piped directly from your
+              SoapySDR tuners.</p>
+          </div>
+          <div class="feed-controls">
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-ism-export">Export JSON</button>
+            <button type="button" class="btn btn-danger btn-sm" id="btn-ism-clear">Clear All</button>
+          </div>
+        </div>
+
+        <div class="preset-row" style="margin-bottom:12px">
+          <span class="muted small">1-Click Add Continuous ISM Channel:</span>
+          <button type="button" class="preset-chip ism-quick-add-btn" data-freq="433920000" data-label="ISM_433_92">＋
+            433.92 MHz (Weather/Sensors)</button>
+          <button type="button" class="preset-chip ism-quick-add-btn" data-freq="315000000" data-label="ISM_315_TPMS">＋
+            315.00 MHz (US TPMS/Fobs)</button>
+          <button type="button" class="preset-chip ism-quick-add-btn" data-freq="345000000"
+            data-label="ISM_345_Security">＋ 345.00 MHz (Honeywell/2GIG)</button>
+          <button type="button" class="preset-chip ism-quick-add-btn" data-freq="915000000"
+            data-label="ISM_915_Utility">＋ 915.00 MHz (Utility/Weather)</button>
+        </div>
+
+        <div class="feed-controls" style="margin-bottom:14px;flex-wrap:wrap">
+          <input type="search" id="ism-search" placeholder="Search model, ID, temperature, meter, hex..."
+            style="min-width:240px;flex:1" />
+          <select id="ism-filter-cat">
+            <option value="">All Categories</option>
+            <option value="weather">Weather</option>
+            <option value="tpms">TPMS</option>
+            <option value="utility">Utility Meters</option>
+            <option value="security">Security</option>
+            <option value="remote">Remotes / Fobs</option>
+            <option value="industrial">Industrial / Pulse</option>
+            <option value="sensor">Other Sensors</option>
+          </select>
+          <select id="ism-sort">
+            <option value="last_seen">Sort: Last Seen</option>
+            <option value="hits">Sort: Most Hits</option>
+            <option value="model">Sort: Model</option>
+            <option value="freq">Sort: Frequency</option>
+          </select>
+        </div>
+
+        <div class="ism-sensor-grid" id="ism-sensor-grid">
+          <div class="empty-state">No ISM sensors decoded yet. Click a 1-Click ISM channel button above or tune 433.92 /
+            315 / 345 / 915 MHz in Live Spectrum Browse with Decoder set to ISM / rtl_433.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 6: RECORDING SCHEDULER -->
     <section class="tab-panel" id="tab-scheduler">
       <div class="card">
         <div class="card-header wrap">

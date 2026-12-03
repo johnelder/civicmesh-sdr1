@@ -10,8 +10,8 @@ It combines a real-time **Python DSP & Embedded Whisper STT engine** with a **No
 
 | Layer | Process (`PM2`) | Responsibility |
 | --- | --- | --- |
-| **Control Plane & Web UI** | `civicmesh-web` (`node server/index.js`) | Express REST API, SQLite WAL database (`data/civicmesh.db`), WebSocket telemetry/command hub (`/ws`), static Web UI, and MP3 recording server |
-| **Multi-Tuner DSP Engine** | `civicmesh-dsp` (`engine/dsp_worker.py`) | SoapySDR device management, passband window planning, vectorized FFT channelization, analog/SSB/CW/digital-data (`multimon-ng`)/digital-voice (`dsd-fme`) demodulation, CTCSS tone squelch, adaptive squelch, signal discovery sweeps, scheduled recordings, and async `ffmpeg` MP3 encoding |
+| **Control Plane & Web UI** | `civicmesh-web` (`node server/index.js`) | Express REST API, SQLite WAL database (`data/civicmesh.db`), WebSocket telemetry/command & binary `CMSP` spectrum hub (`/ws`), static Web UI, and MP3 recording server |
+| **Multi-Tuner DSP Engine** | `civicmesh-dsp` (`engine/dsp_worker.py`) | SoapySDR device management, passband window planning, vectorized FFT channelization, analog/WFM/SSB/CW/digital-data (`multimon-ng`)/digital-voice & trunked site data (`dsd-fme`)/LoRa CSS (`lora_decoder.py`) demodulation, CTCSS tone squelch, adaptive squelch, wideband discovery sweeps, Live Spectrum Browse, scheduled recordings, and async `ffmpeg` MP3 encoding |
 | **Embedded Whisper STT** | `civicmesh-stt` (`engine/stt_worker.py`) | Isolated low-priority (`nice +10`) `faster-whisper` transcription worker with Silero VAD, system + per-channel prompt conditioning, and automatic queue cleanup |
 
 ### Directory Layout
@@ -31,21 +31,22 @@ It combines a real-time **Python DSP & Embedded Whisper STT engine** with a **No
 │   ├── requirements.txt      # numpy, scipy, websockets, soundfile, faster-whisper
 │   ├── db_client.py          # Shared SQLite WAL client for Python workers
 │   ├── planner.py            # Multi-tuner passband clustering & DC-spike avoidance
-│   ├── dsp_worker.py         # SoapySDR DSP, channelizer, discovery sweep, scheduler
+│   ├── lora_decoder.py       # Pure-SDR LoRa CSS PHY demodulator & Meshtastic/MeshCore/CDP/LoRaWAN classifier
+│   ├── dsp_worker.py         # SoapySDR DSP, channelizer, discovery sweep, live browse, scheduler
 │   ├── stt_worker.py         # Embedded faster-whisper + Silero VAD worker
 │   ├── test_dsp.py           # Planner, channelizer SINAD, CW rejection & CPU benchmark
 │   └── test_stt.py           # Embedded Whisper & Silero VAD verification test
 ├── public/
 │   ├── index.html            # Single-page Web UI
 │   ├── styles.css            # Responsive dark/tactical styling & smooth meters
-│   ├── app.js                # Live WebSocket client, canvas graphs, CRUD controls
+│   ├── app.js                # Live WebSocket client, WebGL2 waterfall/FFT/DPX, CRUD controls
 │   └── theme-switcher.js     # Multi-theme switcher (Base Ops, Mil Red, Amber, Phosphor, Daylight)
 ├── models/                   # Local faster-whisper CTranslate2 models (e.g., small.en)
 ├── data/
 │   ├── civicmesh.db          # SQLite database (WAL mode)
 │   ├── queue/                # Ephemeral 16 kHz mono WAVs awaiting transcription
 │   └── recordings/           # Saved MP3 clips (<Label>_<YYYYMMDD>_<HHMMSS>_<FreqHz>.mp3)
-└── logs/                     # Unified PM2 & worker logs
+└── logs/                     # Unified PM2, worker, and rotating dsd-fme decode logs (`dsd-fme.log`)
 ```
 
 ---
@@ -61,11 +62,12 @@ It combines a real-time **Python DSP & Embedded Whisper STT engine** with a **No
   - Automatically shifts window centers away from Zero-IF DC spikes (`±15 kHz`).
 - **High-Efficiency Vectorized FFT Channelizer**:
   - Decoupled USB IQ reader threads prevent `readStream` stalls during FFT computation.
-  - `scipy.fft` `complex64` 25%-overlap (75%-hop) channelizer (`K_out=32`, 9-tap zero-phase Kaiser FIR kernel) with exact conjugate frame phase continuity (`< 0.5 Hz` carrier error, zero frame-rate squeal).
+  - `scipy.fft` `complex64` 25%-overlap (75%-hop) channelizer with adaptive `K_out` (`32` for narrowband analog/data, `64` at `fs_ch ≥ 48 kHz` with 17-tap Kaiser FIR for crisp 4FSK/C4FM digital voice, `256` at `≥ 240 kHz` for Broadcast WFM, and `512` at `500 kHz` for LoRa CSS) with exact conjugate frame phase continuity (`< 0.5 Hz` carrier error, zero frame-rate squeal).
   - **Supported Modes & Decoders**:
-    - **Analog Voice**: **NFM** (12.5 kHz, 75 µs de-emphasis + 300–3400 Hz bandpass), **FM** (25 kHz NOAA/Marine), **AM** (Airband envelope + DC blocker), **USB / LSB** (6th-order Weaver SSB, >36–40 dB opposite-sideband rejection), plus 38-tone EIA **CTCSS / PL** detection & optional tone squelch.
-    - **Digital Voice (`dsd-fme` + `mbelib`)**: **DMR** (TDMA Slot 1/2), **P25 Phase 1**, **NXDN / IDAS** (auto-selects 4800/9600 bps), **YSF (Yaesu System Fusion)**, **D-STAR**, and **Digital Auto-Detect**. Captures raw 48 kHz DC-coupled FM discriminator output, decodes clear voice into playable MP3s, extracts Talkgroup / Source ID / Color Code / NAC / RAN / Callsign metadata, flags encrypted transmissions without wasting Whisper CPU, and automatically pipes decoded clear speech to `faster-whisper`.
+    - **Analog Voice**: **NFM** (12.5 kHz, 75 µs de-emphasis + 300–3400 Hz bandpass), **FM** (25 kHz NOAA/Marine), **WFM** (200 kHz Broadcast FM with 75 µs de-emphasis & 7 kHz full-fidelity audio), **AM** (Airband envelope + DC blocker), **USB / LSB** (6th-order Weaver SSB, >36–40 dB opposite-sideband rejection), plus 38-tone EIA **CTCSS / PL** detection & optional tone squelch.
+    - **Digital Voice & Trunked Site Data (`dsd-fme` + `mbelib`)**: **DMR** (Tier II/III, Cap+, Con+, Hytera XPT, TDMA Slot 1/2), **P25 Phase 1/2**, **NXDN48 / NXDN96 (Type-C & IDAS)**, **YSF (Yaesu System Fusion)**, **D-STAR**, **EDACS / ProVoice**, **dPMR**, and **Digital Auto-Detect**. Uses continuous native-rate capture + bandlimited polyphase 48 kHz resampling + median DC-offset centering, decodes clear voice into playable MP3s piped to `faster-whisper`, flags encrypted transmissions without wasting Whisper CPU, extracts trunked control-channel site telemetry (`WACN`, `Sys ID`, `Net ID`, `RFSS`, `Site ID`, `NAC`/`CC`/`RAN`, `Rest LSN`, `Station ID`, `RAS`, active `TGs`/`SRCs`, announced frequencies, and adjacent sites, with automatic `-F` RAS and `-ft` P25 trunking fallbacks), and writes stripped frame logs to `logs/dsd-fme.log`.
     - **Digital Data & Tone Decoders (`multimon-ng`)**: **POCSAG / FLEX** pagers, **APRS / AX.25** packet, **EAS / SAME** weather alerts, and **CW** (700 Hz BFO Morse decoder).
+    - **Pure-SDR LoRa CSS & Mesh Networks (`engine/lora_decoder.py`)**: Zero-GNU-Radio NumPy/SciPy LoRa Chirp Spread Spectrum demodulator (`SF7–SF12`, `62.5 / 125 / 250 / 500 kHz`, `CR 4/5–4/8`, joint CFO/timing recovery, Hamming FEC, whitening, CRC-16) that classifies and decodes **Meshtastic** (`0x2B` sync word + 16-byte routing header + built-in default `AQ==` AES-128-CTR & Protobuf text/NodeInfo/GPS decryption), **MeshCore** (`0x12` + route/payload headers, path hashes, cleartext Node Adverts), **ClusterDuck / CDP** (`0x12` + DUID/MUID/Topic/DuckType/cleartext payloads), and **LoRaWAN** (`0x34` + MHDR/JoinReq/DevAddr/FCnt/FPort) — logged directly into the Activity Feed and Live Decode bar.
 - **Zero-Clip 500 ms Pre-Trigger Buffer**: Continuously buffers decimated baseband IQ per channel in RAM and demodulates the pre-trigger window seamlessly when squelch opens—capturing the very first syllable with minimal idle CPU overhead.
 - **CW / Tone Detection & Auto-Decode**: Per-frame spectral tonality, flatness, and frequency-lock detector intercepts pure Morse/tone bursts before Whisper and attempts narrowband `multimon-ng` **MORSE_CW** and **DTMF** decoding instead of discarding them blindly.
 
@@ -98,11 +100,22 @@ It combines a real-time **Python DSP & Embedded Whisper STT engine** with a **No
 - **Bulk Edit Selected**: Check individual rows or Select All visible (filtered) channels to update squelch, bandwidth, hangtime, modulation, preferred tuner, CW filter, enabled state, group, or Whisper prompt in one atomic transaction.
 - **CSV Export & Import**: Full RFC-4180 CSV export (`civicmesh-channels.csv`) and import (file picker or paste) with selectable **Ignore existing** or **Overwrite (update) existing** conflict handling.
 
-### 7. Wideband Signal Discovery
-- Assign any SDR to `discovery` mode (excluded from normal channel monitoring so your other tuner stays on watch).
-- **1-Click Band Presets** (VHF Public Safety, UHF Biz/Safety, Airband AM, VHF Marine, GMRS/FRS, 2m/70cm Ham) plus custom Start/End MHz, Grid Step (`5 / 6.25 / 12.5 / 25 kHz`), Detection SNR Threshold, Dwell Time, and Skip-Known toggle.
-- **Live Stitched Spectrum & Max-Hold Canvas**: Real-time cyan sweep trace, amber max-hold peaks, dashed red detection threshold, and green active sweep cursor.
-- **Hits Management**: Sort/filter discovered frequencies, **Ignore / Lockout** persistent birdies or pagers, or **+ Add Channel** to promote a hit straight into live monitoring.
+### 7. Wideband Signal Discovery & Live Spectrum Browser
+- **Two Modes in One Workspace** (`Wideband Sweep` | `Live Spectrum Browse`): Assign any SDR to `discovery` mode while your other tuners stay on watch.
+- **High-Res 3-Layer Stacked Canvas & WebGL2 Waterfall**:
+  - Streams 2048-bin quantized binary `CMSP` (`Uint8Array`, `0.5 dB` resolution) WebSocket frames at ~14–18 Hz with zero JSON serialization overhead.
+  - **Layer 1**: Static dB/MHz grid (redrawn only on resize/zoom/pan). **Layer 2**: Incremental O(512) **DPX Persistence Histogram** + **WebGL2 R8 Texture Ring-Buffer Waterfall** (automatic 2D GPU shift-blit fallback). **Layer 3**: Live 1D FFT trace, Max-Hold, shaded VFO passband filter box, cursor, and hover readout, synchronized via `requestAnimationFrame` + dirty flags and an EMA/hysteresis-stabilized **Auto dB** Y-axis.
+- **Wideband Sweep Mode**:
+  - **Device-Bandwidth Hop Planner**: Sizes hops automatically from the SDR's usable passband (`80%` SDRplay, `78%` RTL-SDR) and parks with zero hopping (`PARKED · No Hopping`) whenever the configured span fits inside one window.
+  - **1-Click Band Presets** (VHF Public Safety, UHF Biz/Safety, Airband AM, VHF Marine, GMRS/FRS, 2m/70cm Ham, Broadcast FM 88–108, US 915 ISM / LoRa 902–928) plus custom Start/End MHz, Grid Step, Detection SNR Threshold, Dwell Time, Skip-Known, and **Grid Snap** toggle for off-grid tuning.
+  - **Two-Tier Modulation Gatekeeper & RFI Rejection**: Verifies candidate peaks during brief dwell checks, tags hits with their detected protocol / PL tone / digital site info, and routes unmodulated clock birdies & RFI spurs into a separate **Show Rejected Birdies / RFI** lockout list.
+- **Live Spectrum Browse Mode** (SDR++ / SDR# style):
+  - Parks on a single center frequency showing the SDR's full live usable bandwidth continuously with zero sweeping.
+  - Starts **muted** (zero demod CPU) with instant **zero-retune click-to-listen VFO** anywhere in the visible span, shaded **VFO Passband Filter Box** (symmetric for FM/AM/Digital/LoRa, upper/lower sideband for USB/LSB), and **Mute / Unmute** toggle.
+  - **Center Frequency Tuning & Panning**: Interactive **digit-by-digit frequency spinner** (scroll wheel or click top/bottom of any digit), direct MHz entry, Quick Band Jumps (FM, Airband, Ham, Public Safety, NOAA, GMRS, **Meshtastic LF 906.875**, **MeshCore US 910.525**, **915 ISM / ClusterDuck 915.0**), fixed-step (`−1M / −100k / +100k / +1M`) and span-percentage (`≪ −50% / ‹ −10% / › +10% / ≫ +50%`) pan buttons, **`⌖ Center VFO`**, smooth real-time **drag-to-pan** (including edge-push panning while zoomed), and keyboard shortcuts (`←/→`, `Shift+←/→`, `Alt+←/→`, `Shift+Scroll` VFO step).
+- **Live Monitor Auto Detect (Smart ID) & Digital Control Channel Site Card**:
+  - Real-time Web Audio monitoring with **Auto Detect (Smart ID)** across analog voice, CTCSS PL tones, digital voice/data, and LoRa/Mesh networks.
+  - Displays a live **Control Channel / Digital Site** telemetry panel when locked onto DMR/P25/NXDN/EDACS control channels (`WACN`, `Sys ID`, `Net ID`, `RFSS`, `Site`, `NAC`/`CC`/`RAN`, `Rest LSN`, `Station ID`, `RAS`, active `TGs`, `Neighbors`, and clickable announced channel frequency chips), and lets you **+ Add Channel** directly with detected mode, bandwidth, and PL tone pre-filled.
 
 ### 8. Recording Scheduler (Local Time)
 - Dedicated **Scheduler** tab using your browser's **local time** (with live local clock/timezone display, native `datetime-local` picker, and `+1m / +5m / +15m / +1h` quick offsets).
@@ -176,6 +189,7 @@ pm2 list
 pm2 logs civicmesh-dsp
 pm2 logs civicmesh-stt
 pm2 logs civicmesh-web
+tail -f /opt/civicmesh/logs/dsd-fme.log   # Live raw dsd-fme digital decode & site-data log
 pm2 restart ecosystem.config.js
 ```
 
@@ -236,7 +250,7 @@ npm run test:stt
 - **Devices**: `GET /api/devices`, `POST /api/devices/discover`, `PATCH /api/devices/:id`, `POST /api/devices/:id/start`, `POST /api/devices/:id/stop`
 - **Channels**: `GET /api/channels`, `POST /api/channels`, `PATCH /api/channels/:id`, `PATCH /api/channels/bulk`, `DELETE /api/channels/:id`, `GET /api/channels/export`, `POST /api/channels/import`, `POST /api/channels/:id/calibrate`, `POST /api/channels/calibrate-all`
 - **Transcriptions**: `GET /api/transcriptions`, `POST /api/transcriptions/:id/retranscribe`, `POST /api/transcriptions/bulk-delete`, `GET /api/transcriptions/export?format=csv|json`
-- **Signal Discovery**: `GET /api/discovery/signals`, `PATCH /api/discovery/signals/:id`, `POST /api/discovery/signals/:id/promote`, `POST /api/discovery/config`, `POST /api/discovery/start/:deviceId`, `POST /api/discovery/stop/:deviceId`, `POST /api/discovery/clear`
+- **Signal Discovery & Live Browse**: `GET /api/discovery/signals`, `PATCH /api/discovery/signals/:id`, `POST /api/discovery/signals/:id/promote`, `POST /api/discovery/config`, `POST /api/discovery/start/:deviceId`, `POST /api/discovery/stop/:deviceId`, `POST /api/discovery/listen`, `POST /api/discovery/listen/stop`, `POST /api/discovery/browse`, `POST /api/discovery/browse/stop`, `POST /api/discovery/clear`
 - **Scheduler**: `GET /api/schedules`, `POST /api/schedules`, `PATCH /api/schedules/:id`, `POST /api/schedules/:id/stop`, `DELETE /api/schedules/:id`
 - **Settings**: `GET /api/settings`, `PATCH /api/settings`
 - **WebSocket Hub**: `ws://<host>:3000/ws?role=ui|dsp|stt`

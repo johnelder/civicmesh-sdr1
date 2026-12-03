@@ -45,6 +45,7 @@ from scipy import fft as sp_fft
 from scipy import signal as sp_signal
 
 from lora_decoder import detect_lora_chirp_iq, decode_lora_iq_auto
+from rtl433_pipe import RTL433_BIN, Rtl433Pipe, classify_ism_category, summarize_ism_packet, probe_rtl433_iq
 
 try:
     import SoapySDR
@@ -80,7 +81,8 @@ DSD_FME_BIN = shutil.which("dsd-fme") or (
 )
 DIGITAL_TEXT_MODES = {"pocsag", "aprs", "eas", "cw"}
 LORA_MODES = {"lora", "meshtastic", "meshcore", "lorawan", "cdp"}
-FSK_DATA_MODES = {"pocsag", "aprs", "eas"} | LORA_MODES
+ISM_MODES = {"ism"}
+FSK_DATA_MODES = {"pocsag", "aprs", "eas"} | LORA_MODES | ISM_MODES
 DIGITAL_VOICE_MODES = {"dmr", "p25", "nxdn", "ysf", "dstar", "digital"}
 ANALOG_VOICE_MODES = {"nfm", "fm", "am", "usb", "lsb"}
 ANALOG_VOICE_FFMPEG_AF = (
@@ -91,6 +93,42 @@ ANALOG_VOICE_FFMPEG_AF = (
     "afade=t=in:ss=0:d=0.06"
 )
 DIGITAL_VOICE_FFMPEG_AF = "highpass=f=280,lowpass=f=3200,afade=t=in:ss=0:d=0.05"
+
+
+def _persist_ism_packet(
+    db: DBClient,
+    event_callback: Optional[Any],
+    pkt: Dict[str, Any],
+    freq_hz_fallback: int,
+) -> Optional[Dict[str, Any]]:
+    """Save an rtl_433 JSON packet into ism_sensors and broadcast over WebSocket."""
+    try:
+        sensor_key, sensor_id, ch, summary = summarize_ism_packet(pkt)
+        cat = classify_ism_category(pkt)
+        f_hz = int(round(float(pkt["freq"]) * 1e6)) if pkt.get("freq") else int(freq_hz_fallback)
+        rssi = float(pkt["rssi"]) if pkt.get("rssi") is not None else None
+        snr = float(pkt["snr"]) if pkt.get("snr") is not None else None
+        row = db.upsert_ism_sensor(
+            sensor_key=sensor_key,
+            model=str(pkt.get("model") or "Unknown"),
+            sensor_id=sensor_id,
+            channel=ch,
+            category=cat,
+            freq_hz=f_hz,
+            protocol=str(pkt.get("protocol") or ""),
+            modulation=str(pkt.get("mod") or ""),
+            rssi_db=rssi,
+            snr_db=snr,
+            summary=summary,
+            payload_json=json.dumps(pkt),
+        )
+        row["payload"] = pkt
+        if event_callback:
+            event_callback({"type": "ism_sensor_reading", "sensor": row})
+        return row
+    except Exception as exc:
+        log.debug("Failed persisting ISM packet: %s", exc)
+        return None
 
 
 def resolve_gate_policy(modulation: str) -> str:
@@ -1117,6 +1155,7 @@ class ChannelPipeline:
         device_id: Optional[int] = None,
         global_offset_db: float = 0.0,
         on_calibration_done=None,
+        on_ism_packet=None,
     ):
         self.channel = dict(channel)
         self.channel_id = int(channel["id"])
@@ -1219,6 +1258,14 @@ class ChannelPipeline:
         self.lora_iq_chunks: List[np.ndarray] = []
 
         # Rolling 25th-percentile noise floor estimator (~25-30s history)
+        self.rtl433_pipe: Optional[Rtl433Pipe] = None
+        if self.modulation in ISM_MODES and on_ism_packet is not None:
+            self.rtl433_pipe = Rtl433Pipe(
+                sample_rate=int(round(self.fs_ch)),
+                freq_hz=self.freq_hz,
+                on_packet=lambda pkt, f=self.freq_hz: on_ism_packet(pkt, f),
+                pulse_analyze=False,
+            )
         self.noise_history: deque = deque(maxlen=400)
         self.noise_floor_db: float = -100.0
         self.rssi_db: float = -100.0
@@ -1366,9 +1413,9 @@ class ChannelPipeline:
         mod = self.modulation
         n = iq.size
 
-        if mod in LORA_MODES:
+        if mod in LORA_MODES or mod in ISM_MODES:
             # Capture raw complex baseband IQ for LoRa CSS de-chirping (cap at ~4s to bound RAM)
-            if self.squelch_open:
+            if mod in LORA_MODES and self.squelch_open:
                 cur_n = sum(c.size for c in self.lora_iq_chunks)
                 if cur_n < int(self.fs_ch * 4.5):
                     self.lora_iq_chunks.append(iq.astype(np.complex64, copy=True))
@@ -1460,6 +1507,14 @@ class ChannelPipeline:
         np.clip(audio_16k, -1.5, 1.5, out=audio_16k)
         return np.tanh(audio_16k * 0.85).astype(np.float32)
 
+    def close(self) -> None:
+        if self.rtl433_pipe is not None:
+            try:
+                self.rtl433_pipe.close()
+            except Exception:
+                pass
+            self.rtl433_pipe = None
+
     def process_baseband(self, iq: np.ndarray) -> Optional[Dict[str, Any]]:
         """
         Process one baseband complex IQ block for this channel.
@@ -1483,6 +1538,12 @@ class ChannelPipeline:
 
         self.snr_db = self.rssi_db - self.noise_floor_db
         self.warmup_blocks += 1
+
+        # ISM / rtl_433 continuous IQ pipe (zero squelch gating — rtl_433 catches ultra-short 5 ms OOK/FSK bursts!)
+        if self.modulation in ISM_MODES:
+            if self.rtl433_pipe is not None:
+                self.rtl433_pipe.feed(iq)
+            return None
 
         # Wait brief warmup (~5 blocks) so initial noise floor settles before opening
         if self.warmup_blocks < 5:
@@ -1785,13 +1846,18 @@ class FFTChannelizer:
         device_id: Optional[int] = None,
         global_offset_db: float = 0.0,
         on_calibration_done=None,
+        on_ism_packet=None,
     ):
         self.sample_rate = int(sample_rate)
         self.center_hz = int(center_hz)
-        # Support Wideband Broadcast FM (200 kHz BW -> fs_ch >= 240 kHz) automatically when requested,
+        # Support Wideband Broadcast FM (200 kHz BW -> fs_ch >= 240 kHz) and ISM rtl_433 (250 kHz) automatically,
         # while keeping narrowband channels lean at K_out=32 (fs_ch >= 24 kHz).
         has_lora = any(
             str(ch.get("modulation") or "").lower() in LORA_MODES
+            for ch in channels
+        )
+        has_ism = any(
+            str(ch.get("modulation") or "").lower() in ISM_MODES
             for ch in channels
         )
         has_wfm = any(
@@ -1805,6 +1871,9 @@ class FFTChannelizer:
         if has_lora:
             self.k_out = 512
             min_fs_ch = min(self.sample_rate, 500_000)
+        elif has_ism:
+            self.k_out = 256
+            min_fs_ch = min(self.sample_rate, 250_000)
         elif has_wfm:
             self.k_out = 256
             min_fs_ch = 240_000
@@ -1878,6 +1947,7 @@ class FFTChannelizer:
                 device_id=device_id,
                 global_offset_db=global_offset_db,
                 on_calibration_done=on_calibration_done,
+                on_ism_packet=on_ism_packet,
             )
             self.pipelines[pipe.channel_id] = pipe
             self.ch_specs.append(
@@ -2001,6 +2071,10 @@ class FFTChannelizer:
             y_valid = y_valid * rotor
             spec["rotor_phase"] = float((spec["rotor_phase"] + omega * n_out) % (2.0 * np.pi))
         return y_valid
+
+    def close(self) -> None:
+        for pipe in self.pipelines.values():
+            pipe.close()
 
     def flush_all(self) -> List[Dict[str, Any]]:
         clips = []
@@ -2571,6 +2645,7 @@ class TunerThread(threading.Thread):
         clip_writer: AudioClipWriter,
         settings: Dict[str, str],
         on_calibration_done=None,
+        event_callback=None,
     ):
         super().__init__(daemon=True, name=f"Tuner-{plan.device['id']}")
         self.plan = plan
@@ -2580,6 +2655,7 @@ class TunerThread(threading.Thread):
         self.clip_writer = clip_writer
         self.settings = dict(settings)
         self.on_calibration_done = on_calibration_done
+        self.event_callback = event_callback
         self.stop_event = threading.Event()
         self.telemetry_lock = threading.Lock()
         self.latest_channels_telemetry: List[Dict[str, Any]] = []
@@ -2694,6 +2770,7 @@ class TunerThread(threading.Thread):
                         device_id=self.device_id,
                         global_offset_db=global_offset_db,
                         on_calibration_done=self.on_calibration_done,
+                        on_ism_packet=lambda pkt, f_hz: _persist_ism_packet(self.db, self.event_callback, pkt, f_hz),
                     )
                 )
             self.channelizers = channelizers
@@ -2858,6 +2935,10 @@ class TunerThread(threading.Thread):
                 try:
                     for clip in chz.flush_all():
                         self.clip_writer.enqueue(clip)
+                except Exception:
+                    pass
+                try:
+                    chz.close()
                 except Exception:
                     pass
             if sdr is not None and rx_stream is not None:
@@ -3302,6 +3383,39 @@ def classify_signal_iq(
                 return result
 
     # Non-DSD digital control channel / trunking CC / FSK data (SmartNet 3600, MPT1327, LTR, SCADA, etc.)
+    in_ism_sensor_band = (
+        (314_000_000 <= freq_hz <= 316_000_000)
+        or (344_000_000 <= freq_hz <= 346_000_000)
+        or (432_500_000 <= freq_hz <= 435_000_000)
+        or (867_500_000 <= freq_hz <= 869_500_000)
+        or (902_000_000 <= freq_hz <= 928_000_000)
+    )
+    if in_ism_sensor_band and RTL433_BIN and pl_hz is None:
+        try:
+            ism_src = iq_nb if (fs_nb >= 200_000.0 and iq_nb.size >= 8192) else None
+            ism_fs = float(fs_nb)
+            if ism_src is None:
+                n_ism = min(iq_wide.size, int(min(fs_wide * 0.35, 500_000)))
+                w_seg = iq_wide[:n_ism]
+                df_s = float(freq_hz - center_hz)
+                if abs(df_s) > 50.0:
+                    t_s = np.arange(n_ism, dtype=np.float64) / float(fs_wide)
+                    w_seg = (w_seg * np.exp(-1j * 2.0 * np.pi * df_s * t_s)).astype(np.complex64)
+                ism_src = w_seg
+                ism_fs = float(fs_wide)
+            ism_res = probe_rtl433_iq(ism_src, ism_fs, float(freq_hz), pulse_analyze=True)
+            if ism_res is not None:
+                result.update(
+                    mode="ism",
+                    detail=str(ism_res.get("summary") or "ISM / rtl_433 Sensor"),
+                    ctcss_hz=None,
+                    confidence=99 if ism_res.get("matched") else 90,
+                    is_rfi=False,
+                )
+                return result
+        except Exception as exc:
+            log.debug("Auto-Detect rtl_433 probe error: %s", exc)
+
     if looks_digital_control:
         det_txt = f"Control / Digital ({baud_hz} baud)" if baud_hz else "Digital Control / Data"
         conf = 93 if baud_hz else 88
@@ -3550,6 +3664,7 @@ class DiscoveryThread(threading.Thread):
             "pocsag": 12500, "aprs": 12500, "eas": 25000,
             "dmr": 12500, "p25": 12500, "nxdn": 12500, "ysf": 12500, "dstar": 12500, "digital": 12500,
             "lora": 250000, "meshtastic": 250000, "meshcore": 125000, "lorawan": 125000, "cdp": 125000,
+            "ism": 250000,
         }
 
         def _pick_initial_mod() -> str:
@@ -3559,6 +3674,8 @@ class DiscoveryThread(threading.Thread):
                 return "wfm"
             if 118_000_000 <= freq_hz <= 137_000_000:
                 return "am"
+            if (314_500_000 <= freq_hz <= 315_500_000) or (344_500_000 <= freq_hz <= 345_500_000) or (433_000_000 <= freq_hz <= 434_800_000):
+                return "ism"
             if 902_000_000 <= freq_hz <= 928_000_000:
                 return "lora"
             return "nfm"
@@ -3612,6 +3729,52 @@ class DiscoveryThread(threading.Thread):
             return c, p, m_bw
 
         chz, pipe, bw_hz = _build_listen_channelizer(active_mod)
+        ism_pipe_box: List[Optional[Rtl433Pipe]] = [None]
+
+        def _close_listen_ism_pipe() -> None:
+            if ism_pipe_box[0] is not None:
+                ism_pipe_box[0].close()
+                ism_pipe_box[0] = None
+
+        def _ensure_listen_ism_pipe(m: str, fs_iq: float) -> None:
+            if m not in ISM_MODES:
+                _close_listen_ism_pipe()
+                return
+            if ism_pipe_box[0] is not None:
+                return
+            def _on_pkt(pkt: Dict[str, Any]) -> None:
+                row = _persist_ism_packet(self.db, self.event_callback, pkt, freq_hz)
+                if row and self.event_callback:
+                    self.event_callback(
+                        {
+                            "type": "discovery_decode",
+                            "freq_hz": freq_hz,
+                            "modulation": "ism",
+                            "text": row["summary"],
+                            "timestamp": utc_now_iso(),
+                        }
+                    )
+                    _emit_autodetect("ism", row["summary"], None, 99)
+            def _on_pulse(pinfo: Dict[str, Any]) -> None:
+                if self.event_callback:
+                    self.event_callback(
+                        {
+                            "type": "discovery_decode",
+                            "freq_hz": freq_hz,
+                            "modulation": "ism",
+                            "text": pinfo["summary"],
+                            "timestamp": utc_now_iso(),
+                        }
+                    )
+            ism_pipe_box[0] = Rtl433Pipe(
+                sample_rate=int(round(fs_iq)),
+                freq_hz=freq_hz,
+                on_packet=_on_pkt,
+                on_pulse=_on_pulse,
+                pulse_analyze=True,
+            )
+
+        _ensure_listen_ism_pipe(active_mod, float(chz.fs_ch))
 
         if self.event_callback:
             self.event_callback(
@@ -3844,6 +4007,7 @@ class DiscoveryThread(threading.Thread):
                         if auto_mode and det_mode != active_mod:
                             active_mod = det_mode
                             chz, pipe, bw_hz = _build_listen_channelizer(active_mod)
+                            _ensure_listen_ism_pipe(active_mod, float(chz.fs_ch))
                             is_digital_text = active_mod in DIGITAL_TEXT_MODES
                             is_digital_voice = active_mod in DIGITAL_VOICE_MODES
                             out_accum = np.empty(0, dtype=np.float32)
@@ -3952,6 +4116,8 @@ class DiscoveryThread(threading.Thread):
                 pipe.snr_db = float(listen_snr_db[0])
 
                 audio_16k = pipe._demodulate(y_bb)
+                if active_mod in ISM_MODES and ism_pipe_box[0] is not None:
+                    ism_pipe_box[0].feed(y_bb)
                 if audio_16k.size > 0:
                     out_accum = np.concatenate((out_accum, audio_16k)) if out_accum.size else audio_16k
 
@@ -3999,6 +4165,7 @@ class DiscoveryThread(threading.Thread):
                         if decode_busy.acquire(blocking=False):
                             threading.Thread(target=_bg_decode_lora, args=(active_mod, float(chz.fs_ch), buf_lora), daemon=True).start()
         finally:
+            _close_listen_ism_pipe()
             self.listen_changed.clear()
             with self.cfg_lock:
                 still_listening = self.listen_cfg is not None
@@ -4034,6 +4201,7 @@ class DiscoveryThread(threading.Thread):
             "pocsag": 12500, "aprs": 12500, "eas": 25000,
             "dmr": 12500, "p25": 12500, "nxdn": 12500, "ysf": 12500, "dstar": 12500, "digital": 12500,
             "lora": 250000, "meshtastic": 250000, "meshcore": 125000, "lorawan": 125000, "cdp": 125000,
+            "ism": 250000,
         }
         usable_bw = int(actual_sr * usable_ratio)
         half_bw = usable_bw // 2
@@ -4082,6 +4250,8 @@ class DiscoveryThread(threading.Thread):
                 return "wfm"
             if 118_000_000 <= v_hz <= 137_000_000:
                 return "am"
+            if (314_500_000 <= v_hz <= 315_500_000) or (344_500_000 <= v_hz <= 345_500_000) or (433_000_000 <= v_hz <= 434_800_000):
+                return "ism"
             if 902_000_000 <= v_hz <= 928_000_000:
                 return "lora"
             return "nfm"
@@ -4215,6 +4385,56 @@ class DiscoveryThread(threading.Thread):
                 decode_busy.release()
 
         acc_site_info: List[Optional[Dict[str, Any]]] = [None]
+        browse_ism_pipe: List[Optional[Rtl433Pipe]] = [None]
+        browse_ism_key: List[Tuple[Optional[int], Optional[int]]] = [(None, None)]
+
+        def _close_browse_ism_pipe() -> None:
+            if browse_ism_pipe[0] is not None:
+                browse_ism_pipe[0].close()
+                browse_ism_pipe[0] = None
+                browse_ism_key[0] = (None, None)
+
+        def _sync_browse_ism_pipe() -> None:
+            if not audio_enabled or active_mod not in ISM_MODES or chz is None or cur_vfo is None:
+                _close_browse_ism_pipe()
+                return
+            want_key = (int(cur_vfo), int(round(chz.fs_ch)))
+            if browse_ism_pipe[0] is not None and browse_ism_key[0] == want_key:
+                return
+            _close_browse_ism_pipe()
+            v_snap = int(cur_vfo)
+            def _on_pkt(pkt: Dict[str, Any]) -> None:
+                row = _persist_ism_packet(self.db, self.event_callback, pkt, v_snap)
+                if row and self.event_callback and cur_vfo == v_snap:
+                    self.event_callback(
+                        {
+                            "type": "discovery_decode",
+                            "freq_hz": v_snap,
+                            "modulation": "ism",
+                            "text": row["summary"],
+                            "timestamp": utc_now_iso(),
+                        }
+                    )
+                    _emit_autodetect(v_snap, "ism", row["summary"], None, 99)
+            def _on_pulse(pinfo: Dict[str, Any]) -> None:
+                if self.event_callback and cur_vfo == v_snap:
+                    self.event_callback(
+                        {
+                            "type": "discovery_decode",
+                            "freq_hz": v_snap,
+                            "modulation": "ism",
+                            "text": pinfo["summary"],
+                            "timestamp": utc_now_iso(),
+                        }
+                    )
+            browse_ism_pipe[0] = Rtl433Pipe(
+                sample_rate=want_key[1],
+                freq_hz=v_snap,
+                on_packet=_on_pkt,
+                on_pulse=_on_pulse,
+                pulse_analyze=True,
+            )
+            browse_ism_key[0] = want_key
 
         def _emit_site_info(v_snap: int, new_si: Optional[Dict[str, Any]], det_mode_hint: Optional[str] = None) -> None:
             if not new_si or cur_vfo != v_snap:
@@ -4341,6 +4561,7 @@ class DiscoveryThread(threading.Thread):
                         last_auto_mono = 0.0
                         if cur_req_mod == "auto" and audio_enabled:
                             _emit_autodetect(cur_vfo, None, "Scanning signal...", None, 0)
+                    _sync_browse_ism_pipe()
                     _emit_browse_status()
 
                 sr_res = sdr.readStream(rx_stream, [iq_buf], read_len, timeoutUs=200_000)
@@ -4429,6 +4650,7 @@ class DiscoveryThread(threading.Thread):
                             if cur_req_mod == "auto" and det_mode != active_mod:
                                 active_mod = det_mode
                                 chz, pipe, bw_hz = _build_vfo_channelizer(cur_center, cur_vfo, active_mod)
+                                _sync_browse_ism_pipe()
                                 out_accum = np.empty(0, dtype=np.float32)
                                 _emit_browse_status()
                             _emit_autodetect(cur_vfo, det_mode, det_detail, det_ctcss, det_conf)
@@ -4467,6 +4689,8 @@ class DiscoveryThread(threading.Thread):
                 pipe.snr_db = float(browse_snr_db[0])
 
                 audio_16k = pipe._demodulate(y_bb)
+                if active_mod in ISM_MODES and browse_ism_pipe[0] is not None:
+                    browse_ism_pipe[0].feed(y_bb)
                 if audio_16k.size > 0:
                     out_accum = np.concatenate((out_accum, audio_16k)) if out_accum.size else audio_16k
 
@@ -4511,6 +4735,7 @@ class DiscoveryThread(threading.Thread):
                         if decode_busy.acquire(blocking=False):
                             threading.Thread(target=_bg_decode_lora, args=(cur_vfo, active_mod, float(chz.fs_ch), buf_lora), daemon=True).start()
         finally:
+            _close_browse_ism_pipe()
             self.browse_changed.clear()
             if self.event_callback:
                 self.event_callback(
@@ -5843,6 +6068,7 @@ class DSPManager:
                     clip_writer=self.clip_writer,
                     settings=settings,
                     on_calibration_done=self._on_calibration_done,
+                    event_callback=self.push_ws_event,
                 )
                 t._topology_sig = desired_sigs[did]
                 self.tuners[did] = t
