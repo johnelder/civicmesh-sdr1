@@ -741,9 +741,11 @@ class ChannelPipeline:
         self.exact_2x = abs(self.fs_ch - (2.0 * AUDIO_RATE)) < 1.0
         self.exact_1x = abs(self.fs_ch - AUDIO_RATE) < 1.0
 
-        # FM/NFM/Data demodulator state
+        # FM/NFM/WFM/Data demodulator state
         self.prev_iq = np.complex64(1.0 + 0.0j)
-        if self.modulation in ("fm", "eas"):
+        if self.modulation == "wfm":
+            max_dev = 75_000.0
+        elif self.modulation in ("fm", "eas"):
             max_dev = 5000.0
         elif self.modulation == "pocsag":
             max_dev = 4500.0
@@ -796,6 +798,17 @@ class ChannelPipeline:
             4, [lo_cut, hi_cut], btype="bandpass", fs=self.fs_ch, output="sos"
         )
         self.bp_zi = np.zeros((self.bp_sos.shape[0], 2), dtype=np.float64)
+
+        # Broadcast WFM full-fidelity audio filters: 7 kHz anti-alias lowpass at fs_ch
+        # (strips 19 kHz stereo pilot & 38 kHz subcarrier cleanly) + 40 Hz DC-block highpass at 16 kHz
+        self.wfm_lp_sos = sp_signal.butter(
+            5, min(7000.0, nyq * 0.85), btype="lowpass", fs=self.fs_ch, output="sos"
+        )
+        self.wfm_lp_zi = np.zeros((self.wfm_lp_sos.shape[0], 2), dtype=np.float64)
+        self.wfm_hp_sos = sp_signal.butter(
+            2, 40.0, btype="highpass", fs=float(AUDIO_RATE), output="sos"
+        )
+        self.wfm_hp_zi = np.zeros((self.wfm_hp_sos.shape[0], 2), dtype=np.float64)
 
         # CTCSS & digital data/voice clip buffers
         self.detected_ctcss_hz: Optional[float] = None
@@ -920,6 +933,8 @@ class ChannelPipeline:
         self.prev_iq = np.complex64(1.0 + 0.0j)
         self.deemph_zi[:] = 0.0
         self.bp_zi[:] = 0.0
+        self.wfm_lp_zi[:] = 0.0
+        self.wfm_hp_zi[:] = 0.0
         self.ssb_zi_re[:] = 0.0
         self.ssb_zi_im[:] = 0.0
         self.cw_zi_re[:] = 0.0
@@ -1006,11 +1021,14 @@ class ChannelPipeline:
                 dv_raw, self.dv_lp_zi = sp_signal.sosfilt(self.dv_lp_sos, raw_fm, zi=self.dv_lp_zi)
                 self.digital_voice_chunks_48k.append(resample_linear_1d(dv_raw, self.fs_ch, DSD_RATE))
 
-            # 75 us de-emphasis + 300-3400 Hz bandpass for audible MP3 & Whisper
+            # 75 us de-emphasis + audio filter (full-fidelity 7 kHz for Broadcast WFM, 300-3400 Hz for NFM/FM)
             raw, self.deemph_zi = sp_signal.lfilter(
                 self.deemph_b, self.deemph_a, raw_fm, zi=self.deemph_zi
             )
-            voice, self.bp_zi = sp_signal.sosfilt(self.bp_sos, raw, zi=self.bp_zi)
+            if mod == "wfm":
+                voice, self.wfm_lp_zi = sp_signal.sosfilt(self.wfm_lp_sos, raw, zi=self.wfm_lp_zi)
+            else:
+                voice, self.bp_zi = sp_signal.sosfilt(self.bp_sos, raw, zi=self.bp_zi)
 
         # Resample to 16 kHz mono float32
         if self.exact_1x:
@@ -1019,6 +1037,12 @@ class ChannelPipeline:
             audio_16k = voice[::2].astype(np.float32)
         else:
             audio_16k = resample_linear_1d(voice, self.fs_ch, AUDIO_RATE)
+
+        if mod == "wfm" and audio_16k.size > 0:
+            hp_out, self.wfm_hp_zi = sp_signal.sosfilt(
+                self.wfm_hp_sos, audio_16k.astype(np.float64), zi=self.wfm_hp_zi
+            )
+            audio_16k = (hp_out * 1.4).astype(np.float32)
 
         # Soft limiter so loud transmissions don't clip harshly
         np.clip(audio_16k, -1.5, 1.5, out=audio_16k)
@@ -1342,14 +1366,23 @@ class FFTChannelizer:
     ):
         self.sample_rate = int(sample_rate)
         self.center_hz = int(center_hz)
-        # K_out=32, hop_out=24 (25% overlap, 8 discard samples) allows a 9-tap zero-aliasing
-        # time-limited FIR kernel with <0.5 Hz carrier phase error and 33% fewer wideband FFTs.
-        self.k_out = 32
-        self.hop_out = (3 * self.k_out) // 4  # 24 valid samples per frame
+        # Support Wideband Broadcast FM (200 kHz BW -> fs_ch >= 240 kHz) automatically when requested,
+        # while keeping narrowband channels lean at K_out=32 (fs_ch >= 24 kHz).
+        has_wfm = any(
+            str(ch.get("modulation") or "").lower() == "wfm" or float(ch.get("bandwidth_hz") or 0) >= 80_000
+            for ch in channels
+        )
+        if has_wfm:
+            self.k_out = 256
+            min_fs_ch = 240_000
+        else:
+            self.k_out = 32
+            min_fs_ch = 24_000
+        self.hop_out = (3 * self.k_out) // 4
 
-        # Pick power-of-2 N_fft so channel baseband rate fs_ch >= 24 kHz
+        # Pick power-of-2 N_fft so channel baseband rate fs_ch >= min_fs_ch
         n_fft = 1024
-        while n_fft < 16384 and (self.sample_rate * self.k_out) / (n_fft * 2) >= 24_000:
+        while n_fft < 16384 and (self.sample_rate * self.k_out) / (n_fft * 2) >= min_fs_ch:
             n_fft *= 2
         self.n_fft = n_fft
         self.hop_in = (3 * self.n_fft) // 4
@@ -1845,29 +1878,42 @@ def analyze_discovery_spectrum(
     if u_db.size < 32:
         return [], -100.0, u_freqs, u_db
 
-    # Estimate local 30th-percentile noise floor independently on negative & positive half-bands
-    # so strong continuous carriers (e.g. NOAA Weather 162.550 MHz) never poison the noise floor
+    # Estimate smooth local 20th-percentile passband baseline independently on negative & positive
+    # half-bands (~200 kHz segments, linearly interpolated) so:
+    # 1) Strong continuous carriers (e.g. NOAA Weather 162.550 MHz) never poison the noise floor.
+    # 2) Any analog IF / decimation passband ripple or roll-off is equalized out completely,
+    #    eliminating periodic hop-to-hop sawtooth patterns while preserving exact true signal SNR!
     local_nf = np.empty_like(u_db)
+    bin_hz = sample_rate / float(n_fft)
+    seg_bins = max(48, int(round(200_000.0 / max(1.0, bin_hz))))
     for half_mask in (u_off < 0, u_off > 0):
         idx_h = np.flatnonzero(half_mask)
         if idx_h.size == 0:
             continue
-        n_seg = max(1, min(4, idx_h.size // 128))
-        seg_len = idx_h.size // n_seg
+        n_seg = max(2, int(round(idx_h.size / float(seg_bins))))
+        if n_seg > idx_h.size // 16:
+            n_seg = max(1, idx_h.size // 16)
+        if n_seg <= 1:
+            local_nf[idx_h] = float(np.percentile(u_db[idx_h], 20))
+            continue
+        edges = np.linspace(0, idx_h.size, n_seg + 1, dtype=np.int64)
+        anc_x = np.empty(n_seg, dtype=np.float64)
+        anc_y = np.empty(n_seg, dtype=np.float64)
         for i in range(n_seg):
-            s0 = i * seg_len
-            s1 = idx_h.size if i == n_seg - 1 else (i + 1) * seg_len
-            sub = idx_h[s0:s1]
-            local_nf[sub] = float(np.percentile(u_db[sub], 30))
+            sub = idx_h[edges[i] : edges[i + 1]]
+            anc_x[i] = float(np.mean(u_off[sub]))
+            anc_y[i] = float(np.percentile(u_db[sub], 20))
+        local_nf[idx_h] = np.interp(u_off[idx_h], anc_x, anc_y).astype(np.float32)
 
-    med_nf = float(np.percentile(u_db, 30))
+    med_nf = float(np.percentile(u_db, 25))
     snr_arr = u_db - local_nf
+    # Flatten display PSD to the calibrated window noise floor while preserving exact true SNR per bin
+    u_db_flat = (med_nf + snr_arr).astype(np.float32)
     above = snr_arr >= float(threshold_db)
 
     hits: List[Dict[str, Any]] = []
     if np.any(above):
-        bin_hz = sample_rate / float(n_fft)
-        # Group contiguous bins above threshold at native ~500 Hz resolution before channel snapping
+        # Group contiguous bins above threshold at native ~500-976 Hz resolution before channel snapping
         idx_above = np.where(above)[0]
         groups: List[List[int]] = [[int(idx_above[0])]]
         gap_hz = max(6250.0, float(step_hz))
@@ -1895,7 +1941,7 @@ def analyze_discovery_spectrum(
                 }
         hits = list(seen_snapped.values())
 
-    return hits, med_nf, u_freqs, u_db
+    return hits, med_nf, u_freqs, u_db_flat
 
 
 def _usb_reset_by_serial(serial: str) -> bool:
@@ -1956,10 +2002,26 @@ def _open_soapy_device(device_cfg: Dict[str, Any]):
                 except Exception:
                     pass
 
+    driver = str(device_cfg.get("driver") or "").lower()
     sample_rate = float(device_cfg.get("sample_rate") or 2_048_000)
     sdr.setSampleRate(SOAPY_SDR_RX, 0, sample_rate)
     try:
-        sdr.setBandwidth(SOAPY_SDR_RX, 0, sample_rate)
+        if driver == "sdrplay":
+            # SoapySDRPlay3 snaps IF bandwidth DOWN if requested < discrete step (e.g. 4 MHz -> 1.536 MHz!).
+            # Select the smallest discrete hardware IF filter wide enough to cover the active sample rate cleanly.
+            if sample_rate <= 2_050_000:
+                sdrplay_bw = 1_536_001.0
+            elif sample_rate <= 5_100_000:
+                sdrplay_bw = 5_000_001.0
+            elif sample_rate <= 6_100_000:
+                sdrplay_bw = 6_000_001.0
+            elif sample_rate <= 7_100_000:
+                sdrplay_bw = 7_000_001.0
+            else:
+                sdrplay_bw = 8_000_001.0
+            sdr.setBandwidth(SOAPY_SDR_RX, 0, sdrplay_bw)
+        else:
+            sdr.setBandwidth(SOAPY_SDR_RX, 0, sample_rate)
     except Exception:
         pass
 
@@ -1978,9 +2040,42 @@ def _open_soapy_device(device_cfg: Dict[str, Any]):
 
     if not agc and device_cfg.get("gain") is not None:
         try:
-            sdr.setGain(SOAPY_SDR_RX, 0, float(device_cfg["gain"]))
+            req_gain = float(device_cfg["gain"])
+            if driver == "sdrplay":
+                # SoapySDRPlay3 exposes IFGR (20..59 dB) & RFGR (0..9) as GAIN REDUCTIONS (higher = MORE attenuation!).
+                # Generic setGain(54) actually sets IFGR=54 / RFGR=9 (nearly deaf!). Invert UI gain properly so
+                # higher UI Gain (0..59 dB) = higher sensitivity (lower RFGR + IFGR).
+                norm = max(0.0, min(1.0, req_gain / 59.0))
+                ifgr = int(round(59.0 - norm * 39.0))  # 59 (min sens) .. 20 (max sens)
+                rfgr = int(round((1.0 - norm) * 8.0))  # 8 (min LNA)   .. 0 (max LNA)
+                sdr.setGain(SOAPY_SDR_RX, 0, "RFGR", float(rfgr))
+                sdr.setGain(SOAPY_SDR_RX, 0, "IFGR", float(ifgr))
+                log.info(
+                    "SDRplay device %s configured: UI gain %.1f dB -> RFGR=%d, IFGR=%d dB, BW=%.0f Hz, SR=%.0f Hz",
+                    device_cfg.get("id"),
+                    req_gain,
+                    rfgr,
+                    ifgr,
+                    sdr.getBandwidth(SOAPY_SDR_RX, 0),
+                    sdr.getSampleRate(SOAPY_SDR_RX, 0),
+                )
+            else:
+                sdr.setGain(SOAPY_SDR_RX, 0, req_gain)
         except Exception as exc:
             log.warning("Device %s setGain ignored: %s", device_cfg.get("id"), exc)
+    elif agc and driver == "sdrplay":
+        try:
+            rfgr_cfg = int(ds.get("rfgain_sel", 1)) if isinstance(ds, dict) and ds.get("rfgain_sel") not in (None, "") else 1
+            sdr.setGain(SOAPY_SDR_RX, 0, "RFGR", float(max(0, min(9, rfgr_cfg))))
+            log.info(
+                "SDRplay device %s configured: AGC=ON, RFGR=%d, BW=%.0f Hz, SR=%.0f Hz",
+                device_cfg.get("id"),
+                rfgr_cfg,
+                sdr.getBandwidth(SOAPY_SDR_RX, 0),
+                sdr.getSampleRate(SOAPY_SDR_RX, 0),
+            )
+        except Exception:
+            pass
 
     if isinstance(ds, dict) and ds.get("ppm"):
         try:
@@ -2436,15 +2531,24 @@ class DiscoveryThread(threading.Thread):
         freq_hz = int(listen_cfg["freq_hz"])
         mod = str(listen_cfg.get("modulation") or "nfm").lower()
         bw_defaults = {
-            "nfm": 12500, "fm": 25000, "am": 10000, "usb": 3000, "lsb": 3000, "cw": 2000,
+            "nfm": 12500, "fm": 25000, "wfm": 200000, "am": 10000, "usb": 3000, "lsb": 3000, "cw": 2000,
             "pocsag": 12500, "aprs": 12500, "eas": 25000,
             "dmr": 12500, "p25": 12500, "nxdn": 12500, "ysf": 12500, "dstar": 12500, "digital": 12500,
         }
         bw_hz = int(listen_cfg.get("bandwidth_hz") or bw_defaults.get(mod, 12500))
-        if mod in ("usb", "lsb", "cw", "fm", "eas"):
+        if mod in ("wfm", "usb", "lsb", "cw", "fm", "eas"):
             bw_hz = bw_defaults.get(mod, bw_hz)
 
-        center_hz = freq_hz + 25_000  # Avoid Zero-IF DC spike
+        is_sdrplay_l = (self.device_cfg.get("driver") or "").lower() == "sdrplay"
+        usable_ratio_l = 0.72 if is_sdrplay_l else 0.70
+        dc_excl_l = max(180_000.0, actual_sr * 0.085) if is_sdrplay_l else max(40_000.0, actual_sr * 0.02)
+        # Offset LO well outside Zero-IF DC/LO exclusion zone so both demodulated audio AND
+        # the live FFT/waterfall around the green LISTEN cursor update live with zero frozen gap!
+        if is_sdrplay_l:
+            listen_off_hz = int(min(actual_sr * 0.16, max(260_000, dc_excl_l + 180_000)))
+        else:
+            listen_off_hz = int(min(actual_sr * 0.15, max(120_000, dc_excl_l + 80_000)))
+        center_hz = freq_hz + listen_off_hz
         self.current_center_hz = center_hz
         sdr.setFrequency(SOAPY_SDR_RX, 0, float(center_hz))
 
@@ -2511,9 +2615,8 @@ class DiscoveryThread(threading.Thread):
         decode_busy = threading.Lock()
         last_dv_voice_mono = [0.0]
         last_spec_mono = 0.0
-        is_sdrplay_l = (self.device_cfg.get("driver") or "").lower() == "sdrplay"
-        usable_ratio_l = 0.72 if is_sdrplay_l else 0.70
-        dc_excl_l = max(180_000.0, actual_sr * 0.085) if is_sdrplay_l else max(40_000.0, actual_sr * 0.02)
+        listen_nf_db = [-100.0]
+        listen_snr_db = [0.0]
 
         def _emit_pcm_chunk(pcm_f32: np.ndarray, source: str = "analog") -> None:
             if not self.event_callback or pcm_f32.size == 0:
@@ -2615,6 +2718,11 @@ class DiscoveryThread(threading.Thread):
                             usable_ratio=usable_ratio_l,
                             dc_exclude_hz=dc_excl_l,
                         )
+                        listen_nf_db[0] = float(l_nf)
+                        if u_f.size > 0:
+                            near_sig = np.abs(u_f - float(freq_hz)) <= max(12_500.0, bw_hz * 0.5)
+                            if np.any(near_sig):
+                                listen_snr_db[0] = float(np.max(u_d[near_sig]) - l_nf)
                         if u_f.size > 0 and l_end > l_start:
                             in_r = (u_f >= l_start) & (u_f <= l_end)
                             if np.any(in_r):
@@ -2657,13 +2765,8 @@ class DiscoveryThread(threading.Thread):
 
                 power = float(np.mean(y_bb.real * y_bb.real + y_bb.imag * y_bb.imag))
                 pipe.rssi_db = 10.0 * math.log10(power + 1e-12)
-                pipe.noise_history.append(pipe.rssi_db)
-                pipe.noise_floor_db = (
-                    float(np.percentile(pipe.noise_history, 25))
-                    if len(pipe.noise_history) >= 3
-                    else pipe.rssi_db
-                )
-                pipe.snr_db = pipe.rssi_db - pipe.noise_floor_db
+                pipe.noise_floor_db = float(listen_nf_db[0])
+                pipe.snr_db = float(listen_snr_db[0])
 
                 audio_16k = pipe._demodulate(y_bb)
                 if audio_16k.size > 0:

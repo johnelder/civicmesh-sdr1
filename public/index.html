@@ -225,7 +225,8 @@
             Modulation / Decoder
             <select id="ch-mod">
               <option value="nfm">NFM (Narrowband FM 12.5 kHz)</option>
-              <option value="fm">FM (Wideband FM 25 kHz / NOAA / Marine)</option>
+              <option value="fm">FM (Standard FM 25 kHz / NOAA / Marine)</option>
+              <option value="wfm">WFM (Broadcast FM Radio 200 kHz)</option>
               <option value="am">AM (Airband)</option>
               <option value="usb">USB (Upper Sideband SSB)</option>
               <option value="lsb">LSB (Lower Sideband SSB)</option>
@@ -243,7 +244,7 @@
           </label>
           <label>
             Bandwidth (Hz)
-            <input type="number" id="ch-bw" value="12500" min="2000" max="50000" step="500" />
+            <input type="number" id="ch-bw" value="12500" min="2000" max="250000" step="500" />
           </label>
           <label>
             CTCSS / PL Tone Squelch (NFM/FM)
@@ -411,6 +412,7 @@
                 <option value="">— Keep existing —</option>
                 <option value="nfm">NFM (Narrowband FM 12.5 kHz)</option>
                 <option value="fm">FM (Standard FM 25 kHz)</option>
+                <option value="wfm">WFM (Broadcast FM 200 kHz)</option>
                 <option value="am">AM (Airband)</option>
                 <option value="usb">USB (Upper Sideband SSB)</option>
                 <option value="lsb">LSB (Lower Sideband SSB)</option>
@@ -514,6 +516,8 @@
             data-mod="nfm">2m Ham (144–148)</button>
           <button type="button" class="preset-chip" data-start="420.0" data-end="450.0" data-step="12500"
             data-mod="nfm">70cm Ham (420–450)</button>
+          <button type="button" class="preset-chip" data-start="88.0" data-end="108.0" data-step="100000"
+            data-mod="wfm">Broadcast FM (88–108)</button>
         </div>
 
         <form id="disc-config-form" class="form-grid" style="margin-top:12px">
@@ -531,6 +535,8 @@
               <option value="6250">6.25 kHz (Splinter)</option>
               <option value="12500">12.5 kHz (NFM Standard)</option>
               <option value="25000">25.0 kHz (VHF / Airband)</option>
+              <option value="100000">100 kHz (Broadcast FM)</option>
+              <option value="200000">200 kHz (US Broadcast FM)</option>
               <option value="5000">5.0 kHz (Fine)</option>
             </select>
           </label>
@@ -547,6 +553,7 @@
             <select id="disc-mod">
               <option value="nfm">NFM</option>
               <option value="fm">FM (25 kHz)</option>
+              <option value="wfm">WFM (Broadcast FM 200 kHz)</option>
               <option value="am">AM</option>
               <option value="usb">USB</option>
               <option value="lsb">LSB</option>
@@ -624,6 +631,7 @@
               <select id="disc-listen-mod">
                 <option value="nfm">NFM (12.5 kHz)</option>
                 <option value="fm">FM (25 kHz)</option>
+                <option value="wfm">WFM (Broadcast FM 200 kHz)</option>
                 <option value="am">AM (Airband)</option>
                 <option value="usb">USB (SSB)</option>
                 <option value="lsb">LSB (SSB)</option>

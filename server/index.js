@@ -522,7 +522,8 @@ app.post('/api/discovery/listen', (req, res) => {
     return res.status(400).json({ error: 'Invalid freq_hz' });
   }
   const modulation = String(body.modulation || 'nfm').toLowerCase().trim();
-  const bandwidthHz = Math.max(2000, Math.min(50000, Math.round(Number(body.bandwidth_hz || 12500))));
+  const defaultBw = modulation === 'wfm' ? 200000 : (modulation === 'fm' ? 25000 : 12500);
+  const bandwidthHz = Math.max(2000, Math.min(250000, Math.round(Number(body.bandwidth_hz || defaultBw))));
   const requestedDevId = body.device_id ? Number(body.device_id) : null;
 
   const devices = db.listDevices();

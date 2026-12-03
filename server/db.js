@@ -181,7 +181,7 @@ function safeJsonParse(str, fallback = null) {
 }
 
 const VALID_MODULATIONS = [
-  'nfm', 'fm', 'am', 'usb', 'lsb', 'cw', 'pocsag', 'aprs', 'eas',
+  'nfm', 'fm', 'wfm', 'am', 'usb', 'lsb', 'cw', 'pocsag', 'aprs', 'eas',
   'dmr', 'p25', 'nxdn', 'ysf', 'dstar', 'digital',
 ];
 
@@ -336,7 +336,7 @@ class CivicMeshDB {
     }
     const label = String(data.label || '').trim() || `CH_${(freqHz / 1e6).toFixed(4)}`;
     const modulation = normalizeModulation(data.modulation);
-    const bandwidthHz = Math.max(2000, Math.min(50000, Math.round(Number(data.bandwidth_hz || 12500))));
+    const bandwidthHz = Math.max(2000, Math.min(250000, Math.round(Number(data.bandwidth_hz || (modulation === 'wfm' ? 200000 : 12500)))));
     const sqOpen = Number(data.squelch_open_db ?? 10.0);
     const sqClose = Number(data.squelch_close_db ?? 6.0);
     const hangMs = Math.max(100, Math.min(10000, Math.round(Number(data.hangtime_ms ?? 1200))));
@@ -368,7 +368,7 @@ class CivicMeshDB {
       freq_hz: (v) => Math.round(Number(v)),
       label: (v) => String(v).trim(),
       modulation: (v) => normalizeModulation(v),
-      bandwidth_hz: (v) => Math.max(2000, Math.min(50000, Math.round(Number(v)))),
+      bandwidth_hz: (v) => Math.max(2000, Math.min(250000, Math.round(Number(v)))),
       squelch_open_db: (v) => Number(v),
       squelch_close_db: (v) => Number(v),
       hangtime_ms: (v) => Math.max(100, Math.min(10000, Math.round(Number(v)))),
@@ -402,7 +402,7 @@ class CivicMeshDB {
 
     const fields = {
       modulation: (v) => normalizeModulation(v),
-      bandwidth_hz: (v) => Math.max(2000, Math.min(50000, Math.round(Number(v)))),
+      bandwidth_hz: (v) => Math.max(2000, Math.min(250000, Math.round(Number(v)))),
       squelch_open_db: (v) => Number(v),
       squelch_close_db: (v) => Number(v),
       hangtime_ms: (v) => Math.max(100, Math.min(10000, Math.round(Number(v)))),

@@ -2628,8 +2628,10 @@ function initDiscoverySpectrumInteractions() {
     if (freqHz === null) return;
     const stepHz = Number(state.settings.discovery_step_hz || 12500);
     const snappedHz = stepHz > 0 ? Math.round(freqHz / stepHz) * stepHz : Math.round(freqHz);
-    const mod = document.getElementById('disc-listen-mod')?.value || document.getElementById('disc-mod')?.value || 'nfm';
-    startDiscoveryListen(snappedHz, mod, 12500);
+    const curSelMod = document.getElementById('disc-listen-mod')?.value || document.getElementById('disc-mod')?.value || 'nfm';
+    const mod = (snappedHz >= 87500000 && snappedHz <= 108500000 && (curSelMod === 'nfm' || curSelMod === 'fm')) ? 'wfm' : curSelMod;
+    const bw = mod === 'wfm' ? 200000 : (mod === 'fm' ? 25000 : 12500);
+    startDiscoveryListen(snappedHz, mod, bw);
   });
 
   const bindToggle = (id, key, storageKey) => {
@@ -3153,7 +3155,7 @@ document.getElementById('ch-mod').addEventListener('change', (e) => {
   // Auto-suggest appropriate default bandwidth when adding a new channel
   if (document.getElementById('ch-id').value) return;
   const defaults = {
-    nfm: 12500, fm: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000,
+    nfm: 12500, fm: 25000, wfm: 200000, am: 10000, usb: 3000, lsb: 3000, cw: 2000,
     pocsag: 12500, aprs: 12500, eas: 25000,
     dmr: 12500, p25: 12500, nxdn: 12500, ysf: 12500, dstar: 12500, digital: 12500,
   };
@@ -3601,7 +3603,9 @@ document.getElementById('disc-sort').addEventListener('change', loadDiscoveredSi
 
 document.getElementById('disc-listen-mod').addEventListener('change', async (e) => {
   if (!state.discoveryListen.active || !state.discoveryListen.freq_hz) return;
-  await startDiscoveryListen(state.discoveryListen.freq_hz, e.target.value, state.discoveryListen.bandwidth_hz || 12500);
+  const newMod = e.target.value;
+  const bw = newMod === 'wfm' ? 200000 : (newMod === 'fm' ? 25000 : 12500);
+  await startDiscoveryListen(state.discoveryListen.freq_hz, newMod, bw);
 });
 document.getElementById('disc-listen-vol').addEventListener('input', (e) => {
   discAudio.setVolume(Number(e.target.value) / 100);
