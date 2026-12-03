@@ -296,6 +296,7 @@ app.get('/api/channels/export', (_req, res) => {
     'hangtime_ms',
     'enabled',
     'cw_filter',
+    'ctcss_hz',
     'preferred_device_id',
     'whisper_prompt',
   ];
@@ -313,6 +314,7 @@ app.get('/api/channels/export', (_req, res) => {
       c.hangtime_ms,
       c.enabled,
       c.cw_filter,
+      c.ctcss_hz ?? '',
       c.preferred_device_id ?? '',
       c.whisper_prompt || '',
     ];

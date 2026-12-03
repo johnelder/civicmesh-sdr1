@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS channels (
     cw_filter INTEGER NOT NULL DEFAULT 1,
     whisper_prompt TEXT NOT NULL DEFAULT '',
     group_name TEXT NOT NULL DEFAULT '',
+    ctcss_hz REAL DEFAULT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -179,6 +180,20 @@ function safeJsonParse(str, fallback = null) {
   }
 }
 
+const VALID_MODULATIONS = ['nfm', 'fm', 'am', 'usb', 'lsb', 'cw', 'pocsag', 'aprs', 'eas'];
+
+function normalizeModulation(v) {
+  const m = String(v || 'nfm').toLowerCase().trim();
+  return VALID_MODULATIONS.includes(m) ? m : 'nfm';
+}
+
+function normalizeCtcss(v) {
+  if (v === null || v === undefined || v === '') return null;
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 60 || n > 260) return null;
+  return Math.round(n * 10) / 10;
+}
+
 class CivicMeshDB {
   constructor(dbPath = DEFAULT_DB_PATH) {
     this.dbPath = dbPath;
@@ -200,6 +215,9 @@ class CivicMeshDB {
     }
     if (!chCols.has('group_name')) {
       this.db.exec("ALTER TABLE channels ADD COLUMN group_name TEXT NOT NULL DEFAULT ''");
+    }
+    if (!chCols.has('ctcss_hz')) {
+      this.db.exec('ALTER TABLE channels ADD COLUMN ctcss_hz REAL DEFAULT NULL');
     }
     const insSetting = this.db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
     for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
@@ -314,10 +332,8 @@ class CivicMeshDB {
       throw new Error('Invalid freq_hz (must be >= 100000 Hz)');
     }
     const label = String(data.label || '').trim() || `CH_${(freqHz / 1e6).toFixed(4)}`;
-    const modulation = ['nfm', 'am'].includes(String(data.modulation || 'nfm').toLowerCase())
-      ? String(data.modulation || 'nfm').toLowerCase()
-      : 'nfm';
-    const bandwidthHz = Math.max(4000, Math.min(50000, Math.round(Number(data.bandwidth_hz || 12500))));
+    const modulation = normalizeModulation(data.modulation);
+    const bandwidthHz = Math.max(2000, Math.min(50000, Math.round(Number(data.bandwidth_hz || 12500))));
     const sqOpen = Number(data.squelch_open_db ?? 10.0);
     const sqClose = Number(data.squelch_close_db ?? 6.0);
     const hangMs = Math.max(100, Math.min(10000, Math.round(Number(data.hangtime_ms ?? 1200))));
@@ -326,16 +342,17 @@ class CivicMeshDB {
     const cwFilter = data.cw_filter === undefined ? 1 : data.cw_filter ? 1 : 0;
     const whisperPrompt = String(data.whisper_prompt || '').trim();
     const groupName = String(data.group_name ?? data.group ?? '').trim();
+    const ctcssHz = normalizeCtcss(data.ctcss_hz);
 
     const info = this.db
       .prepare(`
         INSERT INTO channels (
           freq_hz, label, modulation, bandwidth_hz,
           squelch_open_db, squelch_close_db, hangtime_ms,
-          enabled, preferred_device_id, cw_filter, whisper_prompt, group_name, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          enabled, preferred_device_id, cw_filter, whisper_prompt, group_name, ctcss_hz, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
-      .run(freqHz, label, modulation, bandwidthHz, sqOpen, sqClose, hangMs, enabled, prefDev, cwFilter, whisperPrompt, groupName, now, now);
+      .run(freqHz, label, modulation, bandwidthHz, sqOpen, sqClose, hangMs, enabled, prefDev, cwFilter, whisperPrompt, groupName, ctcssHz, now, now);
 
     return this.getChannel(info.lastInsertRowid);
   }
@@ -347,8 +364,8 @@ class CivicMeshDB {
     const fields = {
       freq_hz: (v) => Math.round(Number(v)),
       label: (v) => String(v).trim(),
-      modulation: (v) => (['nfm', 'am'].includes(String(v).toLowerCase()) ? String(v).toLowerCase() : 'nfm'),
-      bandwidth_hz: (v) => Math.max(4000, Math.min(50000, Math.round(Number(v)))),
+      modulation: (v) => normalizeModulation(v),
+      bandwidth_hz: (v) => Math.max(2000, Math.min(50000, Math.round(Number(v)))),
       squelch_open_db: (v) => Number(v),
       squelch_close_db: (v) => Number(v),
       hangtime_ms: (v) => Math.max(100, Math.min(10000, Math.round(Number(v)))),
@@ -357,6 +374,7 @@ class CivicMeshDB {
       cw_filter: (v) => (v ? 1 : 0),
       whisper_prompt: (v) => String(v ?? '').trim(),
       group_name: (v) => String(v ?? '').trim(),
+      ctcss_hz: (v) => normalizeCtcss(v),
     };
 
     const sets = [];
@@ -380,8 +398,8 @@ class CivicMeshDB {
     if (!numIds.length) return 0;
 
     const fields = {
-      modulation: (v) => (['nfm', 'am'].includes(String(v).toLowerCase()) ? String(v).toLowerCase() : 'nfm'),
-      bandwidth_hz: (v) => Math.max(4000, Math.min(50000, Math.round(Number(v)))),
+      modulation: (v) => normalizeModulation(v),
+      bandwidth_hz: (v) => Math.max(2000, Math.min(50000, Math.round(Number(v)))),
       squelch_open_db: (v) => Number(v),
       squelch_close_db: (v) => Number(v),
       hangtime_ms: (v) => Math.max(100, Math.min(10000, Math.round(Number(v)))),
@@ -390,6 +408,7 @@ class CivicMeshDB {
       cw_filter: (v) => (v ? 1 : 0),
       whisper_prompt: (v) => String(v ?? '').trim(),
       group_name: (v) => String(v ?? '').trim(),
+      ctcss_hz: (v) => normalizeCtcss(v),
     };
 
     const sets = [];
@@ -436,9 +455,7 @@ class CivicMeshDB {
           const clean = {
             freq_hz: freqHz,
             label: String(raw.label || '').trim() || `CH_${(freqHz / 1e6).toFixed(4)}`,
-            modulation: ['nfm', 'am'].includes(String(raw.modulation || 'nfm').toLowerCase())
-              ? String(raw.modulation || 'nfm').toLowerCase()
-              : 'nfm',
+            modulation: normalizeModulation(raw.modulation),
             bandwidth_hz: raw.bandwidth_hz !== undefined && raw.bandwidth_hz !== '' ? Number(raw.bandwidth_hz) : 12500,
             squelch_open_db: raw.squelch_open_db !== undefined && raw.squelch_open_db !== '' ? Number(raw.squelch_open_db) : 10.0,
             squelch_close_db: raw.squelch_close_db !== undefined && raw.squelch_close_db !== '' ? Number(raw.squelch_close_db) : 6.0,
@@ -451,6 +468,7 @@ class CivicMeshDB {
                 : null,
             whisper_prompt: raw.whisper_prompt !== undefined ? String(raw.whisper_prompt).trim() : '',
             group_name: raw.group_name !== undefined ? String(raw.group_name).trim() : (raw.group !== undefined ? String(raw.group).trim() : ''),
+            ctcss_hz: normalizeCtcss(raw.ctcss_hz),
           };
 
           const existing = existingList.find((c) => Math.abs(c.freq_hz - freqHz) <= 500);

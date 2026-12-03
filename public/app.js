@@ -27,6 +27,26 @@ const state = {
   groupColorMap: new Map(),
 };
 
+const CTCSS_TONES = [
+  67.0, 71.9, 74.4, 77.0, 79.7, 82.5, 85.4, 88.5, 91.5, 94.8,
+  97.4, 100.0, 103.5, 107.2, 110.9, 114.8, 118.8, 123.0, 127.3, 131.8,
+  136.5, 141.3, 146.2, 151.4, 156.7, 162.2, 167.9, 173.8, 179.9, 186.2,
+  192.8, 203.5, 210.7, 218.1, 225.7, 233.6, 241.8, 250.3,
+];
+
+(function populateCtcssSelects() {
+  const toneOpts = CTCSS_TONES.map((t) => `<option value="${t.toFixed(1)}">${t.toFixed(1)} Hz</option>`).join('');
+  const chSel = document.getElementById('ch-ctcss');
+  if (chSel) chSel.innerHTML = '<option value="">Carrier Squelch (Detect Only)</option>' + toneOpts;
+  const bulkSel = document.getElementById('bulk-ctcss');
+  if (bulkSel) {
+    bulkSel.innerHTML =
+      '<option value="__keep__">— Keep existing —</option>' +
+      '<option value="">Carrier Squelch (None)</option>' +
+      toneOpts;
+  }
+})();
+
 // ---- Helpers ----
 function fmtMHz(hz) {
   const n = Number(hz || 0);
@@ -588,7 +608,8 @@ function renderSignalBar() {
     }
 
     if (isMonitoring) {
-      card.querySelector('.sig-snr').textContent = `SNR: ${snr.toFixed(1)} dB`;
+      const plTag = live && live.detected_ctcss_hz ? ` · PL ${Number(live.detected_ctcss_hz).toFixed(1)}` : '';
+      card.querySelector('.sig-snr').textContent = `SNR: ${snr.toFixed(1)} dB${plTag}`;
       card.querySelector('.sig-nf').textContent = `NF: ${nf.toFixed(1)}`;
       card.querySelector('.sig-rssi').textContent = `RSSI: ${rssi.toFixed(1)}`;
     } else {
@@ -955,7 +976,7 @@ function renderChannels() {
           ${c.whisper_prompt ? `<div class="small muted" title="${esc(c.whisper_prompt)}" style="max-width:260px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Prompt: ${esc(c.whisper_prompt)}</div>` : ''}
         </td>
         <td>${groupPillHtml(c.group_name)}</td>
-        <td>${esc(c.modulation.toUpperCase())} / ${(c.bandwidth_hz / 1000).toFixed(1)} kHz</td>
+        <td>${esc(c.modulation.toUpperCase())} / ${(c.bandwidth_hz / 1000).toFixed(1)} kHz${c.ctcss_hz ? `<div class="small mono muted">PL ${Number(c.ctcss_hz).toFixed(1)} Hz</div>` : ''}</td>
         <td class="mono">${Number(c.squelch_open_db).toFixed(1)} / ${Number(c.squelch_close_db).toFixed(1)} dB</td>
         <td class="mono">${c.hangtime_ms} ms</td>
         <td><input type="checkbox" class="ch-toggle-cw" ${c.cw_filter ? 'checked' : ''} /></td>
@@ -1006,6 +1027,7 @@ function renderChannels() {
       document.getElementById('ch-group').value = ch.group_name || '';
       document.getElementById('ch-mod').value = ch.modulation;
       document.getElementById('ch-bw').value = ch.bandwidth_hz;
+      document.getElementById('ch-ctcss').value = ch.ctcss_hz != null ? Number(ch.ctcss_hz).toFixed(1) : '';
       document.getElementById('ch-sq-open').value = ch.squelch_open_db;
       document.getElementById('ch-sq-open-val').textContent = Number(ch.squelch_open_db).toFixed(1);
       document.getElementById('ch-sq-close').value = ch.squelch_close_db;
@@ -1727,6 +1749,13 @@ document.getElementById('ch-sq-open').addEventListener('input', (e) => {
 document.getElementById('ch-sq-close').addEventListener('input', (e) => {
   document.getElementById('ch-sq-close-val').textContent = Number(e.target.value).toFixed(1);
 });
+document.getElementById('ch-mod').addEventListener('change', (e) => {
+  // Auto-suggest appropriate default bandwidth when adding a new channel
+  if (document.getElementById('ch-id').value) return;
+  const defaults = { nfm: 12500, fm: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000, pocsag: 12500, aprs: 12500, eas: 25000 };
+  const bw = defaults[e.target.value];
+  if (bw) document.getElementById('ch-bw').value = String(bw);
+});
 
 function resetChannelForm() {
   document.getElementById('ch-form-title').textContent = 'Add Channel';
@@ -1734,6 +1763,7 @@ function resetChannelForm() {
   document.getElementById('ch-id').value = '';
   document.getElementById('channel-form').reset();
   document.getElementById('ch-bw').value = '12500';
+  document.getElementById('ch-ctcss').value = '';
   document.getElementById('ch-sq-open').value = '10.0';
   document.getElementById('ch-sq-open-val').textContent = '10.0';
   document.getElementById('ch-sq-close').value = '6.0';
@@ -1853,6 +1883,7 @@ function openBulkChModal() {
   document.getElementById('bulk-sq-close').value = '6.0';
   document.getElementById('bulk-sq-close-val').textContent = '6.0';
   document.getElementById('bulk-pref-dev').value = '__keep__';
+  document.getElementById('bulk-ctcss').value = '__keep__';
   document.getElementById('bulk-apply-group').checked = false;
   document.getElementById('bulk-group').disabled = true;
   document.getElementById('bulk-group').value = '';
@@ -1910,6 +1941,8 @@ document.getElementById('bulk-ch-form').addEventListener('submit', async (e) => 
   if (hangVal !== '') patch.hangtime_ms = Number(hangVal);
   const modVal = document.getElementById('bulk-mod').value;
   if (modVal !== '') patch.modulation = modVal;
+  const ctcssVal = document.getElementById('bulk-ctcss').value;
+  if (ctcssVal !== '__keep__') patch.ctcss_hz = ctcssVal === '' ? null : Number(ctcssVal);
   const prefVal = document.getElementById('bulk-pref-dev').value;
   if (prefVal !== '__keep__') patch.preferred_device_id = prefVal === '' ? null : Number(prefVal);
   const cwVal = document.getElementById('bulk-cw').value;
@@ -1955,6 +1988,7 @@ document.getElementById('channel-form').addEventListener('submit', async (e) => 
     group_name: document.getElementById('ch-group').value.trim(),
     modulation: document.getElementById('ch-mod').value,
     bandwidth_hz: Number(document.getElementById('ch-bw').value),
+    ctcss_hz: document.getElementById('ch-ctcss').value === '' ? null : Number(document.getElementById('ch-ctcss').value),
     squelch_open_db: Number(document.getElementById('ch-sq-open').value),
     squelch_close_db: Number(document.getElementById('ch-sq-close').value),
     hangtime_ms: Number(document.getElementById('ch-hang').value),

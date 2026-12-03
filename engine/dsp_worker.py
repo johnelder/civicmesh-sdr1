@@ -23,6 +23,7 @@ import math
 import os
 import queue
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -61,6 +62,128 @@ QUEUE_DIR = os.path.join(APP_ROOT, "data", "queue")
 RECORDINGS_DIR = os.path.join(APP_ROOT, "data", "recordings")
 LOG_DIR = os.path.join(APP_ROOT, "logs")
 AUDIO_RATE = 16_000
+MULTIMON_RATE = 22_050
+MULTIMON_BIN = shutil.which("multimon-ng") or (
+    "/usr/local/bin/multimon-ng" if os.path.exists("/usr/local/bin/multimon-ng") else None
+)
+DIGITAL_TEXT_MODES = {"pocsag", "aprs", "eas", "cw"}
+
+# 38 Standard EIA CTCSS / PL Tones (Hz)
+CTCSS_TONES = np.array(
+    [
+        67.0, 71.9, 74.4, 77.0, 79.7, 82.5, 85.4, 88.5, 91.5, 94.8,
+        97.4, 100.0, 103.5, 107.2, 110.9, 114.8, 118.8, 123.0, 127.3, 131.8,
+        136.5, 141.3, 146.2, 151.4, 156.7, 162.2, 167.9, 173.8, 179.9, 186.2,
+        192.8, 203.5, 210.7, 218.1, 225.7, 233.6, 241.8, 250.3,
+    ],
+    dtype=np.float64,
+)
+
+
+def detect_ctcss_tone(raw_fm: np.ndarray, fs: float) -> Optional[float]:
+    """Fast vectorized DFT detector for standard 38 EIA CTCSS/PL tones (67.0-250.3 Hz)
+    on pre-bandpass FM discriminator output."""
+    if raw_fm.size < int(fs * 0.12):
+        return None
+    decim = max(1, int(round(fs / 2000.0)))
+    n_blocks = raw_fm.size // decim
+    if n_blocks < 160:
+        return None
+    # Boxcar decimate to ~2 kHz (Nyquist 1 kHz >> 250.3 Hz)
+    y = raw_fm[: n_blocks * decim].reshape(n_blocks, decim).mean(axis=1)
+    y = y - float(np.mean(y))
+    fs_d = fs / float(decim)
+    win = np.hanning(y.size)
+    yw = y * win
+
+    # Compute exact DFT projection at all 38 CTCSS frequencies
+    t = np.arange(y.size, dtype=np.float64) / fs_d
+    # Matrix (38, N) complex projection
+    phases = -2.0 * np.pi * CTCSS_TONES[:, None] * t[None, :]
+    proj = np.abs(np.cos(phases) @ yw + 1j * (np.sin(phases) @ yw))
+    powers = proj * proj
+    pk_idx = int(np.argmax(powers))
+    pk_pow = float(powers[pk_idx])
+
+    # Compare against total energy in sub-audible 60-260 Hz band
+    spec = np.abs(np.fft.rfft(yw)) ** 2
+    freqs = np.fft.rfftfreq(y.size, d=1.0 / fs_d)
+    sub_mask = (freqs >= 60.0) & (freqs <= 260.0)
+    sub_total = float(np.sum(spec[sub_mask])) + 1e-12
+    tone_ratio = pk_pow / sub_total
+
+    # Require dominant narrowband PL tone (>38% of 60-260 Hz energy) and non-trivial amplitude
+    rms_tone = math.sqrt(pk_pow) / (0.5 * float(np.sum(win)) + 1e-9)
+    if tone_ratio >= 0.38 and rms_tone >= 0.03:
+        return float(CTCSS_TONES[pk_idx])
+    return None
+
+
+def resample_linear_1d(sig: np.ndarray, src_fs: float, dst_fs: float) -> np.ndarray:
+    if sig.size == 0:
+        return np.empty(0, dtype=np.float32)
+    if abs(src_fs - dst_fs) < 1.0:
+        return sig.astype(np.float32, copy=False)
+    n_in = sig.size
+    target_n = max(1, int(round(n_in * dst_fs / src_fs)))
+    x_new = np.linspace(0.0, n_in - 1.0, target_n, dtype=np.float64)
+    idx0 = x_new.astype(np.intp)
+    idx1 = np.minimum(idx0 + 1, n_in - 1)
+    frac = x_new - idx0
+    return (sig[idx0] * (1.0 - frac) + sig[idx1] * frac).astype(np.float32)
+
+
+def run_multimon_ng(mode: str, audio_22k: np.ndarray) -> Tuple[str, str]:
+    """Decode POCSAG/FLEX, APRS (AFSK1200), NOAA EAS/SAME, or CW via multimon-ng raw 22050 Hz stdin.
+    Returns (decoded_text, decoder_label)."""
+    if not MULTIMON_BIN:
+        return f"[multimon-ng not installed on host for {mode}]", f"multimon-ng ({mode})"
+    if audio_22k.size < 1000:
+        return "", f"multimon-ng ({mode})"
+
+    mode_l = mode.lower()
+    args = [MULTIMON_BIN, "-t", "raw", "-q"]
+    if mode_l == "pocsag":
+        args.extend(["-e", "-u", "-a", "POCSAG512", "-a", "POCSAG1200", "-a", "POCSAG2400", "-a", "FLEX"])
+    elif mode_l == "aprs":
+        args.extend(["-A", "-a", "AFSK1200"])
+    elif mode_l == "eas":
+        args.extend(["-a", "EAS"])
+    elif mode_l == "cw":
+        args.extend(["-a", "MORSE_CW"])
+    else:
+        return "", f"multimon-ng ({mode_l})"
+    args.append("-")
+
+    # Normalize & convert float32 -> signed 16-bit LE PCM
+    peak = float(np.max(np.abs(audio_22k)) + 1e-9)
+    scaled = np.clip(audio_22k / max(peak, 0.25) * 0.85, -1.0, 1.0)
+    pcm16 = (scaled * 32767.0).astype("<i2").tobytes()
+
+    try:
+        proc = subprocess.run(
+            args,
+            input=pcm16,
+            capture_output=True,
+            timeout=15,
+            check=False,
+        )
+        raw_out = proc.stdout.decode("utf-8", "replace")
+        lines = []
+        seen = set()
+        for line in raw_out.splitlines():
+            clean = line.strip()
+            if not clean:
+                continue
+            if clean.startswith("Enabled demodulators:") or clean.startswith("multimon-ng"):
+                continue
+            if clean not in seen:
+                seen.add(clean)
+                lines.append(clean)
+        return "\n".join(lines), f"multimon-ng ({mode_l})"
+    except Exception as exc:
+        log.warning("multimon-ng (%s) error: %s", mode_l, exc)
+        return f"[multimon-ng error: {exc}]", f"multimon-ng ({mode_l})"
 
 os.makedirs(QUEUE_DIR, exist_ok=True)
 os.makedirs(RECORDINGS_DIR, exist_ok=True)
@@ -191,6 +314,8 @@ class ChannelPipeline:
         self.squelch_close_db = float(channel.get("squelch_close_db") or 6.0)
         self.hangtime_ms = int(channel.get("hangtime_ms") or 1200)
         self.cw_filter = int(channel.get("cw_filter") if channel.get("cw_filter") is not None else 1)
+        raw_ctcss = channel.get("ctcss_hz")
+        self.ctcss_hz: Optional[float] = float(raw_ctcss) if raw_ctcss not in (None, "") else None
         self.device_id = device_id
 
         self.fs_ch = float(fs_ch)
@@ -198,13 +323,18 @@ class ChannelPipeline:
         self.min_tx_sec = max(0.15, float(min_tx_ms) / 1000.0)
         self.max_tx_sec = max(5.0, float(max_tx_sec))
 
-        # Fast resampling plan from fs_ch -> 16000 Hz (audio is already 300-3400 Hz bandlimited)
+        # Fast resampling plan from fs_ch -> 16000 Hz (audio is already bandlimited)
         self.exact_2x = abs(self.fs_ch - (2.0 * AUDIO_RATE)) < 1.0
         self.exact_1x = abs(self.fs_ch - AUDIO_RATE) < 1.0
 
-        # NFM demodulator state
+        # FM/NFM/Data demodulator state
         self.prev_iq = np.complex64(1.0 + 0.0j)
-        max_dev = 2500.0 if self.bandwidth_hz <= 15000 else 5000.0
+        if self.modulation in ("fm", "eas"):
+            max_dev = 5000.0
+        elif self.modulation == "pocsag":
+            max_dev = 4500.0
+        else:
+            max_dev = 2500.0 if self.bandwidth_hz <= 15000 else 5000.0
         self.fm_gain = float(self.fs_ch / (2.0 * np.pi * max_dev))
 
         # 75 us de-emphasis IIR filter
@@ -214,17 +344,41 @@ class ChannelPipeline:
         self.deemph_a = np.array([1.0, -(1.0 - alpha)], dtype=np.float64)
         self.deemph_zi = np.zeros(1, dtype=np.float64)
 
-        # AM DC blocker
+        # AM / SSB / CW state
         self.am_dc = 0.0
+        self.ssb_phase = 0.0
+        self.cw_bfo_phase = 0.0
+        self.agc_env = 0.05
+
+        nyq = self.fs_ch * 0.5
+        # Weaver SSB lowpass (6th-order 1350 Hz -> sharp 300-3000 Hz sideband around 1650 Hz center)
+        self.ssb_lp_sos = sp_signal.butter(6, min(1350.0, nyq * 0.8), btype="lowpass", fs=self.fs_ch, output="sos")
+        self.ssb_zi_re = np.zeros((self.ssb_lp_sos.shape[0], 2), dtype=np.float64)
+        self.ssb_zi_im = np.zeros((self.ssb_lp_sos.shape[0], 2), dtype=np.float64)
+
+        # CW narrow complex lowpass (+/-350 Hz before 700 Hz BFO)
+        self.cw_lp_sos = sp_signal.butter(4, min(350.0, nyq * 0.5), btype="lowpass", fs=self.fs_ch, output="sos")
+        self.cw_zi_re = np.zeros((self.cw_lp_sos.shape[0], 2), dtype=np.float64)
+        self.cw_zi_im = np.zeros((self.cw_lp_sos.shape[0], 2), dtype=np.float64)
+
+        # POCSAG wide FSK baseband filter (15-5000 Hz, no de-emphasis!)
+        self.pocsag_sos = sp_signal.butter(
+            3, [15.0, min(5000.0, nyq * 0.9)], btype="bandpass", fs=self.fs_ch, output="sos"
+        )
+        self.pocsag_zi = np.zeros((self.pocsag_sos.shape[0], 2), dtype=np.float64)
 
         # 300-3400 Hz voice bandpass SOS filter
-        nyq = self.fs_ch * 0.5
         hi_cut = min(3400.0, nyq * 0.9)
         lo_cut = min(300.0, hi_cut * 0.5)
         self.bp_sos = sp_signal.butter(
             4, [lo_cut, hi_cut], btype="bandpass", fs=self.fs_ch, output="sos"
         )
         self.bp_zi = np.zeros((self.bp_sos.shape[0], 2), dtype=np.float64)
+
+        # CTCSS & digital data clip buffers
+        self.detected_ctcss_hz: Optional[float] = None
+        self.tx_ctcss_votes: List[float] = []
+        self.digital_chunks_22k: List[np.ndarray] = []
 
         # Rolling 25th-percentile noise floor estimator (~25-30s history)
         self.noise_history: deque = deque(maxlen=400)
@@ -294,6 +448,8 @@ class ChannelPipeline:
         self.squelch_close_db = float(channel.get("squelch_close_db") or 6.0)
         self.hangtime_ms = int(channel.get("hangtime_ms") or 1200)
         self.cw_filter = int(channel.get("cw_filter") if channel.get("cw_filter") is not None else 1)
+        raw_ctcss = channel.get("ctcss_hz")
+        self.ctcss_hz = float(raw_ctcss) if raw_ctcss not in (None, "") else None
         if global_offset_db is not None:
             self.global_offset_db = max(-3.0, min(6.0, float(global_offset_db)))
 
@@ -331,19 +487,63 @@ class ChannelPipeline:
         self.prev_iq = np.complex64(1.0 + 0.0j)
         self.deemph_zi[:] = 0.0
         self.bp_zi[:] = 0.0
+        self.ssb_zi_re[:] = 0.0
+        self.ssb_zi_im[:] = 0.0
+        self.cw_zi_re[:] = 0.0
+        self.cw_zi_im[:] = 0.0
+        self.pocsag_zi[:] = 0.0
         self.am_dc = 0.0
+        self.ssb_phase = 0.0
+        self.cw_bfo_phase = 0.0
+        self.agc_env = 0.05
+        self.tx_ctcss_votes = []
+        self.digital_chunks_22k = []
+
+    def _apply_agc(self, audio: np.ndarray) -> np.ndarray:
+        rms = float(np.sqrt(np.mean(audio * audio) + 1e-12))
+        alpha = 0.35 if rms > self.agc_env else 0.08
+        self.agc_env = (1.0 - alpha) * self.agc_env + alpha * max(rms, 1e-5)
+        gain = min(25.0, 0.25 / (self.agc_env + 1e-5))
+        return audio * gain
 
     def _demodulate(self, iq: np.ndarray) -> np.ndarray:
         if iq.size == 0:
             return np.empty(0, dtype=np.float32)
 
-        if self.modulation == "am":
+        mod = self.modulation
+        n = iq.size
+
+        if mod == "am":
             env = np.abs(iq).astype(np.float64)
             mean_val = float(np.mean(env))
             self.am_dc = 0.9 * self.am_dc + 0.1 * mean_val
             raw = (env - self.am_dc) / (self.am_dc + 1e-4)
+            voice, self.bp_zi = sp_signal.sosfilt(self.bp_sos, raw, zi=self.bp_zi)
+        elif mod in ("usb", "lsb"):
+            # Weaver single-sideband demodulator: >50 dB opposite-sideband rejection
+            sign = 1.0 if mod == "usb" else -1.0
+            omega = 2.0 * np.pi * 1650.0 / self.fs_ch
+            phases = self.ssb_phase + omega * np.arange(n, dtype=np.float64)
+            self.ssb_phase = float((self.ssb_phase + omega * n) % (2.0 * np.pi))
+            mix_dn = np.exp(-1j * sign * phases)
+            shifted = iq.astype(np.complex128) * mix_dn
+            re_f, self.ssb_zi_re = sp_signal.sosfilt(self.ssb_lp_sos, shifted.real, zi=self.ssb_zi_re)
+            im_f, self.ssb_zi_im = sp_signal.sosfilt(self.ssb_lp_sos, shifted.imag, zi=self.ssb_zi_im)
+            mix_up = np.exp(1j * sign * phases)
+            voice = self._apply_agc(((re_f + 1j * im_f) * mix_up).real)
+        elif mod == "cw":
+            # Narrow +/-350 Hz complex filter + 700 Hz BFO beat tone
+            iq128 = iq.astype(np.complex128)
+            re_f, self.cw_zi_re = sp_signal.sosfilt(self.cw_lp_sos, iq128.real, zi=self.cw_zi_re)
+            im_f, self.cw_zi_im = sp_signal.sosfilt(self.cw_lp_sos, iq128.imag, zi=self.cw_zi_im)
+            omega = 2.0 * np.pi * 700.0 / self.fs_ch
+            phases = self.cw_bfo_phase + omega * np.arange(n, dtype=np.float64)
+            self.cw_bfo_phase = float((self.cw_bfo_phase + omega * n) % (2.0 * np.pi))
+            voice = self._apply_agc(((re_f + 1j * im_f) * np.exp(1j * phases)).real)
+            if self.squelch_open:
+                self.digital_chunks_22k.append(resample_linear_1d(voice, self.fs_ch, MULTIMON_RATE))
         else:
-            # Vectorized NFM quadrature discriminator (atan2 phase difference)
+            # FM family: nfm, fm, pocsag, aprs, eas
             prev_arr = np.empty_like(iq)
             prev_arr[0] = self.prev_iq
             prev_arr[1:] = iq[:-1]
@@ -351,27 +551,35 @@ class ChannelPipeline:
             prod = iq * np.conj(prev_arr)
             dphi = np.angle(prod).astype(np.float64)
             raw_fm = dphi * self.fm_gain
-            # 75 us de-emphasis
+
+            # Live CTCSS/PL tone detection on pre-bandpass FM discriminator output
+            if mod in ("nfm", "fm") and self.squelch_open:
+                tone = detect_ctcss_tone(raw_fm, self.fs_ch)
+                if tone is not None:
+                    self.detected_ctcss_hz = tone
+                    self.tx_ctcss_votes.append(tone)
+
+            # Capture clean un-deemphasized 22050 Hz stream for multimon-ng data modes
+            if mod == "pocsag" and self.squelch_open:
+                fsk_raw, self.pocsag_zi = sp_signal.sosfilt(self.pocsag_sos, raw_fm, zi=self.pocsag_zi)
+                self.digital_chunks_22k.append(resample_linear_1d(fsk_raw, self.fs_ch, MULTIMON_RATE))
+            elif mod in ("aprs", "eas") and self.squelch_open:
+                # AFSK/EAS decodes best without 75 us de-emphasis rolloff
+                self.digital_chunks_22k.append(resample_linear_1d(raw_fm, self.fs_ch, MULTIMON_RATE))
+
+            # 75 us de-emphasis + 300-3400 Hz bandpass for audible MP3 & Whisper
             raw, self.deemph_zi = sp_signal.lfilter(
                 self.deemph_b, self.deemph_a, raw_fm, zi=self.deemph_zi
             )
+            voice, self.bp_zi = sp_signal.sosfilt(self.bp_sos, raw, zi=self.bp_zi)
 
-        # 300-3400 Hz voice bandpass
-        voice, self.bp_zi = sp_signal.sosfilt(self.bp_sos, raw, zi=self.bp_zi)
-
-        # Resample to 16 kHz mono float32 (already 300-3400 Hz bandlimited, well below 8 kHz Nyquist)
+        # Resample to 16 kHz mono float32
         if self.exact_1x:
             audio_16k = voice.astype(np.float32)
         elif self.exact_2x:
             audio_16k = voice[::2].astype(np.float32)
         else:
-            n_in = len(voice)
-            target_n = max(1, int(round(n_in * AUDIO_RATE / self.fs_ch)))
-            x_new = np.linspace(0.0, n_in - 1.0, target_n, dtype=np.float64)
-            idx0 = x_new.astype(np.intp)
-            idx1 = np.minimum(idx0 + 1, n_in - 1)
-            frac = x_new - idx0
-            audio_16k = (voice[idx0] * (1.0 - frac) + voice[idx1] * frac).astype(np.float32)
+            audio_16k = resample_linear_1d(voice, self.fs_ch, AUDIO_RATE)
 
         # Soft limiter so loud transmissions don't clip harshly
         np.clip(audio_16k, -1.5, 1.5, out=audio_16k)
@@ -468,6 +676,33 @@ class ChannelPipeline:
         self.recording_chunks = []
         self.recorded_samples = 0
 
+        raw_22k = (
+            np.concatenate(self.digital_chunks_22k)
+            if self.digital_chunks_22k
+            else np.empty(0, dtype=np.float32)
+        )
+        self.digital_chunks_22k = []
+
+        ctcss_votes = list(self.tx_ctcss_votes)
+        self.tx_ctcss_votes = []
+        self.detected_ctcss_hz = None
+        detected_ctcss: Optional[float] = None
+        if ctcss_votes:
+            vals, counts = np.unique(ctcss_votes, return_counts=True)
+            detected_ctcss = float(vals[int(np.argmax(counts))])
+
+        # Optional CTCSS / PL Tone Squelch gate on NFM/FM channels
+        if self.ctcss_hz is not None and self.modulation in ("nfm", "fm"):
+            matched = any(abs(v - self.ctcss_hz) <= 1.5 for v in ctcss_votes)
+            if not matched:
+                log.debug(
+                    "Discarded %s clip: required CTCSS %.1f Hz not detected (saw %s)",
+                    self.label,
+                    self.ctcss_hz,
+                    detected_ctcss,
+                )
+                return None
+
         # Trim excessive silent hang tail while keeping 250 ms natural release
         excess_hang_ms = max(0.0, self.hang_elapsed_ms - 250.0)
         trim_samples = int(round(AUDIO_RATE * excess_hang_ms / 1000.0))
@@ -486,7 +721,7 @@ class ChannelPipeline:
 
         is_cw = False
         cw_metrics: Dict[str, float] = {}
-        if self.cw_filter:
+        if self.cw_filter and self.modulation not in DIGITAL_TEXT_MODES:
             is_cw, cw_metrics = detect_cw_burst(full_audio, AUDIO_RATE)
 
         started_dt = self.tx_started_utc or datetime.now(timezone.utc)
@@ -494,11 +729,14 @@ class ChannelPipeline:
             "channel_id": self.channel_id,
             "label": self.label,
             "freq_hz": self.freq_hz,
+            "modulation": self.modulation,
             "started_dt": started_dt,
             "duration_sec": duration_sec,
             "peak_snr_db": self.tx_peak_snr_db,
             "noise_floor_db": self.tx_noise_floor_db,
             "audio_16k": full_audio,
+            "raw_22k": raw_22k,
+            "detected_ctcss_hz": detected_ctcss,
             "is_cw": is_cw,
             "cw_metrics": cw_metrics,
         }
@@ -521,6 +759,8 @@ class ChannelPipeline:
             "global_offset_db": round(self.global_offset_db, 1),
             "calibrating": self.calibrating,
             "cal_remaining_sec": cal_rem,
+            "ctcss_hz": self.ctcss_hz,
+            "detected_ctcss_hz": self.detected_ctcss_hz,
             "squelch_open": self.squelch_open,
             "recording": self.squelch_open,
         }
@@ -738,8 +978,18 @@ class AudioClipWriter(threading.Thread):
             min_whisper_snr_db = 10.0
 
         peak_snr_db = float(clip["peak_snr_db"])
-        low_snr_skip = (not clip["is_cw"]) and (peak_snr_db < min_whisper_snr_db)
-        should_queue_stt = (not clip["is_cw"]) and (not low_snr_skip)
+        mod = (clip.get("modulation") or "nfm").lower()
+        is_digital_mode = mod in DIGITAL_TEXT_MODES
+        low_snr_skip = (not clip["is_cw"]) and (not is_digital_mode) and (peak_snr_db < min_whisper_snr_db)
+        should_queue_stt = (not clip["is_cw"]) and (not is_digital_mode) and (not low_snr_skip)
+
+        digital_text = ""
+        digital_model = ""
+        if is_digital_mode:
+            raw_22k = clip.get("raw_22k")
+            if raw_22k is None or raw_22k.size < 500:
+                raw_22k = resample_linear_1d(clip["audio_16k"], AUDIO_RATE, MULTIMON_RATE)
+            digital_text, digital_model = run_multimon_ng(mod, raw_22k)
 
         started_dt: datetime = clip["started_dt"]
         local_dt = started_dt.astimezone()
@@ -797,19 +1047,29 @@ class AudioClipWriter(threading.Thread):
                 os.replace(wav_tmp_path, os.path.join(RECORDINGS_DIR, fallback_wav))
                 final_filename = fallback_wav
 
-        if clip["is_cw"]:
+        if is_digital_mode:
+            status = "done"
+            init_transcript = digital_text if digital_text else f"[No valid {mod.upper()} frames decoded]"
+            model_used = digital_model
+        elif clip["is_cw"]:
             status = "filtered_cw"
             init_transcript = "[CW/Morse ID Filtered]"
+            model_used = ""
         elif low_snr_skip:
             status = "skipped_low_snr"
             init_transcript = f"[Skipped auto-Whisper: SNR {peak_snr_db:.1f} dB < {min_whisper_snr_db:.1f} dB]"
+            model_used = ""
         else:
             status = "queued"
             init_transcript = ""
+            model_used = ""
+
+        pl_hz = clip.get("detected_ctcss_hz")
+        clip_label = f"{clip['label']} [PL {pl_hz:.1f}]" if pl_hz else clip["label"]
 
         tx_id = self.db.insert_transcription(
             channel_id=clip["channel_id"],
-            label=clip["label"],
+            label=clip_label,
             freq_hz=freq_hz,
             started_at=started_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
             duration_sec=clip["duration_sec"],
@@ -818,6 +1078,7 @@ class AudioClipWriter(threading.Thread):
             filename=final_filename,
             status=status,
             transcript=init_transcript,
+            model_used=model_used,
         )
 
         # Write tiny sidecar JSON alongside queue WAV so stt_worker knows exact tx_id immediately
@@ -851,7 +1112,7 @@ class AudioClipWriter(threading.Thread):
                     "transcription": {
                         "id": tx_id,
                         "channel_id": clip["channel_id"],
-                        "label": clip["label"],
+                        "label": clip_label,
                         "freq_hz": freq_hz,
                         "started_at": started_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
                         "duration_sec": round(clip["duration_sec"], 2),
@@ -859,6 +1120,7 @@ class AudioClipWriter(threading.Thread):
                         "noise_floor_db": round(clip["noise_floor_db"], 2),
                         "filename": final_filename,
                         "status": status,
+                        "model_used": model_used,
                         "transcript": init_transcript,
                     },
                 }

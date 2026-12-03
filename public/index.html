@@ -158,15 +158,28 @@
             <datalist id="ch-group-list"></datalist>
           </label>
           <label>
-            Modulation
+            Modulation / Decoder
             <select id="ch-mod">
-              <option value="nfm">NFM (Narrowband FM)</option>
+              <option value="nfm">NFM (Narrowband FM 12.5 kHz)</option>
+              <option value="fm">FM (Wideband FM 25 kHz / NOAA / Marine)</option>
               <option value="am">AM (Airband)</option>
+              <option value="usb">USB (Upper Sideband SSB)</option>
+              <option value="lsb">LSB (Lower Sideband SSB)</option>
+              <option value="cw">CW (Morse Code Decoder)</option>
+              <option value="pocsag">POCSAG / FLEX (Pager Decoder)</option>
+              <option value="aprs">APRS / AX.25 (Packet Decoder)</option>
+              <option value="eas">EAS / SAME (NOAA Alert Decoder)</option>
             </select>
           </label>
           <label>
             Bandwidth (Hz)
-            <input type="number" id="ch-bw" value="12500" min="4000" max="50000" step="500" />
+            <input type="number" id="ch-bw" value="12500" min="2000" max="50000" step="500" />
+          </label>
+          <label>
+            CTCSS / PL Tone Squelch (NFM/FM)
+            <select id="ch-ctcss">
+              <option value="">Carrier Squelch (Detect Only)</option>
+            </select>
           </label>
           <label>
             Squelch Open SNR (dB): <span id="ch-sq-open-val">10.0</span>
@@ -255,8 +268,8 @@
           <p class="muted small" style="margin-bottom:12px">
             Supports CSV exported from CivicMesh or any custom CSV with <code>freq_mhz</code> (or <code>freq_hz</code>)
             and <code>label</code> columns. Optional columns: <code>group_name</code> (or <code>group</code>),
-            <code>modulation</code>, <code>bandwidth_hz</code>, <code>squelch_open_db</code>,
-            <code>squelch_close_db</code>, <code>hangtime_ms</code>, <code>enabled</code>, <code>cw_filter</code>,
+            <code>modulation</code> (nfm/fm/am/usb/lsb/cw/pocsag/aprs/eas), <code>bandwidth_hz</code>, <code>squelch_open_db</code>,
+            <code>squelch_close_db</code>, <code>hangtime_ms</code>, <code>enabled</code>, <code>cw_filter</code>, <code>ctcss_hz</code>,
             <code>preferred_device_id</code>, <code>whisper_prompt</code>.
           </p>
           <form id="import-ch-form" class="form-grid">
@@ -312,7 +325,7 @@
             </label>
             <label>
               Bandwidth (Hz)
-              <input type="number" id="bulk-bw" placeholder="Keep existing (e.g. 12500)" min="4000" max="50000"
+              <input type="number" id="bulk-bw" placeholder="Keep existing (e.g. 12500)" min="2000" max="50000"
                 step="500" />
             </label>
             <label>
@@ -321,11 +334,25 @@
                 step="100" />
             </label>
             <label>
-              Modulation
+              Modulation / Decoder
               <select id="bulk-mod">
                 <option value="">— Keep existing —</option>
-                <option value="nfm">NFM (Narrowband FM)</option>
+                <option value="nfm">NFM (Narrowband FM 12.5 kHz)</option>
+                <option value="fm">FM (Standard FM 25 kHz)</option>
                 <option value="am">AM (Airband)</option>
+                <option value="usb">USB (Upper Sideband SSB)</option>
+                <option value="lsb">LSB (Lower Sideband SSB)</option>
+                <option value="cw">CW (Morse Decoder)</option>
+                <option value="pocsag">POCSAG / FLEX (Pager)</option>
+                <option value="aprs">APRS / AX.25 (Packet)</option>
+                <option value="eas">EAS / SAME (Weather Alert)</option>
+              </select>
+            </label>
+            <label>
+              CTCSS / PL Tone Squelch
+              <select id="bulk-ctcss">
+                <option value="__keep__">— Keep existing —</option>
+                <option value="">Carrier Squelch (None)</option>
               </select>
             </label>
             <label>
@@ -441,7 +468,14 @@
             Default Promote Modulation
             <select id="disc-mod">
               <option value="nfm">NFM</option>
+              <option value="fm">FM (25 kHz)</option>
               <option value="am">AM</option>
+              <option value="usb">USB</option>
+              <option value="lsb">LSB</option>
+              <option value="cw">CW</option>
+              <option value="pocsag">POCSAG / FLEX</option>
+              <option value="aprs">APRS</option>
+              <option value="eas">EAS / SAME</option>
             </select>
           </label>
           <label class="checkbox-field">

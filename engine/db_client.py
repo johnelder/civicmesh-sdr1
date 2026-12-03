@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS channels (
     cw_filter INTEGER NOT NULL DEFAULT 1,
     whisper_prompt TEXT NOT NULL DEFAULT '',
     group_name TEXT NOT NULL DEFAULT '',
+    ctcss_hz REAL DEFAULT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -199,6 +200,8 @@ class DBClient:
                 conn.execute("ALTER TABLE channels ADD COLUMN whisper_prompt TEXT NOT NULL DEFAULT ''")
             if "group_name" not in cols:
                 conn.execute("ALTER TABLE channels ADD COLUMN group_name TEXT NOT NULL DEFAULT ''")
+            if "ctcss_hz" not in cols:
+                conn.execute("ALTER TABLE channels ADD COLUMN ctcss_hz REAL DEFAULT NULL")
             for k, v in DEFAULT_SETTINGS.items():
                 conn.execute(
                     "INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)",
