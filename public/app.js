@@ -8,6 +8,8 @@ const state = {
   models: [],
   workers: { dsp: {}, stt: {} },
   telemetry: { devices: [], channels: [] },
+  sigViewMode: localStorage.getItem('civicmesh_sig_view') === 'graph' ? 'graph' : 'bar',
+  sigHistory: new Map(), // channel_id -> [{ t, snr, open }]
   discovery: { active: false, bins_db: [], max_hold_db: [] },
   discoveredSignals: [],
   localMaxHold: null,
@@ -98,6 +100,178 @@ function renderHeader() {
 
 // ---- Rendering: Live Signal Bar ----
 const sigSquelchTimers = new Map();
+const SIG_HISTORY_MS = 30000;
+
+function recordSignalHistory(enabledChannels, liveById) {
+  const now = Date.now();
+  const cutoff = now - SIG_HISTORY_MS - 2000;
+  for (const ch of enabledChannels) {
+    const chId = Number(ch.id);
+    const live = liveById.get(chId);
+    let arr = state.sigHistory.get(chId);
+    if (!arr) {
+      arr = [];
+      state.sigHistory.set(chId, arr);
+    }
+    arr.push({
+      t: now,
+      snr: live ? Number(live.snr_db || 0) : null,
+      open: Boolean(live && live.squelch_open),
+    });
+    while (arr.length > 0 && arr[0].t < cutoff) {
+      arr.shift();
+    }
+  }
+}
+
+function drawSigCardGraph(card, chId, closeDb, openDb) {
+  const canvas = card.querySelector('.sig-graph');
+  if (!canvas) return;
+  const rect = canvas.getBoundingClientRect();
+  const cssW = Math.max(160, rect.width || 240);
+  const cssH = 68;
+  const dpr = window.devicePixelRatio || 1;
+  if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+  }
+
+  const ctx = canvas.getContext('2d');
+  ctx.save();
+  ctx.scale(dpr, dpr);
+
+  ctx.fillStyle = '#080e1a';
+  ctx.fillRect(0, 0, cssW, cssH);
+
+  const padT = 5;
+  const padB = 5;
+  const plotH = cssH - padT - padB;
+  const maxSnr = 35;
+  const snrToY = (db) => {
+    const clamped = Math.max(0, Math.min(maxSnr, db));
+    return padT + plotH * (1 - clamped / maxSnr);
+  };
+
+  // Faint horizontal dB guide lines (10, 20, 30 dB) + vertical 10s ticks
+  ctx.strokeStyle = 'rgba(51, 65, 85, 0.35)';
+  ctx.lineWidth = 1;
+  for (const db of [10, 20, 30]) {
+    const y = snrToY(db);
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(cssW, y);
+    ctx.stroke();
+  }
+  for (const frac of [1 / 3, 2 / 3]) {
+    const x = frac * cssW;
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, cssH);
+    ctx.stroke();
+  }
+
+  // Shaded hysteresis band between Close and Open
+  const yOpen = snrToY(openDb);
+  const yClose = snrToY(closeDb);
+  const yTop = Math.min(yOpen, yClose);
+  const yBot = Math.max(yOpen, yClose);
+  ctx.fillStyle = 'rgba(251, 191, 36, 0.14)';
+  ctx.fillRect(0, yTop, cssW, Math.max(1, yBot - yTop));
+
+  // Close threshold line (amber dashed)
+  ctx.save();
+  ctx.setLineDash([4, 3]);
+  ctx.strokeStyle = 'rgba(251, 191, 36, 0.85)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(0, yClose);
+  ctx.lineTo(cssW, yClose);
+  ctx.stroke();
+
+  // Open threshold line (red dashed)
+  ctx.strokeStyle = 'rgba(248, 113, 113, 0.9)';
+  ctx.beginPath();
+  ctx.moveTo(0, yOpen);
+  ctx.lineTo(cssW, yOpen);
+  ctx.stroke();
+  ctx.restore();
+
+  // Rolling 30-second SNR trace
+  const hist = state.sigHistory.get(chId) || [];
+  const now = Date.now();
+  const tStart = now - SIG_HISTORY_MS;
+
+  if (hist.length > 0) {
+    // Split into contiguous monitored segments (gaps when window_scan hops away)
+    const segments = [];
+    let cur = [];
+    for (const pt of hist) {
+      if (pt.snr === null || pt.t < tStart - 500) {
+        if (cur.length) {
+          segments.push(cur);
+          cur = [];
+        }
+      } else {
+        cur.push(pt);
+      }
+    }
+    if (cur.length) segments.push(cur);
+
+    for (const seg of segments) {
+      if (!seg.length) continue;
+
+      // Area fill
+      ctx.beginPath();
+      seg.forEach((pt, idx) => {
+        const x = ((pt.t - tStart) / SIG_HISTORY_MS) * cssW;
+        const y = snrToY(pt.snr);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      const lastX = ((seg[seg.length - 1].t - tStart) / SIG_HISTORY_MS) * cssW;
+      const firstX = ((seg[0].t - tStart) / SIG_HISTORY_MS) * cssW;
+      ctx.lineTo(lastX, cssH - padB);
+      ctx.lineTo(firstX, cssH - padB);
+      ctx.closePath();
+      const grad = ctx.createLinearGradient(0, padT, 0, cssH);
+      grad.addColorStop(0, 'rgba(56, 189, 248, 0.30)');
+      grad.addColorStop(1, 'rgba(56, 189, 248, 0.02)');
+      ctx.fillStyle = grad;
+      ctx.fill();
+
+      // Stroke line colored green while squelch open, cyan otherwise
+      ctx.lineWidth = 1.6;
+      for (let i = 1; i < seg.length; i++) {
+        const p0 = seg[i - 1];
+        const p1 = seg[i];
+        ctx.beginPath();
+        ctx.moveTo(((p0.t - tStart) / SIG_HISTORY_MS) * cssW, snrToY(p0.snr));
+        ctx.lineTo(((p1.t - tStart) / SIG_HISTORY_MS) * cssW, snrToY(p1.snr));
+        ctx.strokeStyle = p1.open ? '#22c55e' : '#38bdf8';
+        ctx.stroke();
+      }
+
+      // Leading live point dot if recent (<1s)
+      const tail = seg[seg.length - 1];
+      if (now - tail.t < 1000) {
+        const tx = ((tail.t - tStart) / SIG_HISTORY_MS) * cssW;
+        const ty = snrToY(tail.snr);
+        ctx.beginPath();
+        ctx.arc(tx, ty, 2.5, 0, Math.PI * 2);
+        ctx.fillStyle = tail.open ? '#4ade80' : '#38bdf8';
+        ctx.fill();
+      }
+    }
+  }
+
+  // Tiny subtle scale label
+  ctx.fillStyle = 'rgba(143, 163, 192, 0.55)';
+  ctx.font = '9px ui-monospace, monospace';
+  ctx.fillText('35dB', cssW - 26, 11);
+  ctx.fillText('-30s', 3, cssH - 3);
+
+  ctx.restore();
+}
 
 function updateSigCardMarkers(card, closeDb, openDb) {
   const closePct = Math.max(1, Math.min(98, (closeDb / 35) * 100));
@@ -119,6 +293,11 @@ function updateSigCardMarkers(card, closeDb, openDb) {
 
   card.querySelector('.sq-close-val').textContent = closeDb.toFixed(1);
   card.querySelector('.sq-open-val').textContent = openDb.toFixed(1);
+
+  if (state.sigViewMode === 'graph') {
+    const chId = Number(card.dataset.sigChId);
+    drawSigCardGraph(card, chId, closeDb, openDb);
+  }
 }
 
 function scheduleSigSquelchSave(chId, closeDb, openDb, immediate = false) {
@@ -175,11 +354,14 @@ function renderSignalBar() {
 
   // Always show ALL enabled channels in steady order (cards never pop in/out during window scans!)
   const enabledChannels = state.channels.filter((c) => Boolean(c.enabled));
+  grid.classList.toggle('graph-mode', state.sigViewMode === 'graph');
 
   if (enabledChannels.length === 0) {
     grid.innerHTML = '<div class="empty-state">No enabled channels. Enable channels in Channel Manager.</div>';
     return;
   }
+
+  recordSignalHistory(enabledChannels, liveById);
 
   // Remove empty-state placeholder if present
   const emptyEl = grid.querySelector('.empty-state');
@@ -224,6 +406,9 @@ function renderSignalBar() {
           <div class="sig-hyst-band"></div>
           <div class="sig-thresh sig-thresh-close"></div>
           <div class="sig-thresh sig-thresh-open"></div>
+        </div>
+        <div class="sig-graph-wrap">
+          <canvas class="sig-graph" height="68"></canvas>
         </div>
         <div class="sig-meta">
           <span class="sig-snr"></span>
@@ -306,10 +491,14 @@ function renderSignalBar() {
     fillEl.style.clipPath = `inset(0 ${(100 - pct).toFixed(1)}% 0 0 round 5px)`;
 
     // Sync sliders & dual threshold lines unless user is actively dragging this card
+    const activeOpen = card.dataset.dragging === '1' ? Number(card.querySelector('.sq-open-slider').value) : openDb;
+    const activeClose = card.dataset.dragging === '1' ? Number(card.querySelector('.sq-close-slider').value) : closeDb;
     if (card.dataset.dragging !== '1' && !sigSquelchTimers.has(chId)) {
       card.querySelector('.sq-open-slider').value = String(openDb);
       card.querySelector('.sq-close-slider').value = String(closeDb);
       updateSigCardMarkers(card, closeDb, openDb);
+    } else if (state.sigViewMode === 'graph') {
+      drawSigCardGraph(card, chId, activeClose, activeOpen);
     }
 
     if (isMonitoring) {
@@ -1462,7 +1651,29 @@ document.getElementById('btn-disc-clear-all').addEventListener('click', async ()
   await loadDiscoveredSignals();
 });
 
-window.addEventListener('resize', drawDiscoverySpectrum);
+window.addEventListener('resize', () => {
+  drawDiscoverySpectrum();
+  if (state.sigViewMode === 'graph') renderSignalBar();
+});
+
+// ---- Signal Bar / 30s Graph View Toggle ----
+function syncSigViewToggle() {
+  document.querySelectorAll('#sig-view-toggle .seg-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.view === state.sigViewMode);
+  });
+  const grid = document.getElementById('signal-grid');
+  if (grid) grid.classList.toggle('graph-mode', state.sigViewMode === 'graph');
+}
+
+document.querySelectorAll('#sig-view-toggle .seg-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    state.sigViewMode = btn.dataset.view === 'graph' ? 'graph' : 'bar';
+    localStorage.setItem('civicmesh_sig_view', state.sigViewMode);
+    syncSigViewToggle();
+    requestAnimationFrame(renderSignalBar);
+  });
+});
+syncSigViewToggle();
 
 // ---- Live WebSocket Connection ----
 function connectWS() {

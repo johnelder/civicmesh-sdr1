@@ -40,9 +40,15 @@
     <!-- TAB 1: LIVE CONSOLE & TRANSCRIPT FEED -->
     <section class="tab-panel active" id="tab-console">
       <div class="card">
-        <div class="card-header">
+        <div class="card-header wrap">
           <h2>Live Signal Bar <span class="badge badge-muted" id="signal-rate-badge">5 Hz Telemetry</span></h2>
-          <div class="muted small" id="active-window-summary">Waiting for DSP telemetry...</div>
+          <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+            <div class="muted small" id="active-window-summary">Waiting for DSP telemetry...</div>
+            <div class="seg-toggle" id="sig-view-toggle" role="group" aria-label="Signal meter view">
+              <button type="button" class="seg-btn active" data-view="bar">Bar</button>
+              <button type="button" class="seg-btn" data-view="graph">30s Graph</button>
+            </div>
+          </div>
         </div>
         <div class="signal-grid" id="signal-grid">
           <div class="empty-state">No active channels streaming yet. Enable a tuner in Tuner Deck.</div>
