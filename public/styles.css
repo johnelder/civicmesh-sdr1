@@ -576,8 +576,163 @@ body {
 
 .sig-sq-actions {
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   margin-top: 4px;
+}
+
+.sig-tuner-name {
+  font-size: 0.7rem;
+  font-family: ui-monospace, SFMono-Regular, monospace;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.sig-card.monitoring .sig-tuner-name,
+.sig-card.open .sig-tuner-name {
+  color: var(--text);
+  opacity: 0.82;
+}
+
+.btn-sig-zoom {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid transparent;
+  border-radius: 5px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease, transform 140ms ease;
+}
+
+.btn-sig-zoom:hover {
+  color: var(--accent);
+  background: rgba(56, 189, 248, 0.14);
+  border-color: rgba(56, 189, 248, 0.35);
+  transform: scale(1.08);
+}
+
+.btn-sig-zoom svg {
+  width: 12px;
+  height: 12px;
+  display: block;
+}
+
+/* Zoomed Signal Monitor Modal */
+.sig-zoom-backdrop {
+  animation: sig-zoom-fade-in 160ms ease-out;
+}
+
+.sig-zoom-card {
+  max-width: 820px;
+  width: 95vw;
+  border: 1px solid var(--border);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.65);
+  animation: sig-zoom-pop-in 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.sig-zoom-card.open {
+  border-color: var(--green);
+  box-shadow: 0 0 0 1px rgba(34, 197, 94, 0.3), 0 20px 60px rgba(0, 0, 0, 0.65);
+}
+
+.sig-zoom-card.monitoring {
+  border-color: rgba(56, 189, 248, 0.55);
+}
+
+.sig-zoom-card.monitoring .sig-mon-dot {
+  background: var(--accent);
+  box-shadow: 0 0 6px var(--accent);
+}
+
+.sig-zoom-card.open .sig-mon-dot {
+  background: var(--green);
+  box-shadow: 0 0 8px var(--green);
+}
+
+@keyframes sig-zoom-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes sig-zoom-pop-in {
+  from { opacity: 0; transform: scale(0.92) translateY(8px); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
+
+.sig-zoom-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.sig-zoom-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.sig-zoom-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.sig-zoom-stat {
+  background: var(--surface-alt);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sig-zoom-stat strong {
+  font-size: 0.9rem;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sig-zoom-meter {
+  height: 16px;
+  border-radius: 7px;
+  margin: 0 0 12px;
+}
+
+.sig-zoom-graph-wrap {
+  background: #080e1a;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+  margin-bottom: 12px;
+}
+
+#sig-zoom-canvas {
+  display: block;
+  width: 100%;
+  height: 220px;
+}
+
+.sig-zoom-sq-row {
+  grid-template-columns: 112px 1fr;
+  font-size: 0.8rem;
 }
 
 .btn-cal {

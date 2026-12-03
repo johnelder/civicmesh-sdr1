@@ -74,6 +74,63 @@
         </div>
       </div>
 
+      <!-- Zoomed Live Signal Monitor Modal -->
+      <div class="modal-backdrop sig-zoom-backdrop hidden" id="sig-zoom-modal" role="dialog" aria-modal="true"
+        aria-labelledby="sig-zoom-label">
+        <div class="modal-card sig-zoom-card" id="sig-zoom-card" data-dragging="0">
+          <div class="card-header wrap" style="margin-bottom:10px">
+            <div class="sig-zoom-title-row">
+              <span class="sig-mon-dot" id="sig-zoom-dot"></span>
+              <h2 id="sig-zoom-label">Channel</h2>
+              <span class="sig-freq mono" id="sig-zoom-freq"></span>
+              <span id="sig-zoom-badges" class="sig-zoom-badges"></span>
+            </div>
+            <div style="display:flex;align-items:center;gap:10px">
+              <div class="seg-toggle" id="sig-zoom-win-toggle" role="group" aria-label="Zoom graph window">
+                <button type="button" class="seg-btn" data-win="30s">30s</button>
+                <button type="button" class="seg-btn active" data-win="60s">60s</button>
+                <button type="button" class="seg-btn" data-win="5m">5m</button>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-sig-zoom-close">Close</button>
+            </div>
+          </div>
+
+          <div class="sig-zoom-stats">
+            <div class="sig-zoom-stat"><span class="muted small">Live SNR</span><strong class="mono" id="sig-zoom-snr">—</strong></div>
+            <div class="sig-zoom-stat"><span class="muted small">Noise Floor</span><strong class="mono" id="sig-zoom-nf">—</strong></div>
+            <div class="sig-zoom-stat"><span class="muted small">RSSI</span><strong class="mono" id="sig-zoom-rssi">—</strong></div>
+            <div class="sig-zoom-stat"><span class="muted small">Tuner</span><strong class="mono" id="sig-zoom-tuner">—</strong></div>
+            <div class="sig-zoom-stat"><span class="muted small">Mode / PL</span><strong class="mono" id="sig-zoom-mode">—</strong></div>
+          </div>
+
+          <div class="sig-meter sig-zoom-meter">
+            <div class="sig-fill" id="sig-zoom-fill"></div>
+            <div class="sig-hyst-band" id="sig-zoom-hyst"></div>
+            <div class="sig-thresh sig-thresh-close" id="sig-zoom-thresh-close"></div>
+            <div class="sig-thresh sig-thresh-open" id="sig-zoom-thresh-open"></div>
+          </div>
+
+          <div class="sig-zoom-graph-wrap">
+            <canvas id="sig-zoom-canvas" height="220"></canvas>
+          </div>
+
+          <div class="sig-sq-controls sig-zoom-controls">
+            <div class="sig-sq-row sig-zoom-sq-row">
+              <span class="sig-sq-lbl"><span class="sig-sq-dot open"></span>Open <strong id="sig-zoom-open-val"></strong></span>
+              <input type="range" class="sq-open-slider" id="sig-zoom-open-slider" min="1" max="32" step="0.5" />
+            </div>
+            <div class="sig-sq-row sig-zoom-sq-row">
+              <span class="sig-sq-lbl"><span class="sig-sq-dot close"></span>Close <strong id="sig-zoom-close-val"></strong></span>
+              <input type="range" class="sq-close-slider" id="sig-zoom-close-slider" min="0.5" max="30" step="0.5" />
+            </div>
+            <div class="sig-sq-actions" style="margin-top:8px">
+              <span class="sig-tuner-name" id="sig-zoom-tuner-foot">—</span>
+              <button type="button" class="btn-cal" id="btn-sig-zoom-cal">Calibrate (60s)</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div class="card">
         <div class="card-header wrap">
           <h2>Dispatch Transcript &amp; Audio Feed</h2>

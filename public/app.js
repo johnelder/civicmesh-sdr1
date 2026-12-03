@@ -14,6 +14,9 @@ const state = {
     return ['bar', '30s', '60s', '5m'].includes(saved) ? saved : 'bar';
   })(),
   sigHistory: new Map(), // channel_id -> [{ t, snr, open }]
+  lastTunerByCh: new Map(), // channel_id -> tuner label
+  zoomedChannelId: null,
+  zoomGraphWin: '60s',
   discovery: { active: false, bins_db: [], max_hold_db: [] },
   discoveredSignals: [],
   schedules: [],
@@ -521,6 +524,39 @@ function renderSignalBar() {
     liveById.set(Number(t.channel_id), t);
   }
 
+  // Build device id -> label map for tuner display
+  const devLabelById = new Map();
+  for (const d of state.devices) {
+    devLabelById.set(Number(d.id), d.label || `${d.driver} #${d.id}`);
+  }
+  for (const d of devList) {
+    if (d.device_id != null && d.label) {
+      devLabelById.set(Number(d.device_id), d.label);
+    }
+  }
+
+  const resolveTunerName = (ch, live) => {
+    const chId = Number(ch.id);
+    if (live && live.device_id != null) {
+      const lbl = devLabelById.get(Number(live.device_id)) || `Tuner #${live.device_id}`;
+      state.lastTunerByCh.set(chId, lbl);
+      return lbl;
+    }
+    for (const d of state.devices) {
+      const wins = d.assigned_window && d.assigned_window.windows;
+      if (Array.isArray(wins) && wins.some((w) => Array.isArray(w.channel_ids) && w.channel_ids.includes(chId))) {
+        const lbl = d.label || `${d.driver} #${d.id}`;
+        state.lastTunerByCh.set(chId, lbl);
+        return lbl;
+      }
+    }
+    if (state.lastTunerByCh.has(chId)) return state.lastTunerByCh.get(chId);
+    if (ch.preferred_device_id && devLabelById.has(Number(ch.preferred_device_id))) {
+      return devLabelById.get(Number(ch.preferred_device_id));
+    }
+    return 'Unassigned';
+  };
+
   // Always show ALL enabled channels in steady order (cards never pop in/out during window scans!)
   const enabledChannels = state.channels.filter((c) => Boolean(c.enabled));
   grid.classList.toggle('graph-mode', isSigGraphMode());
@@ -568,7 +604,17 @@ function renderSignalBar() {
             <span class="sig-mon-dot"></span>
             <span class="sig-label"></span>
           </div>
-          <span class="sig-status-slot"></span>
+          <div class="sig-status-slot">
+            <span class="sig-status-text"></span>
+            <button type="button" class="btn-sig-zoom" title="Zoom for closer view" aria-label="Zoom channel monitor">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="7"></circle>
+                <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+                <line x1="11" y1="8" x2="11" y2="14"></line>
+                <line x1="8" y1="11" x2="14" y2="11"></line>
+              </svg>
+            </button>
+          </div>
         </div>
         <div class="sig-meter">
           <div class="sig-fill"></div>
@@ -594,9 +640,16 @@ function renderSignalBar() {
             <input type="range" class="sq-close-slider" min="0.5" max="30" step="0.5" title="Squelch Close SNR (dB)" />
           </div>
           <div class="sig-sq-actions">
+            <span class="sig-tuner-name" title="Assigned SDR Tuner">—</span>
             <button type="button" class="btn-cal" title="Measure idle noise jitter for 60s and set Open/Close automatically">Calibrate (60s)</button>
           </div>
         </div>`;
+
+      const zoomBtn = card.querySelector('.btn-sig-zoom');
+      zoomBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openSigZoomModal(chId);
+      });
 
       const calBtn = card.querySelector('.btn-cal');
       calBtn.addEventListener('click', async () => {
@@ -664,14 +717,21 @@ function renderSignalBar() {
       labelEl.title = ch.label;
     }
 
-    const statusSlot = card.querySelector('.sig-status-slot');
+    const statusText = card.querySelector('.sig-status-text');
     const freqText = fmtMHz(ch.freq_hz);
     const wantStatus = `${isOpen ? 'REC|' : ''}${freqText}`;
-    if (statusSlot.dataset.state !== wantStatus) {
-      statusSlot.dataset.state = wantStatus;
-      statusSlot.innerHTML = isOpen
+    if (statusText.dataset.state !== wantStatus) {
+      statusText.dataset.state = wantStatus;
+      statusText.innerHTML = isOpen
         ? `<span class="sig-freq">${freqText}</span> <span class="badge badge-green">REC</span>`
         : `<span class="sig-freq">${freqText}</span>`;
+    }
+
+    const tunerName = resolveTunerName(ch, live);
+    const tunerEl = card.querySelector('.sig-tuner-name');
+    if (tunerEl && tunerEl.textContent !== tunerName) {
+      tunerEl.textContent = tunerName;
+      tunerEl.title = `Tuner: ${tunerName}`;
     }
 
     const fillEl = card.querySelector('.sig-fill');
@@ -709,7 +769,378 @@ function renderSignalBar() {
       card.querySelector('.sig-rssi').textContent = 'RSSI: —';
     }
   }
+
+  if (state.zoomedChannelId != null) {
+    renderSigZoomModal(liveById, resolveTunerName);
+  }
 }
+
+// ---- Zoomed Signal Monitor Modal ----
+function drawSigZoomGraph(canvas, chId, closeDb, openDb) {
+  if (!canvas) return;
+  const winCfg = SIG_VIEW_WINDOWS[state.zoomGraphWin] || SIG_VIEW_WINDOWS['60s'];
+  const winMs = winCfg.ms;
+
+  const rect = canvas.getBoundingClientRect();
+  const cssW = Math.max(280, rect.width || 720);
+  const cssH = 220;
+  const dpr = window.devicePixelRatio || 1;
+  if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+  }
+
+  const ctx = canvas.getContext('2d');
+  ctx.save();
+  ctx.scale(dpr, dpr);
+
+  ctx.fillStyle = '#080e1a';
+  ctx.fillRect(0, 0, cssW, cssH);
+
+  const padL = 36;
+  const padR = 10;
+  const padT = 12;
+  const padB = 22;
+  const plotW = cssW - padL - padR;
+  const plotH = cssH - padT - padB;
+  const maxSnr = 35;
+  const snrToY = (db) => {
+    const clamped = Math.max(0, Math.min(maxSnr, db));
+    return padT + plotH * (1 - clamped / maxSnr);
+  };
+
+  // Horizontal dB gridlines + axis labels
+  ctx.font = '10px ui-monospace, SFMono-Regular, monospace';
+  for (const db of [0, 5, 10, 15, 20, 25, 30, 35]) {
+    const y = snrToY(db);
+    ctx.strokeStyle = db % 10 === 0 ? 'rgba(51, 65, 85, 0.55)' : 'rgba(51, 65, 85, 0.25)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(cssW - padR, y);
+    ctx.stroke();
+    ctx.fillStyle = 'rgba(143, 163, 192, 0.72)';
+    ctx.fillText(`${db}`, 6, y + 3);
+  }
+
+  // Vertical time gridlines + labels
+  const totalSec = Math.round(winMs / 1000);
+  for (let d = 0; d <= winCfg.divs; d++) {
+    const x = padL + (d / winCfg.divs) * plotW;
+    ctx.strokeStyle = 'rgba(51, 65, 85, 0.35)';
+    ctx.beginPath();
+    ctx.moveTo(x, padT);
+    ctx.lineTo(x, padT + plotH);
+    ctx.stroke();
+    const secAgo = Math.round(totalSec * (1 - d / winCfg.divs));
+    const lbl = secAgo === 0 ? 'now' : (secAgo >= 60 && secAgo % 60 === 0 ? `-${secAgo / 60}m` : `-${secAgo}s`);
+    ctx.fillStyle = 'rgba(143, 163, 192, 0.72)';
+    ctx.fillText(lbl, d === winCfg.divs ? x - 20 : Math.max(padL, x - 12), cssH - 6);
+  }
+
+  // Hysteresis band + threshold lines
+  const yOpen = snrToY(openDb);
+  const yClose = snrToY(closeDb);
+  const yTop = Math.min(yOpen, yClose);
+  const yBot = Math.max(yOpen, yClose);
+  ctx.fillStyle = 'rgba(251, 191, 36, 0.14)';
+  ctx.fillRect(padL, yTop, plotW, Math.max(1, yBot - yTop));
+
+  ctx.save();
+  ctx.setLineDash([5, 4]);
+  ctx.strokeStyle = 'rgba(251, 191, 36, 0.9)';
+  ctx.lineWidth = 1.25;
+  ctx.beginPath();
+  ctx.moveTo(padL, yClose);
+  ctx.lineTo(cssW - padR, yClose);
+  ctx.stroke();
+
+  ctx.strokeStyle = 'rgba(248, 113, 113, 0.95)';
+  ctx.beginPath();
+  ctx.moveTo(padL, yOpen);
+  ctx.lineTo(cssW - padR, yOpen);
+  ctx.stroke();
+  ctx.restore();
+
+  ctx.fillStyle = 'rgba(248, 113, 113, 0.95)';
+  ctx.fillText(`Open ${openDb.toFixed(1)} dB`, cssW - padR - 80, Math.max(padT + 10, yOpen - 4));
+  ctx.fillStyle = 'rgba(251, 191, 36, 0.92)';
+  ctx.fillText(`Close ${closeDb.toFixed(1)} dB`, cssW - padR - 84, Math.min(padT + plotH - 3, yClose + 11));
+
+  // Rolling SNR trace
+  const hist = state.sigHistory.get(chId) || [];
+  const now = Date.now();
+  const tStart = now - winMs;
+  if (hist.length > 0) {
+    const segments = [];
+    let cur = [];
+    for (const pt of hist) {
+      if (pt.t < tStart - 1000) continue;
+      if (pt.snr === null) {
+        if (cur.length) { segments.push(cur); cur = []; }
+        continue;
+      }
+      if (cur.length && pt.t - cur[cur.length - 1].t > 2200) {
+        segments.push(cur);
+        cur = [];
+      }
+      cur.push(pt);
+    }
+    if (cur.length) segments.push(cur);
+
+    for (const rawSeg of segments) {
+      let seg = rawSeg;
+      const maxPts = Math.max(120, Math.floor(plotW));
+      if (rawSeg.length > maxPts) {
+        const bucketMs = winMs / maxPts;
+        const buckets = new Map();
+        for (const pt of rawSeg) {
+          const b = Math.floor((pt.t - tStart) / bucketMs);
+          const prev = buckets.get(b);
+          if (!prev || pt.snr > prev.snr) buckets.set(b, pt);
+        }
+        seg = Array.from(buckets.values()).sort((a, b) => a.t - b.t);
+      }
+
+      if (seg.length === 1) {
+        const x = padL + ((seg[0].t - tStart) / winMs) * plotW;
+        const y = snrToY(seg[0].snr);
+        ctx.beginPath();
+        ctx.arc(x, y, 3, 0, Math.PI * 2);
+        ctx.fillStyle = seg[0].open ? '#22c55e' : '#38bdf8';
+        ctx.fill();
+        continue;
+      }
+
+      ctx.beginPath();
+      seg.forEach((pt, idx) => {
+        const x = padL + ((pt.t - tStart) / winMs) * plotW;
+        const y = snrToY(pt.snr);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      const lastPt = seg[seg.length - 1];
+      const firstPt = seg[0];
+      ctx.lineTo(padL + ((lastPt.t - tStart) / winMs) * plotW, padT + plotH);
+      ctx.lineTo(padL + ((firstPt.t - tStart) / winMs) * plotW, padT + plotH);
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.14)';
+      ctx.fill();
+
+      ctx.lineWidth = 2;
+      for (let i = 1; i < seg.length; i++) {
+        const p0 = seg[i - 1];
+        const p1 = seg[i];
+        const x0 = padL + ((p0.t - tStart) / winMs) * plotW;
+        const y0 = snrToY(p0.snr);
+        const x1 = padL + ((p1.t - tStart) / winMs) * plotW;
+        const y1 = snrToY(p1.snr);
+        ctx.beginPath();
+        ctx.moveTo(x0, y0);
+        ctx.lineTo(x1, y1);
+        ctx.strokeStyle = p1.open ? '#22c55e' : '#38bdf8';
+        ctx.stroke();
+      }
+
+      const tail = seg[seg.length - 1];
+      if (now - tail.t < 1200) {
+        const tx = padL + ((tail.t - tStart) / winMs) * plotW;
+        const ty = snrToY(tail.snr);
+        ctx.beginPath();
+        ctx.arc(tx, ty, 3.5, 0, Math.PI * 2);
+        ctx.fillStyle = tail.open ? '#4ade80' : '#38bdf8';
+        ctx.fill();
+      }
+    }
+  }
+
+  ctx.restore();
+}
+
+function updateSigZoomMarkers(closeDb, openDb, offsetDb = getGlobalOffsetDb()) {
+  const { effClose, effOpen } = effectiveThresholds(closeDb, openDb, offsetDb);
+  const closePct = Math.max(1, Math.min(98, (effClose / 35) * 100));
+  const openPct = Math.max(1, Math.min(98, (effOpen / 35) * 100));
+  const lo = Math.min(closePct, openPct);
+  const hi = Math.max(closePct, openPct);
+
+  const hyst = document.getElementById('sig-zoom-hyst');
+  hyst.style.left = `${lo.toFixed(1)}%`;
+  hyst.style.width = `${Math.max(0, hi - lo).toFixed(1)}%`;
+  document.getElementById('sig-zoom-thresh-close').style.left = `${closePct.toFixed(1)}%`;
+  document.getElementById('sig-zoom-thresh-open').style.left = `${openPct.toFixed(1)}%`;
+
+  const trimTag = Math.abs(offsetDb) >= 0.05 ? ` (${offsetDb > 0 ? '+' : ''}${offsetDb.toFixed(1)})` : '';
+  document.getElementById('sig-zoom-close-val').textContent = `${closeDb.toFixed(1)}${trimTag} dB`;
+  document.getElementById('sig-zoom-open-val').textContent = `${openDb.toFixed(1)}${trimTag} dB`;
+
+  if (state.zoomedChannelId != null) {
+    drawSigZoomGraph(document.getElementById('sig-zoom-canvas'), state.zoomedChannelId, effClose, effOpen);
+  }
+}
+
+function openSigZoomModal(chId) {
+  state.zoomedChannelId = Number(chId);
+  if (isSigGraphMode()) {
+    state.zoomGraphWin = state.sigViewMode;
+  }
+  document.querySelectorAll('#sig-zoom-win-toggle .seg-btn').forEach((b) => {
+    b.classList.toggle('active', b.dataset.win === state.zoomGraphWin);
+  });
+  const modal = document.getElementById('sig-zoom-modal');
+  modal.classList.remove('hidden');
+  renderSignalBar();
+}
+
+function closeSigZoomModal() {
+  state.zoomedChannelId = null;
+  const modal = document.getElementById('sig-zoom-modal');
+  if (modal) modal.classList.add('hidden');
+}
+
+function renderSigZoomModal(liveById, resolveTunerName) {
+  const chId = state.zoomedChannelId;
+  if (chId == null) return;
+  const ch = state.channels.find((c) => Number(c.id) === Number(chId));
+  if (!ch) {
+    closeSigZoomModal();
+    return;
+  }
+
+  const card = document.getElementById('sig-zoom-card');
+  const live = liveById ? liveById.get(chId) : null;
+  const isMonitoring = Boolean(live);
+  const isOpen = Boolean(live && live.squelch_open);
+
+  card.classList.toggle('open', isOpen);
+  card.classList.toggle('monitoring', isMonitoring && !isOpen);
+  card.classList.toggle('waiting', !isMonitoring);
+
+  document.getElementById('sig-zoom-label').textContent = ch.label;
+  document.getElementById('sig-zoom-freq').textContent = fmtMHz(ch.freq_hz);
+
+  const badges = [];
+  if (isOpen) badges.push('<span class="badge badge-green">REC</span>');
+  else if (isMonitoring) badges.push('<span class="badge badge-muted">MONITORING</span>');
+  else badges.push('<span class="badge badge-muted">SCANNING</span>');
+  if (ch.group_name) {
+    badges.push(groupPillHtml(ch.group_name));
+  }
+  document.getElementById('sig-zoom-badges').innerHTML = badges.join(' ');
+
+  const snr = live ? Number(live.snr_db || 0) : null;
+  const nf = live ? Number(live.noise_floor_db) : null;
+  const rssi = live ? Number(live.rssi_db) : null;
+  const pct = snr !== null ? Math.max(0, Math.min(100, (snr / 35) * 100)) : 0;
+
+  document.getElementById('sig-zoom-snr').textContent = isMonitoring ? `${snr.toFixed(1)} dB` : '—';
+  document.getElementById('sig-zoom-nf').textContent = isMonitoring ? `${nf.toFixed(1)} dB` : 'Scanning...';
+  document.getElementById('sig-zoom-rssi').textContent = isMonitoring ? `${rssi.toFixed(1)} dB` : '—';
+
+  const tunerName = resolveTunerName ? resolveTunerName(ch, live) : (state.lastTunerByCh.get(chId) || 'Unassigned');
+  document.getElementById('sig-zoom-tuner').textContent = tunerName;
+  document.getElementById('sig-zoom-tuner-foot').textContent = `Tuner: ${tunerName}`;
+
+  const plStr = live && live.detected_ctcss_hz
+    ? ` · PL ${Number(live.detected_ctcss_hz).toFixed(1)}`
+    : (ch.ctcss_hz ? ` · Req PL ${Number(ch.ctcss_hz).toFixed(1)}` : '');
+  document.getElementById('sig-zoom-mode').textContent =
+    `${String(ch.modulation || 'nfm').toUpperCase()} ${(Number(ch.bandwidth_hz || 12500) / 1000).toFixed(1)}k${plStr}`;
+
+  document.getElementById('sig-zoom-fill').style.clipPath = `inset(0 ${(100 - pct).toFixed(1)}% 0 0 round 7px)`;
+
+  const openDb = Number((live ? live.squelch_open_db : ch.squelch_open_db) ?? 10);
+  const closeDb = Number((live ? live.squelch_close_db : ch.squelch_close_db) ?? 6);
+  const offsetDb = live && live.global_offset_db != null ? Number(live.global_offset_db) : getGlobalOffsetDb();
+  const openSlider = document.getElementById('sig-zoom-open-slider');
+  const closeSlider = document.getElementById('sig-zoom-close-slider');
+
+  if (card.dataset.dragging !== '1' && !sigSquelchTimers.has(chId)) {
+    openSlider.value = String(openDb);
+    closeSlider.value = String(closeDb);
+    updateSigZoomMarkers(closeDb, openDb, offsetDb);
+  } else {
+    const { effClose, effOpen } = effectiveThresholds(Number(closeSlider.value), Number(openSlider.value), offsetDb);
+    drawSigZoomGraph(document.getElementById('sig-zoom-canvas'), chId, effClose, effOpen);
+  }
+
+  const calBtn = document.getElementById('btn-sig-zoom-cal');
+  const isCal = Boolean(live && live.calibrating);
+  calBtn.classList.toggle('calibrating', isCal);
+  calBtn.disabled = isCal;
+  calBtn.textContent = isCal ? `Calibrating ${live.cal_remaining_sec || 0}s` : 'Calibrate (60s)';
+}
+
+(function initSigZoomModalControls() {
+  const modal = document.getElementById('sig-zoom-modal');
+  const card = document.getElementById('sig-zoom-card');
+  if (!modal || !card) return;
+
+  document.getElementById('btn-sig-zoom-close').addEventListener('click', closeSigZoomModal);
+  modal.addEventListener('click', (e) => {
+    if (e.target === modal) closeSigZoomModal();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && state.zoomedChannelId != null) closeSigZoomModal();
+  });
+
+  document.querySelectorAll('#sig-zoom-win-toggle .seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.zoomGraphWin = btn.dataset.win || '60s';
+      document.querySelectorAll('#sig-zoom-win-toggle .seg-btn').forEach((b) => {
+        b.classList.toggle('active', b === btn);
+      });
+      renderSignalBar();
+    });
+  });
+
+  const openSlider = document.getElementById('sig-zoom-open-slider');
+  const closeSlider = document.getElementById('sig-zoom-close-slider');
+  const startDrag = () => { card.dataset.dragging = '1'; };
+  const endDrag = () => {
+    card.dataset.dragging = '0';
+    if (state.zoomedChannelId == null) return;
+    scheduleSigSquelchSave(state.zoomedChannelId, Number(closeSlider.value), Number(openSlider.value), true);
+  };
+  openSlider.addEventListener('pointerdown', startDrag);
+  closeSlider.addEventListener('pointerdown', startDrag);
+  openSlider.addEventListener('change', endDrag);
+  closeSlider.addEventListener('change', endDrag);
+
+  openSlider.addEventListener('input', () => {
+    if (state.zoomedChannelId == null) return;
+    let oVal = Number(openSlider.value);
+    let cVal = Number(closeSlider.value);
+    if (cVal > oVal) { cVal = oVal; closeSlider.value = String(cVal); }
+    updateSigZoomMarkers(cVal, oVal);
+    scheduleSigSquelchSave(state.zoomedChannelId, cVal, oVal, false);
+  });
+  closeSlider.addEventListener('input', () => {
+    if (state.zoomedChannelId == null) return;
+    let oVal = Number(openSlider.value);
+    let cVal = Number(closeSlider.value);
+    if (cVal > oVal) { oVal = cVal; openSlider.value = String(oVal); }
+    updateSigZoomMarkers(cVal, oVal);
+    scheduleSigSquelchSave(state.zoomedChannelId, cVal, oVal, false);
+  });
+
+  document.getElementById('btn-sig-zoom-cal').addEventListener('click', async () => {
+    if (state.zoomedChannelId == null) return;
+    const ch = state.channels.find((c) => Number(c.id) === Number(state.zoomedChannelId));
+    try {
+      await api(`/api/channels/${state.zoomedChannelId}/calibrate`, {
+        method: 'POST',
+        body: JSON.stringify({ duration_sec: 60 }),
+      });
+      const calBtn = document.getElementById('btn-sig-zoom-cal');
+      calBtn.classList.add('calibrating');
+      calBtn.textContent = 'Cal 60s...';
+      toast(`Started 60s squelch calibration on ${ch ? ch.label : 'channel'}`);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+})();
 
 // ---- Rendering: Tuner Deck ----
 function renderTunerDeck() {
@@ -2300,7 +2731,7 @@ document.getElementById('btn-disc-clear-all').addEventListener('click', async ()
 
 window.addEventListener('resize', () => {
   drawDiscoverySpectrum();
-  if (isSigGraphMode()) renderSignalBar();
+  if (isSigGraphMode() || state.zoomedChannelId != null) renderSignalBar();
 });
 
 // ---- Signal Bar / 30s / 60s / 5m Graph View Toggle ----
