@@ -549,6 +549,59 @@ body {
   accent-color: #f87171;
 }
 
+.master-sq-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  background: rgba(10, 18, 32, 0.7);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 12px;
+  margin-bottom: 12px;
+}
+
+.master-sq-offset {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.master-sq-offset input[type="range"] {
+  width: 150px;
+  accent-color: var(--accent);
+}
+
+.sig-sq-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 4px;
+}
+
+.btn-cal {
+  background: rgba(56, 189, 248, 0.12);
+  color: var(--accent);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  border-radius: 5px;
+  padding: 2px 8px;
+  font-size: 0.71rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+
+.btn-cal:hover:not(:disabled) {
+  background: rgba(56, 189, 248, 0.24);
+}
+
+.btn-cal.calibrating {
+  background: rgba(245, 158, 11, 0.18);
+  color: #fbbf24;
+  border-color: rgba(245, 158, 11, 0.55);
+}
+
 /* Tuner Deck */
 .tuner-grid {
   display: grid;

@@ -273,9 +273,21 @@ function drawSigCardGraph(card, chId, closeDb, openDb) {
   ctx.restore();
 }
 
-function updateSigCardMarkers(card, closeDb, openDb) {
-  const closePct = Math.max(1, Math.min(98, (closeDb / 35) * 100));
-  const openPct = Math.max(1, Math.min(98, (openDb / 35) * 100));
+function getGlobalOffsetDb() {
+  const n = Number(state.settings.squelch_global_offset_db ?? 0);
+  return Number.isFinite(n) ? Math.max(-3, Math.min(6, n)) : 0;
+}
+
+function effectiveThresholds(closeDb, openDb, offsetDb = getGlobalOffsetDb()) {
+  const effOpen = Math.max(1.0, openDb + offsetDb);
+  const effClose = Math.max(0.5, Math.min(effOpen, closeDb + offsetDb));
+  return { effClose, effOpen };
+}
+
+function updateSigCardMarkers(card, closeDb, openDb, offsetDb = getGlobalOffsetDb()) {
+  const { effClose, effOpen } = effectiveThresholds(closeDb, openDb, offsetDb);
+  const closePct = Math.max(1, Math.min(98, (effClose / 35) * 100));
+  const openPct = Math.max(1, Math.min(98, (effOpen / 35) * 100));
   const lo = Math.min(closePct, openPct);
   const hi = Math.max(closePct, openPct);
 
@@ -285,18 +297,19 @@ function updateSigCardMarkers(card, closeDb, openDb) {
 
   const closeEl = card.querySelector('.sig-thresh-close');
   closeEl.style.left = `${closePct.toFixed(1)}%`;
-  closeEl.title = `Squelch Close: ${closeDb.toFixed(1)} dB`;
+  closeEl.title = `Effective Squelch Close: ${effClose.toFixed(1)} dB`;
 
   const openEl = card.querySelector('.sig-thresh-open');
   openEl.style.left = `${openPct.toFixed(1)}%`;
-  openEl.title = `Squelch Open: ${openDb.toFixed(1)} dB`;
+  openEl.title = `Effective Squelch Open: ${effOpen.toFixed(1)} dB`;
 
-  card.querySelector('.sq-close-val').textContent = closeDb.toFixed(1);
-  card.querySelector('.sq-open-val').textContent = openDb.toFixed(1);
+  const trimTag = Math.abs(offsetDb) >= 0.05 ? ` (${offsetDb > 0 ? '+' : ''}${offsetDb.toFixed(1)})` : '';
+  card.querySelector('.sq-close-val').textContent = `${closeDb.toFixed(1)}${trimTag}`;
+  card.querySelector('.sq-open-val').textContent = `${openDb.toFixed(1)}${trimTag}`;
 
   if (state.sigViewMode === 'graph') {
     const chId = Number(card.dataset.sigChId);
-    drawSigCardGraph(card, chId, closeDb, openDb);
+    drawSigCardGraph(card, chId, effClose, effOpen);
   }
 }
 
@@ -424,7 +437,25 @@ function renderSignalBar() {
             <span class="sig-sq-lbl"><span class="sig-sq-dot close"></span>Close <strong class="sq-close-val"></strong></span>
             <input type="range" class="sq-close-slider" min="0.5" max="30" step="0.5" title="Squelch Close SNR (dB)" />
           </div>
+          <div class="sig-sq-actions">
+            <button type="button" class="btn-cal" title="Measure idle noise jitter for 60s and set Open/Close automatically">Calibrate (60s)</button>
+          </div>
         </div>`;
+
+      const calBtn = card.querySelector('.btn-cal');
+      calBtn.addEventListener('click', async () => {
+        try {
+          await api(`/api/channels/${chId}/calibrate`, {
+            method: 'POST',
+            body: JSON.stringify({ duration_sec: 60 }),
+          });
+          calBtn.classList.add('calibrating');
+          calBtn.textContent = 'Cal 60s...';
+          toast(`Started 60s squelch calibration on ${ch.label}`);
+        } catch (err) {
+          toast(err.message, true);
+        }
+      });
 
       const openSlider = card.querySelector('.sq-open-slider');
       const closeSlider = card.querySelector('.sq-close-slider');
@@ -491,14 +522,24 @@ function renderSignalBar() {
     fillEl.style.clipPath = `inset(0 ${(100 - pct).toFixed(1)}% 0 0 round 5px)`;
 
     // Sync sliders & dual threshold lines unless user is actively dragging this card
+    const offsetDb = live && live.global_offset_db != null ? Number(live.global_offset_db) : getGlobalOffsetDb();
     const activeOpen = card.dataset.dragging === '1' ? Number(card.querySelector('.sq-open-slider').value) : openDb;
     const activeClose = card.dataset.dragging === '1' ? Number(card.querySelector('.sq-close-slider').value) : closeDb;
     if (card.dataset.dragging !== '1' && !sigSquelchTimers.has(chId)) {
       card.querySelector('.sq-open-slider').value = String(openDb);
       card.querySelector('.sq-close-slider').value = String(closeDb);
-      updateSigCardMarkers(card, closeDb, openDb);
+      updateSigCardMarkers(card, closeDb, openDb, offsetDb);
     } else if (state.sigViewMode === 'graph') {
-      drawSigCardGraph(card, chId, activeClose, activeOpen);
+      const { effClose, effOpen } = effectiveThresholds(activeClose, activeOpen, offsetDb);
+      drawSigCardGraph(card, chId, effClose, effOpen);
+    }
+
+    const calBtn = card.querySelector('.btn-cal');
+    if (calBtn) {
+      const isCal = Boolean(live && live.calibrating);
+      calBtn.classList.toggle('calibrating', isCal);
+      calBtn.disabled = isCal;
+      calBtn.textContent = isCal ? `Calibrating ${live.cal_remaining_sec || 0}s` : 'Calibrate (60s)';
     }
 
     if (isMonitoring) {
@@ -1017,6 +1058,20 @@ function renderSettings() {
   document.getElementById('disc-dwell-ms').value = String(s.discovery_dwell_ms || '350');
   document.getElementById('disc-mod').value = s.discovery_modulation || 'nfm';
   document.getElementById('disc-ignore-known').checked = String(s.discovery_ignore_known ?? '1') === '1';
+
+  // Sync Master Global Squelch Offset slider
+  syncGlobalOffsetControl(getGlobalOffsetDb());
+}
+
+function syncGlobalOffsetControl(val) {
+  const slider = document.getElementById('global-sq-offset');
+  const lbl = document.getElementById('global-sq-offset-val');
+  const resetBtn = document.getElementById('btn-global-sq-reset');
+  if (!slider || !lbl) return;
+  const n = Math.max(-3, Math.min(6, Number(val || 0)));
+  slider.value = String(n);
+  lbl.textContent = `${n >= 0 ? '+' : ''}${n.toFixed(1)} dB`;
+  if (resetBtn) resetBtn.classList.toggle('hidden', Math.abs(n) < 0.05);
 }
 
 // ---- Rendering: Signal Discovery ----
@@ -1688,10 +1743,110 @@ document.querySelectorAll('#sig-view-toggle .seg-btn').forEach((btn) => {
     state.sigViewMode = btn.dataset.view === 'graph' ? 'graph' : 'bar';
     localStorage.setItem('civicmesh_sig_view', state.sigViewMode);
     syncSigViewToggle();
+
+// ---- Master Squelch Offset & Calibrate All Idle Controls ----
+let globalOffsetTimer = null;
+function saveGlobalOffset(val, immediate = false) {
+  const n = Math.max(-3, Math.min(6, Number(val || 0)));
+  state.settings.squelch_global_offset_db = n.toFixed(1);
+  syncGlobalOffsetControl(n);
+  renderSignalBar();
+  if (globalOffsetTimer) clearTimeout(globalOffsetTimer);
+  const commit = async () => {
+    globalOffsetTimer = null;
+    try {
+      await api('/api/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({ squelch_global_offset_db: n.toFixed(1) }),
+      });
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
+  if (immediate) commit();
+  else globalOffsetTimer = setTimeout(commit, 180);
+}
+
+const globalOffsetSlider = document.getElementById('global-sq-offset');
+if (globalOffsetSlider) {
+  globalOffsetSlider.addEventListener('input', (e) => saveGlobalOffset(e.target.value, false));
+  globalOffsetSlider.addEventListener('change', (e) => saveGlobalOffset(e.target.value, true));
+}
+const globalResetBtn = document.getElementById('btn-global-sq-reset');
+if (globalResetBtn) {
+  globalResetBtn.addEventListener('click', () => {
+    saveGlobalOffset(0, true);
+    toast('Global squelch offset reset to 0.0 dB');
+  });
+}
+const calAllBtn = document.getElementById('btn-calibrate-all');
+if (calAllBtn) {
+  calAllBtn.addEventListener('click', async () => {
+    try {
+      await api('/api/channels/calibrate-all', {
+        method: 'POST',
+        body: JSON.stringify({ duration_sec: 60 }),
+      });
+      toast('Started 60s squelch calibration on all idle channels');
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+}
     requestAnimationFrame(renderSignalBar);
   });
 });
 syncSigViewToggle();
+
+// ---- Master Squelch Offset & Calibrate All Idle Controls ----
+let globalOffsetTimer = null;
+function saveGlobalOffset(val, immediate = false) {
+  const n = Math.max(-3, Math.min(6, Number(val || 0)));
+  state.settings.squelch_global_offset_db = n.toFixed(1);
+  syncGlobalOffsetControl(n);
+  renderSignalBar();
+  if (globalOffsetTimer) clearTimeout(globalOffsetTimer);
+  const commit = async () => {
+    globalOffsetTimer = null;
+    try {
+      await api('/api/settings', {
+        method: 'PATCH',
+        body: JSON.stringify({ squelch_global_offset_db: n.toFixed(1) }),
+      });
+    } catch (err) {
+      toast(err.message, true);
+    }
+  };
+  if (immediate) commit();
+  else globalOffsetTimer = setTimeout(commit, 180);
+}
+
+const globalOffsetSlider = document.getElementById('global-sq-offset');
+if (globalOffsetSlider) {
+  globalOffsetSlider.addEventListener('input', (e) => saveGlobalOffset(e.target.value, false));
+  globalOffsetSlider.addEventListener('change', (e) => saveGlobalOffset(e.target.value, true));
+}
+const globalResetBtn = document.getElementById('btn-global-sq-reset');
+if (globalResetBtn) {
+  globalResetBtn.addEventListener('click', () => {
+    saveGlobalOffset(0, true);
+    toast('Global squelch offset reset to 0.0 dB');
+  });
+}
+const calAllBtn = document.getElementById('btn-calibrate-all');
+if (calAllBtn) {
+  calAllBtn.addEventListener('click', async () => {
+    try {
+      await api('/api/channels/calibrate-all', {
+        method: 'POST',
+        body: JSON.stringify({ duration_sec: 60 }),
+      });
+      toast('Started 60s squelch calibration on all idle channels');
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+}
 
 // ---- Live WebSocket Connection ----
 function connectWS() {
@@ -1740,6 +1895,21 @@ function connectWS() {
           renderHeader();
         } else {
           loadDevices();
+        }
+      } else if (msg.type === 'calibration_complete') {
+        if (msg.channels) {
+          state.channels = msg.channels;
+          renderChannels();
+          renderSignalBar();
+        }
+        toast(
+          `Calibrated ${msg.label}: Open ${Number(msg.squelch_open_db).toFixed(1)} dB / Close ${Number(msg.squelch_close_db).toFixed(1)} dB (noise p98: ${msg.jitter_peak_db} dB)`
+        );
+      } else if (msg.type === 'settings_updated') {
+        if (msg.settings) {
+          state.settings = msg.settings;
+          syncGlobalOffsetControl(getGlobalOffsetDb());
+          renderSignalBar();
         }
       } else if (msg.type === 'channels_updated') {
         if (msg.channels) {

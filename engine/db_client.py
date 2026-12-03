@@ -118,6 +118,7 @@ DEFAULT_SETTINGS = {
         "YCOM, dispatch, copy, 10-4, Code 3, medic, engine, sheriff, fire"
     ),
     "whisper_min_snr_db": "10.0",
+    "squelch_global_offset_db": "0.0",
     "pre_trigger_ms": "500",
     "min_transmission_ms": "450",
     "max_transmission_sec": "180",
@@ -324,6 +325,20 @@ class DBClient:
                 if row and row["whisper_prompt"]:
                     return str(row["whisper_prompt"]).strip()
         return ""
+
+    def update_channel_squelch(self, channel_id: int, open_db: float, close_db: float) -> Optional[Dict[str, Any]]:
+        now = utc_now_iso()
+        with self.connection() as conn:
+            conn.execute(
+                """
+                UPDATE channels
+                SET squelch_open_db = ?, squelch_close_db = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (round(float(open_db), 2), round(float(close_db), 2), now, int(channel_id)),
+            )
+            row = conn.execute("SELECT * FROM channels WHERE id = ?", (int(channel_id),)).fetchone()
+            return dict(row) if row else None
 
     def insert_transcription(
         self,

@@ -178,6 +178,8 @@ class ChannelPipeline:
         min_tx_ms: int = 450,
         max_tx_sec: float = 180.0,
         device_id: Optional[int] = None,
+        global_offset_db: float = 0.0,
+        on_calibration_done=None,
     ):
         self.channel = dict(channel)
         self.channel_id = int(channel["id"])
@@ -239,6 +241,12 @@ class ChannelPipeline:
         self.pre_iq_filled = 0
 
         # Squelch / recording state
+        self.global_offset_db: float = max(-3.0, min(6.0, float(global_offset_db)))
+        self.on_calibration_done = on_calibration_done
+        self.calibrating: bool = False
+        self.cal_end_mono: float = 0.0
+        self.cal_samples: List[float] = []
+
         self.squelch_open = False
         self.recording_chunks: List[np.ndarray] = []
         self.recorded_samples = 0
@@ -247,12 +255,47 @@ class ChannelPipeline:
         self.tx_peak_snr_db: float = 0.0
         self.tx_noise_floor_db: float = -100.0
 
-    def update_params(self, channel: Dict[str, Any]) -> None:
+    def effective_thresholds(self) -> Tuple[float, float]:
+        eff_open = max(1.0, self.squelch_open_db + self.global_offset_db)
+        eff_close = max(0.5, min(eff_open, self.squelch_close_db + self.global_offset_db))
+        return eff_open, eff_close
+
+    def start_calibration(self, duration_sec: float = 60.0) -> None:
+        self.cal_samples = []
+        self.cal_end_mono = time.monotonic() + max(5.0, min(120.0, float(duration_sec)))
+        self.calibrating = True
+
+    def _finish_calibration(self) -> None:
+        self.calibrating = False
+        samples = self.cal_samples
+        self.cal_samples = []
+        if len(samples) < 5:
+            log.warning("Calibration for %s ended with too few idle samples (%d)", self.label, len(samples))
+            return
+        jitter_peak = float(np.percentile(samples, 98))
+        new_open = min(30.0, round(max(6.0, jitter_peak + 3.0) * 2.0) / 2.0)
+        new_close = max(1.0, round((new_open - 3.0) * 2.0) / 2.0)
+        self.squelch_open_db = new_open
+        self.squelch_close_db = new_close
+        log.info(
+            "Calibrated %s (%d samples, p98=%.1f dB) -> open=%.1f dB, close=%.1f dB",
+            self.label,
+            len(samples),
+            jitter_peak,
+            new_open,
+            new_close,
+        )
+        if self.on_calibration_done:
+            self.on_calibration_done(self.channel_id, self.label, new_open, new_close, jitter_peak, len(samples))
+
+    def update_params(self, channel: Dict[str, Any], global_offset_db: Optional[float] = None) -> None:
         self.label = str(channel["label"])
         self.squelch_open_db = float(channel.get("squelch_open_db") or 10.0)
         self.squelch_close_db = float(channel.get("squelch_close_db") or 6.0)
         self.hangtime_ms = int(channel.get("hangtime_ms") or 1200)
         self.cw_filter = int(channel.get("cw_filter") if channel.get("cw_filter") is not None else 1)
+        if global_offset_db is not None:
+            self.global_offset_db = max(-3.0, min(6.0, float(global_offset_db)))
 
     def _push_pre_iq(self, iq: np.ndarray) -> None:
         if self.pre_trigger_iq_samples <= 0 or iq.size == 0:
@@ -363,10 +406,18 @@ class ChannelPipeline:
             self._push_pre_iq(iq)
             return None
 
+        # 60-second idle noise-jitter calibration sampler
+        if self.calibrating:
+            if not self.squelch_open and self.snr_db < 18.0:
+                self.cal_samples.append(self.snr_db)
+            if time.monotonic() >= self.cal_end_mono:
+                self._finish_calibration()
+
         completed_clip: Optional[Dict[str, Any]] = None
+        eff_open_db, eff_close_db = self.effective_thresholds()
 
         if not self.squelch_open:
-            if self.snr_db >= self.squelch_open_db:
+            if self.snr_db >= eff_open_db:
                 # Open squelch and demodulate 500 ms pre-trigger IQ buffer + current IQ seamlessly!
                 self.squelch_open = True
                 self.hang_elapsed_ms = 0.0
@@ -392,7 +443,7 @@ class ChannelPipeline:
             if self.snr_db > self.tx_peak_snr_db:
                 self.tx_peak_snr_db = self.snr_db
 
-            if self.snr_db >= self.squelch_close_db:
+            if self.snr_db >= eff_close_db:
                 self.hang_elapsed_ms = 0.0
             else:
                 self.hang_elapsed_ms += block_ms
@@ -453,6 +504,8 @@ class ChannelPipeline:
         }
 
     def telemetry_dict(self) -> Dict[str, Any]:
+        eff_open, eff_close = self.effective_thresholds()
+        cal_rem = max(0, int(math.ceil(self.cal_end_mono - time.monotonic()))) if self.calibrating else 0
         return {
             "channel_id": self.channel_id,
             "label": self.label,
@@ -463,6 +516,11 @@ class ChannelPipeline:
             "snr_db": round(self.snr_db, 1),
             "squelch_open_db": self.squelch_open_db,
             "squelch_close_db": self.squelch_close_db,
+            "effective_open_db": round(eff_open, 1),
+            "effective_close_db": round(eff_close, 1),
+            "global_offset_db": round(self.global_offset_db, 1),
+            "calibrating": self.calibrating,
+            "cal_remaining_sec": cal_rem,
             "squelch_open": self.squelch_open,
             "recording": self.squelch_open,
         }
@@ -484,6 +542,8 @@ class FFTChannelizer:
         min_tx_ms: int = 450,
         max_tx_sec: float = 180.0,
         device_id: Optional[int] = None,
+        global_offset_db: float = 0.0,
+        on_calibration_done=None,
     ):
         self.sample_rate = int(sample_rate)
         self.center_hz = int(center_hz)
@@ -542,6 +602,8 @@ class FFTChannelizer:
                 min_tx_ms=min_tx_ms,
                 max_tx_sec=max_tx_sec,
                 device_id=device_id,
+                global_offset_db=global_offset_db,
+                on_calibration_done=on_calibration_done,
             )
             self.pipelines[pipe.channel_id] = pipe
             self.ch_specs.append(
@@ -964,6 +1026,7 @@ class TunerThread(threading.Thread):
         db: DBClient,
         clip_writer: AudioClipWriter,
         settings: Dict[str, str],
+        on_calibration_done=None,
     ):
         super().__init__(daemon=True, name=f"Tuner-{plan.device['id']}")
         self.plan = plan
@@ -972,6 +1035,7 @@ class TunerThread(threading.Thread):
         self.db = db
         self.clip_writer = clip_writer
         self.settings = dict(settings)
+        self.on_calibration_done = on_calibration_done
         self.stop_event = threading.Event()
         self.telemetry_lock = threading.Lock()
         self.latest_channels_telemetry: List[Dict[str, Any]] = []
@@ -1002,16 +1066,37 @@ class TunerThread(threading.Thread):
     def stop(self) -> None:
         self.stop_event.set()
 
-    def hot_update_channels(self, channels_by_id: Dict[int, Dict[str, Any]]) -> int:
-        """Apply squelch/hangtime/CW/label edits live without reopening the SDR."""
+    def hot_update_channels(
+        self,
+        channels_by_id: Dict[int, Dict[str, Any]],
+        global_offset_db: Optional[float] = None,
+    ) -> int:
+        """Apply squelch/hangtime/CW/label/global-offset edits live without reopening the SDR."""
         updated = 0
         for chz in list(self.channelizers):
             for ch_id, pipe in chz.pipelines.items():
                 ch = channels_by_id.get(ch_id)
                 if ch is not None:
-                    pipe.update_params(ch)
+                    pipe.update_params(ch, global_offset_db=global_offset_db)
                     updated += 1
         return updated
+
+    def start_calibration(
+        self,
+        channel_id: Optional[int] = None,
+        idle_only: bool = False,
+        duration_sec: float = 60.0,
+    ) -> int:
+        started = 0
+        for chz in list(self.channelizers):
+            for ch_id, pipe in chz.pipelines.items():
+                if channel_id is not None and ch_id != channel_id:
+                    continue
+                if idle_only and pipe.squelch_open:
+                    continue
+                pipe.start_calibration(duration_sec=duration_sec)
+                started += 1
+        return started
 
     def get_snapshot(self) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
         with self.telemetry_lock:
@@ -1050,6 +1135,7 @@ class TunerThread(threading.Thread):
             pre_ms = int(self.settings.get("pre_trigger_ms", 500))
             min_ms = int(self.settings.get("min_transmission_ms", 450))
             max_sec = float(self.settings.get("max_transmission_sec", 180))
+            global_offset_db = float(self.settings.get("squelch_global_offset_db", 0.0))
             self.dwell_sec = self._resolve_dwell_sec(self.device_cfg, self.settings)
 
             for win in self.plan.windows:
@@ -1062,6 +1148,8 @@ class TunerThread(threading.Thread):
                         min_tx_ms=min_ms,
                         max_tx_sec=max_sec,
                         device_id=self.device_id,
+                        global_offset_db=global_offset_db,
+                        on_calibration_done=self.on_calibration_done,
                     )
                 )
             self.channelizers = channelizers
@@ -1633,6 +1721,50 @@ class DSPManager:
         for dt in dts:
             dt.reload_config(reset_traces=False)
 
+    def _on_calibration_done(
+        self,
+        channel_id: int,
+        label: str,
+        open_db: float,
+        close_db: float,
+        jitter_peak: float,
+        sample_count: int,
+    ) -> None:
+        self.db.update_channel_squelch(channel_id, open_db, close_db)
+        self.push_ws_event(
+            {
+                "type": "calibration_complete",
+                "channel_id": channel_id,
+                "label": label,
+                "squelch_open_db": open_db,
+                "squelch_close_db": close_db,
+                "jitter_peak_db": round(jitter_peak, 1),
+                "sample_count": sample_count,
+            }
+        )
+
+    def start_calibration(
+        self,
+        channel_id: Optional[int] = None,
+        idle_only: bool = False,
+        duration_sec: float = 60.0,
+    ) -> int:
+        with self.lock:
+            threads = list(self.tuners.values())
+        total = 0
+        for t in threads:
+            total += t.start_calibration(
+                channel_id=channel_id, idle_only=idle_only, duration_sec=duration_sec
+            )
+        log.info(
+            "Started %.0fs calibration on %d channel(s) (channel_id=%s, idle_only=%s)",
+            duration_sec,
+            total,
+            channel_id,
+            idle_only,
+        )
+        return total
+
     def reload_plan(self) -> Dict[str, Any]:
         """Recompute multi-tuner passband plans from SQLite and reconcile running TunerThreads."""
         with self.reconcile_lock:
@@ -1715,7 +1847,8 @@ class DSPManager:
                     and t.status == "running"
                     and getattr(t, "_topology_sig", None) == desired_sigs[did]
                 ):
-                    t.hot_update_channels(ch_by_id)
+                    global_off = float(settings.get("squelch_global_offset_db", 0.0))
+                    t.hot_update_channels(ch_by_id, global_offset_db=global_off)
                     t.update_dwell(desired_by_id[did].device, settings)
                     keep_ids.add(did)
                 else:
@@ -1756,7 +1889,13 @@ class DSPManager:
                 if not plan.windows:
                     self.db.update_device_status(did, "stopped", None, plan.to_dict(), None)
                     continue
-                t = TunerThread(plan=plan, db=self.db, clip_writer=self.clip_writer, settings=settings)
+                t = TunerThread(
+                    plan=plan,
+                    db=self.db,
+                    clip_writer=self.clip_writer,
+                    settings=settings,
+                    on_calibration_done=self._on_calibration_done,
+                )
                 t._topology_sig = desired_sigs[did]
                 self.tuners[did] = t
                 t.start()
@@ -1813,6 +1952,14 @@ class DSPManager:
             plan = await asyncio.to_thread(self.reload_plan)
             self.push_ws_event({"type": "plan_updated", "plan": plan})
             await asyncio.to_thread(self.reload_discovery_configs)
+        elif cmd == "calibrate_channel":
+            ch_id = msg.get("channel_id")
+            dur = float(msg.get("duration_sec") or 60.0)
+            if ch_id is not None:
+                await asyncio.to_thread(self.start_calibration, int(ch_id), False, dur)
+        elif cmd == "calibrate_all_idle":
+            dur = float(msg.get("duration_sec") or 60.0)
+            await asyncio.to_thread(self.start_calibration, None, True, dur)
         elif cmd == "stop_device":
             did = msg.get("device_id")
             if did is not None:

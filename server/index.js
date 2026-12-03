@@ -102,6 +102,8 @@ wss.on('connection', (ws, req) => {
           broadcastUI(msg);
         } else if (msg.type === 'discovery_hit') {
           broadcastUI(msg);
+        } else if (msg.type === 'calibration_complete') {
+          broadcastUI({ ...msg, channels: db.listChannels() });
         } else if (msg.type === 'devices_discovered' || msg.type === 'plan_updated' || msg.type === 'device_stopped') {
           broadcastUI({ ...msg, devices: db.listDevices() });
         }
@@ -238,6 +240,21 @@ app.post('/api/channels', (req, res) => {
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
+});
+
+app.post('/api/channels/calibrate-all', (req, res) => {
+  const durationSec = Math.max(5, Math.min(120, Number((req.body && req.body.duration_sec) || 60)));
+  const dispatched = sendToDSP({ cmd: 'calibrate_all_idle', duration_sec: durationSec });
+  res.json({ ok: true, dispatched, duration_sec: durationSec });
+});
+
+app.post('/api/channels/:id/calibrate', (req, res) => {
+  const id = Number(req.params.id);
+  const ch = db.getChannel(id);
+  if (!ch) return res.status(404).json({ error: 'Channel not found' });
+  const durationSec = Math.max(5, Math.min(120, Number((req.body && req.body.duration_sec) || 60)));
+  const dispatched = sendToDSP({ cmd: 'calibrate_channel', channel_id: id, duration_sec: durationSec });
+  res.json({ ok: true, dispatched, channel_id: id, duration_sec: durationSec });
 });
 
 app.patch('/api/channels/bulk', (req, res) => {

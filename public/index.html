@@ -1,11 +1,13 @@
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>CivicMesh SDR Control Plane</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
+
 <body>
   <header class="topbar">
     <div class="brand">
@@ -32,7 +34,8 @@
     <button class="tab active" data-tab="console">Live Console &amp; Feed</button>
     <button class="tab" data-tab="tuners">Tuner Deck</button>
     <button class="tab" data-tab="channels">Channel Manager</button>
-    <button class="tab" data-tab="discovery">Signal Discovery <span class="badge badge-blue hidden" id="tab-disc-badge">LIVE</span></button>
+    <button class="tab" data-tab="discovery">Signal Discovery <span class="badge badge-blue hidden"
+        id="tab-disc-badge">LIVE</span></button>
     <button class="tab" data-tab="settings">Whisper &amp; DSP Settings</button>
   </nav>
 
@@ -41,7 +44,7 @@
     <section class="tab-panel active" id="tab-console">
       <div class="card">
         <div class="card-header wrap">
-          <h2>Live Signal Bar <span class="badge badge-muted" id="signal-rate-badge">5 Hz Telemetry</span></h2>
+          <h2>Live Signal Monitoring <span class="badge badge-muted" id="signal-rate-badge">5 Hz Telemetry</span></h2>
           <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
             <div class="muted small" id="active-window-summary">Waiting for DSP telemetry...</div>
             <div class="seg-toggle" id="sig-view-toggle" role="group" aria-label="Signal meter view">
@@ -49,6 +52,26 @@
               <button type="button" class="seg-btn" data-view="graph">30s Graph</button>
             </div>
           </div>
+        </div>
+        <div class="master-sq-bar">
+          <div class="master-sq-offset">
+            <span class="small muted">Global Squelch Offset:</span>
+            <strong class="mono small" id="global-sq-offset-val">+0.0 dB</strong>
+            <input type="range" id="global-sq-offset" min="-3" max="6" step="0.5" value="0"
+              title="Master trim applied on top of all channel squelch thresholds (-3 dB to +6 dB)" />
+            <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-global-sq-reset">Reset 0 dB</button>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-calibrate-all">Calibrate All Idle
+            (60s)</button>
+        </div>
+        <div class="master-sq-bar">
+          <div class="master-sq-offset">
+            <span class="small muted">Global Squelch Offset:</span>
+            <strong class="mono small" id="global-sq-offset-val">+0.0 dB</strong>
+            <input type="range" id="global-sq-offset" min="-3" max="6" step="0.5" value="0" title="Master trim applied on top of all channel squelch thresholds (-3 dB to +6 dB)" />
+            <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-global-sq-reset">Reset 0 dB</button>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="btn-calibrate-all">Calibrate All Idle (60s)</button>
         </div>
         <div class="signal-grid" id="signal-grid">
           <div class="empty-state">No active channels streaming yet. Enable a tuner in Tuner Deck.</div>
@@ -90,7 +113,9 @@
               </tr>
             </thead>
             <tbody id="tx-tbody">
-              <tr><td colspan="6" class="empty-state">No transmissions recorded yet.</td></tr>
+              <tr>
+                <td colspan="6" class="empty-state">No transmissions recorded yet.</td>
+              </tr>
             </tbody>
           </table>
         </div>
@@ -103,7 +128,8 @@
         <div class="card-header">
           <div>
             <h2>Tuner Deck</h2>
-            <p class="muted small">Toggle Enable/Disable to claim or immediately release USB SDR handles without restarting.</p>
+            <p class="muted small">Toggle Enable/Disable to claim or immediately release USB SDR handles without
+              restarting.</p>
           </div>
           <button class="btn btn-primary" id="btn-discover-deck">Discover Hardware</button>
         </div>
@@ -168,8 +194,10 @@
             <span>Channel Enabled</span>
           </label>
           <label class="full-span">
-            Channel Whisper Prompt <span class="muted small">(appended after System Whisper Prompt before transcription)</span>
-            <textarea id="ch-whisper-prompt" rows="2" placeholder="Optional per-channel vocabulary, callsigns, agency names, or ATC terms (e.g. Portland Approach, altimeter, squawk, runway 28R)"></textarea>
+            Channel Whisper Prompt <span class="muted small">(appended after System Whisper Prompt before
+              transcription)</span>
+            <textarea id="ch-whisper-prompt" rows="2"
+              placeholder="Optional per-channel vocabulary, callsigns, agency names, or ATC terms (e.g. Portland Approach, altimeter, squawk, runway 28R)"></textarea>
           </label>
           <div class="form-actions full-span">
             <button type="submit" class="btn btn-primary" id="btn-ch-save">Save Channel</button>
@@ -215,7 +243,8 @@
             <button class="btn btn-secondary btn-sm" id="btn-bulk-ch-close" type="button">Close</button>
           </div>
           <p class="muted small" style="margin-bottom:14px">
-            Check or fill only the fields you want to change. Unchecked/blank fields will keep each channel's existing value.
+            Check or fill only the fields you want to change. Unchecked/blank fields will keep each channel's existing
+            value.
           </p>
           <form id="bulk-ch-form" class="form-grid">
             <label>
@@ -234,11 +263,13 @@
             </label>
             <label>
               Bandwidth (Hz)
-              <input type="number" id="bulk-bw" placeholder="Keep existing (e.g. 12500)" min="4000" max="50000" step="500" />
+              <input type="number" id="bulk-bw" placeholder="Keep existing (e.g. 12500)" min="4000" max="50000"
+                step="500" />
             </label>
             <label>
               Hangtime (ms)
-              <input type="number" id="bulk-hang" placeholder="Keep existing (e.g. 1200)" min="100" max="10000" step="100" />
+              <input type="number" id="bulk-hang" placeholder="Keep existing (e.g. 1200)" min="100" max="10000"
+                step="100" />
             </label>
             <label>
               Modulation
@@ -276,7 +307,9 @@
                 <input type="checkbox" id="bulk-apply-prompt" />
                 <span>Channel Whisper Prompt (appended after System Prompt)</span>
               </span>
-              <textarea id="bulk-whisper-prompt" rows="2" placeholder="Leave blank while checked to clear prompt, or enter shared vocabulary for selected channels" disabled></textarea>
+              <textarea id="bulk-whisper-prompt" rows="2"
+                placeholder="Leave blank while checked to clear prompt, or enter shared vocabulary for selected channels"
+                disabled></textarea>
             </label>
             <div class="form-actions full-span">
               <button type="button" class="btn btn-secondary" id="btn-bulk-ch-cancel">Cancel</button>
@@ -293,7 +326,8 @@
         <div class="card-header wrap">
           <div>
             <h2>Wideband Signal Discovery</h2>
-            <p class="muted small">Assign an SDR to sweep a band, detect unknown transmissions above noise floor, and promote hits directly to Channel Manager.</p>
+            <p class="muted small">Assign an SDR to sweep a band, detect unknown transmissions above noise floor, and
+              promote hits directly to Channel Manager.</p>
           </div>
           <div class="feed-controls">
             <select id="disc-device-select" style="min-width:210px"></select>
@@ -304,13 +338,20 @@
 
         <div class="preset-row" id="disc-presets">
           <span class="muted small">Band Presets:</span>
-          <button type="button" class="preset-chip" data-start="150.0" data-end="174.0" data-step="12500" data-mod="nfm">VHF Public Safety (150–174)</button>
-          <button type="button" class="preset-chip" data-start="450.0" data-end="470.0" data-step="12500" data-mod="nfm">UHF Biz/Safety (450–470)</button>
-          <button type="button" class="preset-chip" data-start="118.0" data-end="137.0" data-step="25000" data-mod="am">Airband AM (118–137)</button>
-          <button type="button" class="preset-chip" data-start="156.0" data-end="158.0" data-step="25000" data-mod="nfm">VHF Marine (156–158)</button>
-          <button type="button" class="preset-chip" data-start="462.5" data-end="467.8" data-step="12500" data-mod="nfm">GMRS / FRS (462.5–467.8)</button>
-          <button type="button" class="preset-chip" data-start="144.0" data-end="148.0" data-step="12500" data-mod="nfm">2m Ham (144–148)</button>
-          <button type="button" class="preset-chip" data-start="420.0" data-end="450.0" data-step="12500" data-mod="nfm">70cm Ham (420–450)</button>
+          <button type="button" class="preset-chip" data-start="150.0" data-end="174.0" data-step="12500"
+            data-mod="nfm">VHF Public Safety (150–174)</button>
+          <button type="button" class="preset-chip" data-start="450.0" data-end="470.0" data-step="12500"
+            data-mod="nfm">UHF Biz/Safety (450–470)</button>
+          <button type="button" class="preset-chip" data-start="118.0" data-end="137.0" data-step="25000"
+            data-mod="am">Airband AM (118–137)</button>
+          <button type="button" class="preset-chip" data-start="156.0" data-end="158.0" data-step="25000"
+            data-mod="nfm">VHF Marine (156–158)</button>
+          <button type="button" class="preset-chip" data-start="462.5" data-end="467.8" data-step="12500"
+            data-mod="nfm">GMRS / FRS (462.5–467.8)</button>
+          <button type="button" class="preset-chip" data-start="144.0" data-end="148.0" data-step="12500"
+            data-mod="nfm">2m Ham (144–148)</button>
+          <button type="button" class="preset-chip" data-start="420.0" data-end="450.0" data-step="12500"
+            data-mod="nfm">70cm Ham (420–450)</button>
         </div>
 
         <form id="disc-config-form" class="form-grid" style="margin-top:12px">
@@ -360,7 +401,8 @@
         <div class="card-header wrap">
           <h2>Live Sweep Spectrum &amp; Max-Hold <span class="badge badge-muted" id="disc-sweep-status">Idle</span></h2>
           <div style="display:flex;gap:10px;align-items:center">
-            <span class="muted small mono" id="disc-sweep-meta">Assign a tuner to Discovery role and click Start Sweep.</span>
+            <span class="muted small mono" id="disc-sweep-meta">Assign a tuner to Discovery role and click Start
+              Sweep.</span>
             <button type="button" class="btn btn-secondary btn-sm" id="btn-disc-reset-hold">Reset Max-Hold</button>
           </div>
         </div>
@@ -409,7 +451,9 @@
               </tr>
             </thead>
             <tbody id="disc-tbody">
-              <tr><td colspan="7" class="empty-state">No signals discovered yet. Start a Discovery sweep above.</td></tr>
+              <tr>
+                <td colspan="7" class="empty-state">No signals discovered yet. Start a Discovery sweep above.</td>
+              </tr>
             </tbody>
           </table>
         </div>
@@ -453,7 +497,8 @@
             <input type="number" id="set-whisper-min-snr" min="0" max="40" step="0.5" value="10" />
           </label>
           <label class="full-span">
-            System Whisper Prompt <span class="muted small">(base vocabulary applied to all channels; individual channel prompts are appended after this)</span>
+            System Whisper Prompt <span class="muted small">(base vocabulary applied to all channels; individual channel
+              prompts are appended after this)</span>
             <textarea id="set-initial-prompt" rows="3"></textarea>
           </label>
           <label>
@@ -495,4 +540,5 @@
   <div id="toast-container"></div>
   <script src="/app.js"></script>
 </body>
+
 </html>

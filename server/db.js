@@ -106,6 +106,7 @@ const DEFAULT_SETTINGS = {
   whisper_initial_prompt:
     'Yamhill County, McMinnville, OSP, Oregon State Police, Grand Ronde, Newberg, Dundee, Sheridan, Willamina, Amity, Lafayette, Dayton, Carlton, YCOM, dispatch, copy, 10-4, Code 3, medic, engine, sheriff, fire',
   whisper_min_snr_db: '10.0',
+  squelch_global_offset_db: '0.0',
   pre_trigger_ms: '500',
   min_transmission_ms: '450',
   max_transmission_sec: '180',
