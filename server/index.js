@@ -226,9 +226,144 @@ app.delete('/api/devices/:id', (req, res) => {
   res.json({ ok: true });
 });
 
+function parseCsvRecords(text) {
+  const rows = [];
+  let row = [];
+  let field = '';
+  let inQuotes = false;
+  const s = String(text || '').replace(/^\uFEFF/, '');
+
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (s[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      row.push(field);
+      field = '';
+    } else if (ch === '\r') {
+      if (s[i + 1] === '\n') i++;
+      row.push(field);
+      field = '';
+      if (row.some((cell) => cell.trim() !== '')) rows.push(row);
+      row = [];
+    } else if (ch === '\n') {
+      row.push(field);
+      field = '';
+      if (row.some((cell) => cell.trim() !== '')) rows.push(row);
+      row = [];
+    } else {
+      field += ch;
+    }
+  }
+  row.push(field);
+  if (row.some((cell) => cell.trim() !== '')) rows.push(row);
+  return rows;
+}
+
+function csvEscape(v) {
+  return `"${String(v ?? '').replace(/"/g, '""')}"`;
+}
+
 // ---- Channels ----
 app.get('/api/channels', (_req, res) => {
   res.json({ channels: db.listChannels() });
+});
+
+app.get('/api/channels/export', (_req, res) => {
+  const channels = db.listChannels();
+  const header = [
+    'freq_mhz',
+    'freq_hz',
+    'label',
+    'group_name',
+    'modulation',
+    'bandwidth_hz',
+    'squelch_open_db',
+    'squelch_close_db',
+    'hangtime_ms',
+    'enabled',
+    'cw_filter',
+    'preferred_device_id',
+    'whisper_prompt',
+  ];
+  const lines = [header.join(',')];
+  for (const c of channels) {
+    const row = [
+      (Number(c.freq_hz) / 1e6).toFixed(4),
+      c.freq_hz,
+      c.label,
+      c.group_name || '',
+      c.modulation,
+      c.bandwidth_hz,
+      c.squelch_open_db,
+      c.squelch_close_db,
+      c.hangtime_ms,
+      c.enabled,
+      c.cw_filter,
+      c.preferred_device_id ?? '',
+      c.whisper_prompt || '',
+    ];
+    lines.push(row.map(csvEscape).join(','));
+  }
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="civicmesh-channels.csv"');
+  res.send(lines.join('\n'));
+});
+
+app.post('/api/channels/import', (req, res) => {
+  try {
+    const csvText = req.body && typeof req.body.csv === 'string' ? req.body.csv : '';
+    const mode = req.body && req.body.mode === 'overwrite' ? 'overwrite' : 'ignore';
+    const records = parseCsvRecords(csvText);
+    if (records.length < 2) {
+      return res.status(400).json({ error: 'CSV must include a header row and at least one channel row' });
+    }
+    const headers = records[0].map((h) => h.trim().toLowerCase());
+    const parsedRows = [];
+    for (let i = 1; i < records.length; i++) {
+      const cells = records[i];
+      const obj = {};
+      for (let j = 0; j < headers.length; j++) {
+        if (headers[j]) obj[headers[j]] = (cells[j] ?? '').trim();
+      }
+      // Support freq_hz, freq_mhz, or generic freq/frequency
+      let freqHz = NaN;
+      if (obj.freq_hz !== undefined && obj.freq_hz !== '') {
+        freqHz = Number(obj.freq_hz);
+      } else if (obj.freq_mhz !== undefined && obj.freq_mhz !== '') {
+        freqHz = Number(obj.freq_mhz) * 1e6;
+      } else if (obj.freq !== undefined && obj.freq !== '') {
+        const n = Number(obj.freq);
+        freqHz = n < 10000 ? n * 1e6 : n;
+      } else if (obj.frequency !== undefined && obj.frequency !== '') {
+        const n = Number(obj.frequency);
+        freqHz = n < 10000 ? n * 1e6 : n;
+      }
+      obj.freq_hz = freqHz;
+      parsedRows.push(obj);
+    }
+
+    const result = db.importChannels(parsedRows, mode);
+    const channels = db.listChannels();
+    if (result.created > 0 || result.updated > 0) {
+      sendToDSP({ cmd: 'update_channels' });
+      broadcastUI({ type: 'channels_updated', channels });
+    }
+    res.json({ ok: true, mode, ...result, channels });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
 });
 
 app.post('/api/channels', (req, res) => {

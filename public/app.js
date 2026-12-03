@@ -15,6 +15,10 @@ const state = {
   localMaxHold: null,
   selectedTxIds: new Set(),
   selectedChIds: new Set(),
+  chSortKey: 'freq_hz',
+  chSortDir: 'asc',
+  chSearch: '',
+  chFilterGroup: '',
 };
 
 // ---- Helpers ----
@@ -774,7 +778,47 @@ function renderTunerDeck() {
 }
 
 // ---- Rendering: Channel Manager ----
-function updateBulkChBtn() {
+function getFilteredSortedChannels() {
+  const q = (state.chSearch || '').trim().toLowerCase();
+  const grp = state.chFilterGroup || '';
+
+  let list = state.channels.filter((c) => {
+    if (grp === '__ungrouped__') {
+      if ((c.group_name || '').trim() !== '') return false;
+    } else if (grp) {
+      if ((c.group_name || '').trim() !== grp) return false;
+    }
+    if (q) {
+      const mhz = (Number(c.freq_hz || 0) / 1e6).toFixed(4);
+      const hay = `${c.label || ''} ${c.group_name || ''} ${mhz} ${c.freq_hz || ''} ${c.modulation || ''} ${c.whisper_prompt || ''}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const key = state.chSortKey || 'freq_hz';
+  const dir = state.chSortDir === 'desc' ? -1 : 1;
+  const numKeys = new Set(['freq_hz', 'enabled', 'bandwidth_hz', 'squelch_open_db', 'hangtime_ms', 'cw_filter']);
+
+  list.sort((a, b) => {
+    let av = a[key];
+    let bv = b[key];
+    if (numKeys.has(key)) {
+      const diff = (Number(av || 0) - Number(bv || 0)) * dir;
+      if (diff !== 0) return diff;
+    } else {
+      const as = String(av || '').toLowerCase();
+      const bs = String(bv || '').toLowerCase();
+      const cmp = as.localeCompare(bs) * dir;
+      if (cmp !== 0) return cmp;
+    }
+    return Number(a.freq_hz || 0) - Number(b.freq_hz || 0);
+  });
+
+  return list;
+}
+
+function updateBulkChBtn(visibleList = null) {
   const validIds = new Set(state.channels.map((c) => c.id));
   for (const id of [...state.selectedChIds]) {
     if (!validIds.has(id)) state.selectedChIds.delete(id);
@@ -786,16 +830,58 @@ function updateBulkChBtn() {
   }
   const selAll = document.getElementById('select-all-ch');
   if (selAll) {
-    selAll.checked = state.channels.length > 0 && state.selectedChIds.size === state.channels.length;
+    const shown = visibleList || getFilteredSortedChannels();
+    selAll.checked = shown.length > 0 && shown.every((c) => state.selectedChIds.has(c.id));
+  }
+}
+
+function updateChannelSortIndicators() {
+  document.querySelectorAll('#ch-thead-row th.sortable').forEach((th) => {
+    const isActive = th.dataset.sort === state.chSortKey;
+    th.classList.toggle('sort-active', isActive);
+    const ind = th.querySelector('.sort-ind');
+    if (ind) ind.textContent = isActive ? (state.chSortDir === 'asc' ? '▲' : '▼') : '';
+  });
+}
+
+function syncChannelGroupControls() {
+  const groups = [...new Set(state.channels.map((c) => (c.group_name || '').trim()).filter(Boolean))].sort((a, b) =>
+    a.localeCompare(b)
+  );
+  const dl = document.getElementById('ch-group-list');
+  if (dl) {
+    dl.innerHTML = groups.map((g) => `<option value="${esc(g)}"></option>`).join('');
+  }
+  const sel = document.getElementById('ch-filter-group');
+  if (sel) {
+    const prev = state.chFilterGroup;
+    sel.innerHTML =
+      '<option value="">All Groups</option>' +
+      '<option value="__ungrouped__">Ungrouped</option>' +
+      groups.map((g) => `<option value="${esc(g)}">${esc(g)}</option>`).join('');
+    sel.value = prev;
   }
 }
 
 function renderChannels() {
+  syncChannelGroupControls();
+  updateChannelSortIndicators();
+  const visible = getFilteredSortedChannels();
+  const countBadge = document.getElementById('ch-shown-count');
+  if (countBadge) {
+    countBadge.textContent =
+      visible.length === state.channels.length
+        ? String(state.channels.length)
+        : `${visible.length} / ${state.channels.length}`;
+  }
+
   const tbody = document.getElementById('ch-tbody');
-  if (!state.channels.length) {
-    tbody.innerHTML = '<tr><td colspan="9" class="empty-state">No channels configured. Add one above.</td></tr>';
+  if (!visible.length) {
+    tbody.innerHTML = state.channels.length
+      ? '<tr><td colspan="10" class="empty-state">No channels match your search or group filter.</td></tr>'
+      : '<tr><td colspan="10" class="empty-state">No channels configured. Add one above.</td></tr>';
   } else {
-    tbody.innerHTML = state.channels
+    tbody.innerHTML = visible
       .map(
         (c) => `
       <tr data-ch-id="${c.id}">
@@ -806,6 +892,7 @@ function renderChannels() {
           <strong>${esc(c.label)}</strong>
           ${c.whisper_prompt ? `<div class="small muted" title="${esc(c.whisper_prompt)}" style="max-width:260px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Prompt: ${esc(c.whisper_prompt)}</div>` : ''}
         </td>
+        <td>${c.group_name ? `<span class="badge badge-blue">${esc(c.group_name)}</span>` : '<span class="muted small">—</span>'}</td>
         <td>${esc(c.modulation.toUpperCase())} / ${(c.bandwidth_hz / 1000).toFixed(1)} kHz</td>
         <td class="mono">${Number(c.squelch_open_db).toFixed(1)} / ${Number(c.squelch_close_db).toFixed(1)} dB</td>
         <td class="mono">${c.hangtime_ms} ms</td>
@@ -826,7 +913,7 @@ function renderChannels() {
     row.querySelector('.ch-sel').addEventListener('change', (e) => {
       if (e.target.checked) state.selectedChIds.add(id);
       else state.selectedChIds.delete(id);
-      updateBulkChBtn();
+      updateBulkChBtn(visible);
     });
 
     row.querySelector('.ch-toggle-en').addEventListener('change', async (e) => {
@@ -854,6 +941,7 @@ function renderChannels() {
       document.getElementById('ch-id').value = ch.id;
       document.getElementById('ch-freq').value = (ch.freq_hz / 1e6).toFixed(4);
       document.getElementById('ch-label').value = ch.label;
+      document.getElementById('ch-group').value = ch.group_name || '';
       document.getElementById('ch-mod').value = ch.modulation;
       document.getElementById('ch-bw').value = ch.bandwidth_hz;
       document.getElementById('ch-sq-open').value = ch.squelch_open_db;
@@ -888,7 +976,7 @@ function renderChannels() {
     '<option value="">All Channels</option>' +
     uniqueLabels.map((l) => `<option value="${esc(l)}">${esc(l)}</option>`).join('');
   filterSel.value = prev;
-  updateBulkChBtn();
+  updateBulkChBtn(visible);
 }
 
 // ---- Rendering: Transcript Feed ----
@@ -1390,16 +1478,100 @@ function resetChannelForm() {
   document.getElementById('ch-hang').value = '1200';
   document.getElementById('ch-cw').checked = true;
   document.getElementById('ch-enabled').checked = true;
+  document.getElementById('ch-group').value = '';
   document.getElementById('ch-whisper-prompt').value = '';
 }
 
 document.getElementById('btn-ch-cancel').addEventListener('click', resetChannelForm);
 
+// ---- Channel Manager CSV Export & Import ----
+document.getElementById('btn-ch-export-csv').addEventListener('click', () => {
+  window.location.href = '/api/channels/export';
+});
+
+const importChModal = document.getElementById('import-ch-modal');
+function openImportChModal() {
+  document.getElementById('import-ch-form').reset();
+  document.getElementById('import-ch-mode').value = 'ignore';
+  document.getElementById('import-ch-text').value = '';
+  importChModal.classList.remove('hidden');
+}
+function closeImportChModal() {
+  importChModal.classList.add('hidden');
+}
+document.getElementById('btn-ch-import-csv').addEventListener('click', openImportChModal);
+document.getElementById('btn-import-ch-close').addEventListener('click', closeImportChModal);
+document.getElementById('btn-import-ch-cancel').addEventListener('click', closeImportChModal);
+importChModal.addEventListener('click', (e) => {
+  if (e.target === importChModal) closeImportChModal();
+});
+
+document.getElementById('import-ch-file').addEventListener('change', async (e) => {
+  const file = e.target.files && e.target.files[0];
+  if (!file) return;
+  try {
+    const text = await file.text();
+    document.getElementById('import-ch-text').value = text;
+  } catch (err) {
+    toast(`Failed reading file: ${err.message}`, true);
+  }
+});
+
+document.getElementById('import-ch-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const csv = document.getElementById('import-ch-text').value.trim();
+  const mode = document.getElementById('import-ch-mode').value;
+  if (!csv) {
+    toast('Choose a CSV file or paste CSV data first', true);
+    return;
+  }
+  try {
+    const res = await api('/api/channels/import', {
+      method: 'POST',
+      body: JSON.stringify({ csv, mode }),
+    });
+    const parts = [];
+    if (res.created) parts.push(`${res.created} added`);
+    if (res.updated) parts.push(`${res.updated} updated`);
+    if (res.skipped) parts.push(`${res.skipped} ignored`);
+    if (res.errors && res.errors.length) parts.push(`${res.errors.length} error(s)`);
+    toast(`CSV import complete: ${parts.join(', ') || 'no changes'}`);
+    closeImportChModal();
+    await loadChannels();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
+// ---- Channel Search, Group Filter & Column Sorting ----
+document.getElementById('ch-search').addEventListener('input', (e) => {
+  state.chSearch = e.target.value;
+  renderChannels();
+});
+document.getElementById('ch-filter-group').addEventListener('change', (e) => {
+  state.chFilterGroup = e.target.value;
+  renderChannels();
+});
+document.querySelectorAll('#ch-thead-row th.sortable').forEach((th) => {
+  th.addEventListener('click', () => {
+    const key = th.dataset.sort;
+    if (state.chSortKey === key) {
+      state.chSortDir = state.chSortDir === 'asc' ? 'desc' : 'asc';
+    } else {
+      state.chSortKey = key;
+      state.chSortDir = 'asc';
+    }
+    renderChannels();
+  });
+});
+
 // ---- Bulk Edit Selected Channels Modal ----
 document.getElementById('select-all-ch').addEventListener('change', (e) => {
-  state.selectedChIds.clear();
+  const visible = getFilteredSortedChannels();
   if (e.target.checked) {
-    state.channels.forEach((c) => state.selectedChIds.add(c.id));
+    visible.forEach((c) => state.selectedChIds.add(c.id));
+  } else {
+    visible.forEach((c) => state.selectedChIds.delete(c.id));
   }
   renderChannels();
 });
@@ -1418,6 +1590,9 @@ function openBulkChModal() {
   document.getElementById('bulk-sq-close').value = '6.0';
   document.getElementById('bulk-sq-close-val').textContent = '6.0';
   document.getElementById('bulk-pref-dev').value = '__keep__';
+  document.getElementById('bulk-apply-group').checked = false;
+  document.getElementById('bulk-group').disabled = true;
+  document.getElementById('bulk-group').value = '';
   document.getElementById('bulk-apply-prompt').checked = false;
   document.getElementById('bulk-whisper-prompt').disabled = true;
   document.getElementById('bulk-whisper-prompt').value = '';
@@ -1443,6 +1618,9 @@ document.getElementById('bulk-apply-sq-close').addEventListener('change', (e) =>
 });
 document.getElementById('bulk-apply-prompt').addEventListener('change', (e) => {
   document.getElementById('bulk-whisper-prompt').disabled = !e.target.checked;
+});
+document.getElementById('bulk-apply-group').addEventListener('change', (e) => {
+  document.getElementById('bulk-group').disabled = !e.target.checked;
 });
 document.getElementById('bulk-sq-open').addEventListener('input', (e) => {
   document.getElementById('bulk-sq-open-val').textContent = Number(e.target.value).toFixed(1);
@@ -1475,6 +1653,9 @@ document.getElementById('bulk-ch-form').addEventListener('submit', async (e) => 
   if (cwVal !== '') patch.cw_filter = Number(cwVal);
   const enVal = document.getElementById('bulk-enabled').value;
   if (enVal !== '') patch.enabled = Number(enVal);
+  if (document.getElementById('bulk-apply-group').checked) {
+    patch.group_name = document.getElementById('bulk-group').value.trim();
+  }
   if (document.getElementById('bulk-apply-prompt').checked) {
     patch.whisper_prompt = document.getElementById('bulk-whisper-prompt').value.trim();
   }
@@ -1508,6 +1689,7 @@ document.getElementById('channel-form').addEventListener('submit', async (e) => 
   const payload = {
     freq_hz: freqHz,
     label: document.getElementById('ch-label').value.trim(),
+    group_name: document.getElementById('ch-group').value.trim(),
     modulation: document.getElementById('ch-mod').value,
     bandwidth_hz: Number(document.getElementById('ch-bw').value),
     squelch_open_db: Number(document.getElementById('ch-sq-open').value),

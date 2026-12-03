@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS channels (
     preferred_device_id INTEGER DEFAULT NULL REFERENCES devices(id) ON DELETE SET NULL,
     cw_filter INTEGER NOT NULL DEFAULT 1,
     whisper_prompt TEXT NOT NULL DEFAULT '',
+    group_name TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -175,6 +176,9 @@ class CivicMeshDB {
     if (!chCols.has('whisper_prompt')) {
       this.db.exec("ALTER TABLE channels ADD COLUMN whisper_prompt TEXT NOT NULL DEFAULT ''");
     }
+    if (!chCols.has('group_name')) {
+      this.db.exec("ALTER TABLE channels ADD COLUMN group_name TEXT NOT NULL DEFAULT ''");
+    }
     const insSetting = this.db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
     for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
       insSetting.run(k, String(v));
@@ -299,16 +303,17 @@ class CivicMeshDB {
     const prefDev = data.preferred_device_id ? Number(data.preferred_device_id) : null;
     const cwFilter = data.cw_filter === undefined ? 1 : data.cw_filter ? 1 : 0;
     const whisperPrompt = String(data.whisper_prompt || '').trim();
+    const groupName = String(data.group_name ?? data.group ?? '').trim();
 
     const info = this.db
       .prepare(`
         INSERT INTO channels (
           freq_hz, label, modulation, bandwidth_hz,
           squelch_open_db, squelch_close_db, hangtime_ms,
-          enabled, preferred_device_id, cw_filter, whisper_prompt, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          enabled, preferred_device_id, cw_filter, whisper_prompt, group_name, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
-      .run(freqHz, label, modulation, bandwidthHz, sqOpen, sqClose, hangMs, enabled, prefDev, cwFilter, whisperPrompt, now, now);
+      .run(freqHz, label, modulation, bandwidthHz, sqOpen, sqClose, hangMs, enabled, prefDev, cwFilter, whisperPrompt, groupName, now, now);
 
     return this.getChannel(info.lastInsertRowid);
   }
@@ -329,6 +334,7 @@ class CivicMeshDB {
       preferred_device_id: (v) => (v === null || v === '' ? null : Number(v)),
       cw_filter: (v) => (v ? 1 : 0),
       whisper_prompt: (v) => String(v ?? '').trim(),
+      group_name: (v) => String(v ?? '').trim(),
     };
 
     const sets = [];
@@ -361,6 +367,7 @@ class CivicMeshDB {
       preferred_device_id: (v) => (v === null || v === '' ? null : Number(v)),
       cw_filter: (v) => (v ? 1 : 0),
       whisper_prompt: (v) => String(v ?? '').trim(),
+      group_name: (v) => String(v ?? '').trim(),
     };
 
     const sets = [];
@@ -384,6 +391,68 @@ class CivicMeshDB {
 
   deleteChannel(id) {
     return this.db.prepare('DELETE FROM channels WHERE id = ?').run(id).changes > 0;
+  }
+
+  importChannels(rows, mode = 'ignore') {
+    const overwrite = String(mode).toLowerCase() === 'overwrite';
+    const validDevIds = new Set(this.db.prepare('SELECT id FROM devices').all().map((d) => Number(d.id)));
+    const existingList = this.listChannels();
+    let created = 0;
+    let updated = 0;
+    let skipped = 0;
+    const errors = [];
+
+    const runTx = this.db.transaction(() => {
+      for (let idx = 0; idx < rows.length; idx++) {
+        const raw = rows[idx];
+        try {
+          const freqHz = Math.round(Number(raw.freq_hz));
+          if (!Number.isFinite(freqHz) || freqHz < 100000) {
+            errors.push(`Row ${idx + 2}: invalid frequency`);
+            continue;
+          }
+          const clean = {
+            freq_hz: freqHz,
+            label: String(raw.label || '').trim() || `CH_${(freqHz / 1e6).toFixed(4)}`,
+            modulation: ['nfm', 'am'].includes(String(raw.modulation || 'nfm').toLowerCase())
+              ? String(raw.modulation || 'nfm').toLowerCase()
+              : 'nfm',
+            bandwidth_hz: raw.bandwidth_hz !== undefined && raw.bandwidth_hz !== '' ? Number(raw.bandwidth_hz) : 12500,
+            squelch_open_db: raw.squelch_open_db !== undefined && raw.squelch_open_db !== '' ? Number(raw.squelch_open_db) : 10.0,
+            squelch_close_db: raw.squelch_close_db !== undefined && raw.squelch_close_db !== '' ? Number(raw.squelch_close_db) : 6.0,
+            hangtime_ms: raw.hangtime_ms !== undefined && raw.hangtime_ms !== '' ? Number(raw.hangtime_ms) : 1200,
+            enabled: raw.enabled !== undefined && raw.enabled !== '' ? (String(raw.enabled).toLowerCase() === '0' || String(raw.enabled).toLowerCase() === 'false' ? 0 : 1) : 1,
+            cw_filter: raw.cw_filter !== undefined && raw.cw_filter !== '' ? (String(raw.cw_filter).toLowerCase() === '0' || String(raw.cw_filter).toLowerCase() === 'false' ? 0 : 1) : 1,
+            preferred_device_id:
+              raw.preferred_device_id !== undefined && raw.preferred_device_id !== '' && validDevIds.has(Number(raw.preferred_device_id))
+                ? Number(raw.preferred_device_id)
+                : null,
+            whisper_prompt: raw.whisper_prompt !== undefined ? String(raw.whisper_prompt).trim() : '',
+            group_name: raw.group_name !== undefined ? String(raw.group_name).trim() : (raw.group !== undefined ? String(raw.group).trim() : ''),
+          };
+
+          const existing = existingList.find((c) => Math.abs(c.freq_hz - freqHz) <= 500);
+          if (existing) {
+            if (overwrite) {
+              const upd = this.updateChannel(existing.id, clean);
+              Object.assign(existing, upd);
+              updated++;
+            } else {
+              skipped++;
+            }
+          } else {
+            const ins = this.createChannel(clean);
+            existingList.push(ins);
+            created++;
+          }
+        } catch (err) {
+          errors.push(`Row ${idx + 2}: ${err.message}`);
+        }
+      }
+    });
+
+    runTx();
+    return { created, updated, skipped, errors };
   }
 
   // ---- Transcriptions ----

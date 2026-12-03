@@ -64,15 +64,6 @@
           <button type="button" class="btn btn-secondary btn-sm" id="btn-calibrate-all">Calibrate All Idle
             (60s)</button>
         </div>
-        <div class="master-sq-bar">
-          <div class="master-sq-offset">
-            <span class="small muted">Global Squelch Offset:</span>
-            <strong class="mono small" id="global-sq-offset-val">+0.0 dB</strong>
-            <input type="range" id="global-sq-offset" min="-3" max="6" step="0.5" value="0" title="Master trim applied on top of all channel squelch thresholds (-3 dB to +6 dB)" />
-            <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-global-sq-reset">Reset 0 dB</button>
-          </div>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-calibrate-all">Calibrate All Idle (60s)</button>
-        </div>
         <div class="signal-grid" id="signal-grid">
           <div class="empty-state">No active channels streaming yet. Enable a tuner in Tuner Deck.</div>
         </div>
@@ -157,6 +148,11 @@
             <input type="text" id="ch-label" placeholder="e.g. Yamhill_SO_Disp" required />
           </label>
           <label>
+            Group
+            <input type="text" id="ch-group" list="ch-group-list" placeholder="e.g. Airband, Fire, Law, OSP" />
+            <datalist id="ch-group-list"></datalist>
+          </label>
+          <label>
             Modulation
             <select id="ch-mod">
               <option value="nfm">NFM (Narrowband FM)</option>
@@ -208,30 +204,71 @@
       <div class="card">
         <div class="card-header wrap">
           <div>
-            <h2>Configured Channels</h2>
+            <h2>Configured Channels <span class="badge badge-muted" id="ch-shown-count">0</span></h2>
             <span class="muted small">Edits push live over WebSocket to DSP with zero restarts.</span>
           </div>
-          <div style="display:flex;gap:8px;align-items:center">
+          <div class="feed-controls">
+            <input type="text" id="ch-search" placeholder="Search label, freq, group, prompt..." />
+            <select id="ch-filter-group">
+              <option value="">All Groups</option>
+            </select>
+            <button class="btn btn-secondary btn-sm" id="btn-ch-export-csv">Export CSV</button>
+            <button class="btn btn-secondary btn-sm" id="btn-ch-import-csv">Import CSV</button>
             <button class="btn btn-primary btn-sm" id="btn-ch-bulk-edit" disabled>Edit Selected (0)</button>
           </div>
         </div>
         <div class="table-wrap">
           <table>
             <thead>
-              <tr>
-                <th style="width:32px"><input type="checkbox" id="select-all-ch" title="Select all channels" /></th>
-                <th>Enabled</th>
-                <th>Frequency</th>
-                <th>Label</th>
-                <th>Mod / BW</th>
-                <th>Squelch (Open/Close)</th>
-                <th>Hangtime</th>
-                <th>CW Filter</th>
+              <tr id="ch-thead-row">
+                <th style="width:32px"><input type="checkbox" id="select-all-ch" title="Select all visible channels" /></th>
+                <th class="sortable" data-sort="enabled">Enabled <span class="sort-ind"></span></th>
+                <th class="sortable" data-sort="freq_hz">Frequency <span class="sort-ind"></span></th>
+                <th class="sortable" data-sort="label">Label <span class="sort-ind"></span></th>
+                <th class="sortable" data-sort="group_name">Group <span class="sort-ind"></span></th>
+                <th class="sortable" data-sort="modulation">Mod / BW <span class="sort-ind"></span></th>
+                <th class="sortable" data-sort="squelch_open_db">Squelch (Open/Close) <span class="sort-ind"></span></th>
+                <th class="sortable" data-sort="hangtime_ms">Hangtime <span class="sort-ind"></span></th>
+                <th class="sortable" data-sort="cw_filter">CW Filter <span class="sort-ind"></span></th>
                 <th>Actions</th>
               </tr>
             </thead>
             <tbody id="ch-tbody"></tbody>
           </table>
+        </div>
+      </div>
+
+      <!-- Import Channels CSV Modal -->
+      <div class="modal-backdrop hidden" id="import-ch-modal">
+        <div class="modal-card">
+          <div class="card-header">
+            <h2>Import Channels from CSV</h2>
+            <button class="btn btn-secondary btn-sm" id="btn-import-ch-close" type="button">Close</button>
+          </div>
+          <p class="muted small" style="margin-bottom:12px">
+            Supports CSV exported from CivicMesh or any custom CSV with <code>freq_mhz</code> (or <code>freq_hz</code>) and <code>label</code> columns. Optional columns: <code>group_name</code> (or <code>group</code>), <code>modulation</code>, <code>bandwidth_hz</code>, <code>squelch_open_db</code>, <code>squelch_close_db</code>, <code>hangtime_ms</code>, <code>enabled</code>, <code>cw_filter</code>, <code>preferred_device_id</code>, <code>whisper_prompt</code>.
+          </p>
+          <form id="import-ch-form" class="form-grid">
+            <label class="full-span">
+              Choose CSV File
+              <input type="file" id="import-ch-file" accept=".csv,text/csv" />
+            </label>
+            <label class="full-span">
+              Existing Channel Conflict Handling
+              <select id="import-ch-mode">
+                <option value="ignore">Ignore existing channels (skip matching frequencies, add new only)</option>
+                <option value="overwrite">Overwrite (update) existing channels &amp; add new</option>
+              </select>
+            </label>
+            <label class="full-span">
+              Or Paste CSV Data
+              <textarea id="import-ch-text" rows="6" placeholder="freq_mhz,label,modulation,bandwidth_hz,squelch_open_db,squelch_close_db,whisper_prompt"></textarea>
+            </label>
+            <div class="form-actions full-span">
+              <button type="button" class="btn btn-secondary" id="btn-import-ch-cancel">Cancel</button>
+              <button type="submit" class="btn btn-primary">Import Channels</button>
+            </div>
+          </form>
         </div>
       </div>
 
@@ -301,6 +338,13 @@
                 <option value="1">Enable Selected</option>
                 <option value="0">Disable Selected</option>
               </select>
+            </label>
+            <label>
+              <span class="bulk-field-head">
+                <input type="checkbox" id="bulk-apply-group" />
+                <span>Group</span>
+              </span>
+              <input type="text" id="bulk-group" list="ch-group-list" placeholder="Leave blank when checked to clear group" disabled />
             </label>
             <label class="full-span">
               <span class="bulk-field-head">

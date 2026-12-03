@@ -602,6 +602,28 @@ body {
   border-color: rgba(245, 158, 11, 0.55);
 }
 
+th.sortable {
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+  transition: color 120ms ease;
+}
+
+th.sortable:hover {
+  color: var(--text);
+}
+
+th.sortable.sort-active {
+  color: var(--accent);
+}
+
+.sort-ind {
+  display: inline-block;
+  margin-left: 3px;
+  font-size: 0.7rem;
+  opacity: 0.75;
+}
+
 /* Tuner Deck */
 .tuner-grid {
   display: grid;
