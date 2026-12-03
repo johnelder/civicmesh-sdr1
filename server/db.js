@@ -180,7 +180,10 @@ function safeJsonParse(str, fallback = null) {
   }
 }
 
-const VALID_MODULATIONS = ['nfm', 'fm', 'am', 'usb', 'lsb', 'cw', 'pocsag', 'aprs', 'eas'];
+const VALID_MODULATIONS = [
+  'nfm', 'fm', 'am', 'usb', 'lsb', 'cw', 'pocsag', 'aprs', 'eas',
+  'dmr', 'p25', 'nxdn', 'ysf', 'dstar', 'digital',
+];
 
 function normalizeModulation(v) {
   const m = String(v || 'nfm').toLowerCase().trim();

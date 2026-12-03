@@ -21,14 +21,16 @@ if [[ "${SKIP_SYS_PKGS}" != "1" ]]; then
     dnf install -y \
       python3 python3-pip python3-devel \
       SoapySDR python3-SoapySDR rtl-sdr \
-      ffmpeg nodejs npm gcc gcc-c++ make || true
+      ffmpeg nodejs npm gcc gcc-c++ make cmake git \
+      libsndfile-devel ncurses-devel pulseaudio-libs-devel || true
   elif command -v apt-get >/dev/null 2>&1; then
     echo "[1/6] Installing system packages via apt-get..."
     apt-get update
     apt-get install -y \
       python3 python3-venv python3-pip python3-soapysdr \
       soapysdr-tools soapysdr-module-rtlsdr soapysdr-module-hackrf \
-      ffmpeg nodejs npm build-essential || true
+      ffmpeg nodejs npm build-essential cmake git \
+      libsndfile1-dev libncurses-dev libpulse-dev || true
   else
     echo "[1/6] Unknown package manager; ensure Python3, SoapySDR, ffmpeg, and Node.js >= 18 are installed."
   fi
@@ -57,6 +59,13 @@ fi
 
 echo "[6/6] Downloading default faster-whisper model (${DEFAULT_MODEL})..."
 "${APP_DIR}/engine/venv/bin/python" "${APP_DIR}/engine/stt_worker.py" --download-model "${DEFAULT_MODEL}"
+
+if ! command -v multimon-ng >/dev/null 2>&1; then
+  echo "  Note: multimon-ng not found (optional: needed for POCSAG/FLEX, APRS, EAS, CW/DTMF decoding)."
+fi
+if ! command -v dsd-fme >/dev/null 2>&1; then
+  echo "  Note: dsd-fme not found (optional: build lwvmobile/mbelib + lwvmobile/dsd-fme for DMR/P25/NXDN/YSF/D-STAR digital voice)."
+fi
 
 echo ""
 echo "============================================================"

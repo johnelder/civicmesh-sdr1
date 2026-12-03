@@ -27,6 +27,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
@@ -63,10 +64,15 @@ RECORDINGS_DIR = os.path.join(APP_ROOT, "data", "recordings")
 LOG_DIR = os.path.join(APP_ROOT, "logs")
 AUDIO_RATE = 16_000
 MULTIMON_RATE = 22_050
+DSD_RATE = 48_000
 MULTIMON_BIN = shutil.which("multimon-ng") or (
     "/usr/local/bin/multimon-ng" if os.path.exists("/usr/local/bin/multimon-ng") else None
 )
+DSD_FME_BIN = shutil.which("dsd-fme") or (
+    "/usr/local/bin/dsd-fme" if os.path.exists("/usr/local/bin/dsd-fme") else None
+)
 DIGITAL_TEXT_MODES = {"pocsag", "aprs", "eas", "cw"}
+DIGITAL_VOICE_MODES = {"dmr", "p25", "nxdn", "ysf", "dstar", "digital"}
 
 # 38 Standard EIA CTCSS / PL Tones (Hz)
 CTCSS_TONES = np.array(
@@ -242,6 +248,202 @@ def decode_detected_cw_or_dtmf(audio_16k: np.ndarray, cw_metrics: Dict[str, Any]
         return " | ".join(results), f"multimon-ng ({'+'.join(decoders_used)})"
     return f"[Tone/CW Filtered — {peak_hz:.0f} Hz (no Morse/DTMF decoded)]", "tone-detector"
 
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def parse_dsd_metadata(log_text: str, mode: str) -> Tuple[str, bool, str, bool]:
+    """Parse dsd-fme console logs for protocol, TG/SRC/CC/NAC/RAN/Callsign, encryption, and sync."""
+    clean = _ANSI_RE.sub("", log_text or "")
+    lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
+    # Ignore startup banner / input-output setup lines when checking for RF sync
+    body_lines = [
+        ln for ln in lines
+        if not any(
+            ln.startswith(pfx)
+            for pfx in (
+                "Build Version:",
+                "MBElib Version:",
+                "Decoding ",
+                "Writing + Appending",
+                "Audio In",
+                "Audio Out",
+                "Output ",
+                "█",
+                "╚",
+            )
+        )
+        and "██" not in ln
+    ]
+    body = "\n".join(body_lines)
+    had_sync = len(body_lines) > 0
+
+    proto = mode.upper()
+    if mode.lower() == "digital":
+        if re.search(r"\bDMR\b|\bSLOT\s*[12]\b|BS DATA|MS VOICE", body, re.I):
+            proto = "DMR"
+        elif re.search(r"\bP25\b|\bNAC\s*\[|LDU[12]|HDU\b", body, re.I):
+            proto = "P25"
+        elif re.search(r"\bNXDN\b|\bRAN\s+\d+", body, re.I):
+            proto = "NXDN"
+        elif re.search(r"\bYSF\b|Fusion|DG-ID", body, re.I):
+            proto = "YSF"
+        elif re.search(r"\bD-?STAR\b", body, re.I):
+            proto = "D-STAR"
+
+    parts: List[str] = [proto]
+
+    # Color Code / NAC / RAN
+    m_nac = re.search(r"\bNAC\s*[\[:=]\s*([0-9A-Fa-f]{2,4})", body)
+    m_cc = re.search(r"\b(?:CC|Color\s*Code)\s*[:=]\s*(\d+)", body, re.I)
+    m_ran = re.search(r"\bRAN\s*[:=]?\s*(\d+)", body)
+    if m_nac:
+        parts.append(f"NAC:{m_nac.group(1).upper()}")
+    elif m_cc:
+        parts.append(f"CC:{m_cc.group(1)}")
+    elif m_ran:
+        parts.append(f"RAN:{m_ran.group(1)}")
+
+    # TDMA Slot (DMR)
+    slots = sorted(set(re.findall(r"\bSlot\s*([12])\b", body, re.I)))
+    if slots:
+        parts.append(f"S{'/'.join(slots)}")
+
+    # Talkgroup (prefer non-zero)
+    tgs = re.findall(r"\b(?:TGT|Dst/TG|TG)\s*[:=]\s*(\d+)", body)
+    tg_val = next((t for t in tgs if t != "0"), tgs[0] if tgs else None)
+    if tg_val:
+        parts.append(f"TG:{tg_val}")
+
+    # Source radio ID (prefer non-zero)
+    srcs = re.findall(r"\b(?:SRC|Src)\s*[:=]\s*(\d+)", body)
+    src_val = next((s for s in srcs if s != "0"), srcs[0] if srcs else None)
+    if src_val:
+        parts.append(f"SRC:{src_val}")
+
+    # Callsigns (D-STAR / YSF)
+    m_my = re.search(r"\bMY:\s*([A-Z0-9/_-]{3,12})", body)
+    if m_my:
+        parts.append(f"MY:{m_my.group(1)}")
+
+    # Encryption indicators (note: P25 ALG 80 / 00 is clear/unencrypted)
+    is_encrypted = bool(
+        re.search(
+            r"\bEncrypted\b|\bENC\s+(?:PDU|Header|Voice|LO)\b|\bALG(?:\s+ID)?:\s*(?!00\b|80\b)[0-9A-Fa-f]{2}\b|\b(?:Basic|Enhanced)\s+Privacy\b|\bScrambler\b",
+            body,
+            re.I,
+        )
+    )
+
+    meta_summary = " ".join(parts) if len(parts) > 1 else ""
+    return meta_summary, is_encrypted, proto, had_sync
+
+
+def run_dsd_fme(
+    mode: str, raw_48k: Optional[np.ndarray], bandwidth_hz: int = 12500
+) -> Tuple[Optional[np.ndarray], str, bool, str, bool]:
+    """
+    Decode digital voice (DMR, P25, NXDN, YSF, D-STAR, or Auto) from 48 kHz DC-coupled
+    FM discriminator audio via dsd-fme.
+    Returns (voice_16k_or_none, meta_summary, is_encrypted, detected_proto, had_sync).
+    """
+    mode_l = (mode or "digital").lower()
+    if not DSD_FME_BIN:
+        return None, "", False, mode_l.upper(), False
+    if raw_48k is None or raw_48k.size < int(DSD_RATE * 0.2):
+        return None, "", False, mode_l.upper(), False
+
+    flag_attempts: List[List[str]]
+    if mode_l == "dmr":
+        flag_attempts = [["-fs"]]
+    elif mode_l == "p25":
+        flag_attempts = [["-f1"]]
+    elif mode_l == "nxdn":
+        # NXDN48 (6.25 kHz) and NXDN96 (12.5 kHz) cannot be auto-detected; try bandwidth match first
+        flag_attempts = [["-fi"], ["-fn"]] if int(bandwidth_hz) <= 9000 else [["-fn"], ["-fi"]]
+    elif mode_l == "ysf":
+        flag_attempts = [["-fy"]]
+    elif mode_l == "dstar":
+        flag_attempts = [["-fd"]]
+    else:
+        flag_attempts = [["-fa"]]
+
+    # Normalize 48 kHz discriminator cleanly with headroom (dsd-fme expects ~25-60% FS, unclipped)
+    p995 = float(np.percentile(np.abs(raw_48k), 99.5) + 1e-6)
+    scaled = np.clip(raw_48k / max(p995, 0.30) * 0.55, -0.98, 0.98).astype(np.float32)
+
+    best_meta = ""
+    best_enc = False
+    best_proto = mode_l.upper()
+    best_sync = False
+
+    with tempfile.TemporaryDirectory(prefix="civicmesh_dsd_") as tmpdir:
+        in_wav = os.path.join(tmpdir, "disc_48k.wav")
+        out_wav = os.path.join(tmpdir, "voice_out.wav")
+        sf.write(in_wav, scaled, DSD_RATE, subtype="PCM_16")
+
+        for flags in flag_attempts:
+            if os.path.exists(out_wav):
+                os.remove(out_wav)
+            cmd = [DSD_FME_BIN, *flags, "-i", in_wav, "-s", str(DSD_RATE), "-o", "null", "-w", out_wav]
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    timeout=30,
+                    check=False,
+                )
+                combined_log = (
+                    proc.stdout.decode("utf-8", "replace")
+                    + "\n"
+                    + proc.stderr.decode("utf-8", "replace")
+                )
+            except Exception as exc:
+                log.warning("dsd-fme (%s %s) error: %s", mode_l, flags, exc)
+                continue
+
+            meta_summary, is_enc, proto, had_sync = parse_dsd_metadata(combined_log, mode_l)
+            if had_sync or meta_summary or is_enc:
+                best_meta, best_enc, best_proto, best_sync = meta_summary, is_enc, proto, had_sync
+
+            if os.path.exists(out_wav) and os.path.getsize(out_wav) > 44:
+                try:
+                    v_data, v_sr = sf.read(out_wav, dtype="float32")
+                    if v_data.ndim == 2:
+                        # TDMA stereo: sum active slots cleanly without 6 dB attenuation
+                        ch0, ch1 = v_data[:, 0], v_data[:, 1]
+                        r0 = float(np.sqrt(np.mean(ch0 * ch0) + 1e-12))
+                        r1 = float(np.sqrt(np.mean(ch1 * ch1) + 1e-12))
+                        if r0 > 0.003 and r1 > 0.003:
+                            mono = np.clip(0.65 * (ch0 + ch1), -1.0, 1.0)
+                        elif r1 > r0:
+                            mono = ch1
+                        else:
+                            mono = ch0
+                    else:
+                        mono = v_data
+
+                    dur_sec = mono.size / float(v_sr) if v_sr > 0 else 0.0
+                    rms = float(np.sqrt(np.mean(mono * mono) + 1e-12)) if mono.size > 0 else 0.0
+                    if dur_sec >= 0.25 and rms >= 0.004:
+                        if v_sr == AUDIO_RATE:
+                            voice_16k = mono.astype(np.float32, copy=False)
+                        elif v_sr == 8000:
+                            voice_16k = sp_signal.resample_poly(mono, 2, 1).astype(np.float32)
+                        else:
+                            voice_16k = resample_linear_1d(mono, float(v_sr), float(AUDIO_RATE))
+                        pk = float(np.max(np.abs(voice_16k)) + 1e-9)
+                        if pk > 0.01:
+                            voice_16k = np.clip(voice_16k * min(6.0, 0.84 / pk), -0.98, 0.98).astype(np.float32)
+                        return voice_16k, meta_summary, is_enc, proto, True
+                except Exception as exc:
+                    log.warning("Failed reading dsd-fme synthesized WAV: %s", exc)
+
+            if had_sync or is_enc:
+                break
+
+    return None, best_meta, best_enc, best_proto, best_sync
+
 os.makedirs(QUEUE_DIR, exist_ok=True)
 os.makedirs(RECORDINGS_DIR, exist_ok=True)
 os.makedirs(LOG_DIR, exist_ok=True)
@@ -390,6 +592,8 @@ class ChannelPipeline:
             max_dev = 5000.0
         elif self.modulation == "pocsag":
             max_dev = 4500.0
+        elif self.modulation in DIGITAL_VOICE_MODES:
+            max_dev = 3000.0
         else:
             max_dev = 2500.0 if self.bandwidth_hz <= 15000 else 5000.0
         self.fm_gain = float(self.fs_ch / (2.0 * np.pi * max_dev))
@@ -424,6 +628,12 @@ class ChannelPipeline:
         )
         self.pocsag_zi = np.zeros((self.pocsag_sos.shape[0], 2), dtype=np.float64)
 
+        # Digital voice DC-coupled FM discriminator lowpass (<=5500 Hz, NO highpass, NO de-emphasis)
+        self.dv_lp_sos = sp_signal.butter(
+            4, min(5500.0, nyq * 0.9), btype="lowpass", fs=self.fs_ch, output="sos"
+        )
+        self.dv_lp_zi = np.zeros((self.dv_lp_sos.shape[0], 2), dtype=np.float64)
+
         # 300-3400 Hz voice bandpass SOS filter
         hi_cut = min(3400.0, nyq * 0.9)
         lo_cut = min(300.0, hi_cut * 0.5)
@@ -432,10 +642,11 @@ class ChannelPipeline:
         )
         self.bp_zi = np.zeros((self.bp_sos.shape[0], 2), dtype=np.float64)
 
-        # CTCSS & digital data clip buffers
+        # CTCSS & digital data/voice clip buffers
         self.detected_ctcss_hz: Optional[float] = None
         self.tx_ctcss_votes: List[float] = []
         self.digital_chunks_22k: List[np.ndarray] = []
+        self.digital_voice_chunks_48k: List[np.ndarray] = []
 
         # Rolling 25th-percentile noise floor estimator (~25-30s history)
         self.noise_history: deque = deque(maxlen=400)
@@ -549,12 +760,14 @@ class ChannelPipeline:
         self.cw_zi_re[:] = 0.0
         self.cw_zi_im[:] = 0.0
         self.pocsag_zi[:] = 0.0
+        self.dv_lp_zi[:] = 0.0
         self.am_dc = 0.0
         self.ssb_phase = 0.0
         self.cw_bfo_phase = 0.0
         self.agc_env = 0.05
         self.tx_ctcss_votes = []
         self.digital_chunks_22k = []
+        self.digital_voice_chunks_48k = []
 
     def _apply_agc(self, audio: np.ndarray) -> np.ndarray:
         rms = float(np.sqrt(np.mean(audio * audio) + 1e-12))
@@ -623,6 +836,10 @@ class ChannelPipeline:
             elif mod in ("aprs", "eas") and self.squelch_open:
                 # AFSK/EAS decodes best without 75 us de-emphasis rolloff
                 self.digital_chunks_22k.append(resample_linear_1d(raw_fm, self.fs_ch, MULTIMON_RATE))
+            elif mod in DIGITAL_VOICE_MODES and self.squelch_open:
+                # DC-coupled, un-deemphasized 48 kHz FM discriminator for dsd-fme (4-level C4FM/GFSK)
+                dv_raw, self.dv_lp_zi = sp_signal.sosfilt(self.dv_lp_sos, raw_fm, zi=self.dv_lp_zi)
+                self.digital_voice_chunks_48k.append(resample_linear_1d(dv_raw, self.fs_ch, DSD_RATE))
 
             # 75 us de-emphasis + 300-3400 Hz bandpass for audible MP3 & Whisper
             raw, self.deemph_zi = sp_signal.lfilter(
@@ -740,6 +957,13 @@ class ChannelPipeline:
         )
         self.digital_chunks_22k = []
 
+        raw_48k = (
+            np.concatenate(self.digital_voice_chunks_48k)
+            if self.digital_voice_chunks_48k
+            else np.empty(0, dtype=np.float32)
+        )
+        self.digital_voice_chunks_48k = []
+
         ctcss_votes = list(self.tx_ctcss_votes)
         self.tx_ctcss_votes = []
         self.detected_ctcss_hz = None
@@ -765,6 +989,10 @@ class ChannelPipeline:
         trim_samples = int(round(AUDIO_RATE * excess_hang_ms / 1000.0))
         if trim_samples > 0 and full_audio.size > trim_samples + int(AUDIO_RATE * 0.25):
             full_audio = full_audio[:-trim_samples]
+        if raw_48k.size > 0 and excess_hang_ms > 0.0:
+            trim_48k = int(round(DSD_RATE * excess_hang_ms / 1000.0))
+            if trim_48k > 0 and raw_48k.size > trim_48k + int(DSD_RATE * 0.25):
+                raw_48k = raw_48k[:-trim_48k]
 
         duration_sec = full_audio.size / AUDIO_RATE
         if duration_sec < self.min_tx_sec:
@@ -778,7 +1006,7 @@ class ChannelPipeline:
 
         is_cw = False
         cw_metrics: Dict[str, float] = {}
-        if self.cw_filter and self.modulation not in DIGITAL_TEXT_MODES:
+        if self.cw_filter and self.modulation not in DIGITAL_TEXT_MODES and self.modulation not in DIGITAL_VOICE_MODES:
             is_cw, cw_metrics = detect_cw_burst(full_audio, AUDIO_RATE)
 
         started_dt = self.tx_started_utc or datetime.now(timezone.utc)
@@ -787,12 +1015,14 @@ class ChannelPipeline:
             "label": self.label,
             "freq_hz": self.freq_hz,
             "modulation": self.modulation,
+            "bandwidth_hz": self.bandwidth_hz,
             "started_dt": started_dt,
             "duration_sec": duration_sec,
             "peak_snr_db": self.tx_peak_snr_db,
             "noise_floor_db": self.tx_noise_floor_db,
             "audio_16k": full_audio,
             "raw_22k": raw_22k,
+            "raw_48k": raw_48k,
             "detected_ctcss_hz": detected_ctcss,
             "is_cw": is_cw,
             "cw_metrics": cw_metrics,
@@ -1037,16 +1267,39 @@ class AudioClipWriter(threading.Thread):
         peak_snr_db = float(clip["peak_snr_db"])
         mod = (clip.get("modulation") or "nfm").lower()
         is_digital_mode = mod in DIGITAL_TEXT_MODES
-        low_snr_skip = (not clip["is_cw"]) and (not is_digital_mode) and (peak_snr_db < min_whisper_snr_db)
-        should_queue_stt = (not clip["is_cw"]) and (not is_digital_mode) and (not low_snr_skip)
+        is_digital_voice = mod in DIGITAL_VOICE_MODES
+
+        audio_16k: np.ndarray = clip["audio_16k"]
+        clip_duration_sec: float = float(clip["duration_sec"])
 
         digital_text = ""
         digital_model = ""
+        dv_meta = ""
+        dv_proto = mod.upper()
+        dv_encrypted = False
+        dv_sync = False
+        dv_voice_decoded = False
+
         if is_digital_mode:
             raw_22k = clip.get("raw_22k")
             if raw_22k is None or raw_22k.size < 500:
-                raw_22k = resample_linear_1d(clip["audio_16k"], AUDIO_RATE, MULTIMON_RATE)
+                raw_22k = resample_linear_1d(audio_16k, AUDIO_RATE, MULTIMON_RATE)
             digital_text, digital_model = run_multimon_ng(mod, raw_22k)
+        elif is_digital_voice:
+            dv_voice, dv_meta, dv_encrypted, dv_proto, dv_sync = run_dsd_fme(
+                mod, clip.get("raw_48k"), int(clip.get("bandwidth_hz") or 12500)
+            )
+            if dv_voice is not None and dv_voice.size >= int(AUDIO_RATE * 0.25):
+                audio_16k = dv_voice
+                clip_duration_sec = float(dv_voice.size / AUDIO_RATE)
+                dv_voice_decoded = True
+
+        if is_digital_voice:
+            low_snr_skip = dv_voice_decoded and (peak_snr_db < min_whisper_snr_db)
+            should_queue_stt = dv_voice_decoded and (not low_snr_skip)
+        else:
+            low_snr_skip = (not clip["is_cw"]) and (not is_digital_mode) and (peak_snr_db < min_whisper_snr_db)
+            should_queue_stt = (not clip["is_cw"]) and (not is_digital_mode) and (not low_snr_skip)
 
         started_dt: datetime = clip["started_dt"]
         local_dt = started_dt.astimezone()
@@ -1058,7 +1311,6 @@ class AudioClipWriter(threading.Thread):
         wav_tmp_path = os.path.join(QUEUE_DIR, f".{base_name}.tmp.wav")
         wav_queue_path = os.path.join(QUEUE_DIR, f"{base_name}.wav")
 
-        audio_16k: np.ndarray = clip["audio_16k"]
         sf.write(wav_tmp_path, audio_16k, AUDIO_RATE, subtype="PCM_16")
 
         # Encode MP3 via ffmpeg (fallback to keeping WAV if ffmpeg unavailable)
@@ -1108,6 +1360,32 @@ class AudioClipWriter(threading.Thread):
             status = "done"
             init_transcript = digital_text if digital_text else f"[No valid {mod.upper()} frames decoded]"
             model_used = digital_model
+        elif is_digital_voice:
+            if not DSD_FME_BIN:
+                status = "done"
+                init_transcript = f"[dsd-fme not installed on host for {mod.upper()}]"
+                model_used = "dsd-fme"
+            elif dv_voice_decoded:
+                if low_snr_skip:
+                    status = "skipped_low_snr"
+                    init_transcript = f"[Skipped: SNR {peak_snr_db:.1f} dB]"
+                    model_used = f"dsd-fme ({mod})"
+                else:
+                    status = "queued"
+                    init_transcript = ""
+                    model_used = f"dsd-fme ({mod})"
+            elif dv_encrypted:
+                status = "done"
+                init_transcript = f"[Encrypted {dv_proto} Voice{(' — ' + dv_meta) if dv_meta else ''}]"
+                model_used = f"dsd-fme ({mod})"
+            elif dv_sync:
+                status = "done"
+                init_transcript = f"[{dv_proto} sync/data — no voice frames{(' (' + dv_meta + ')') if dv_meta else ''}]"
+                model_used = f"dsd-fme ({mod})"
+            else:
+                status = "done"
+                init_transcript = f"[No {mod.upper()} digital voice frames decoded]"
+                model_used = f"dsd-fme ({mod})"
         elif clip["is_cw"]:
             status = "filtered_cw"
             init_transcript, model_used = decode_detected_cw_or_dtmf(
@@ -1123,14 +1401,20 @@ class AudioClipWriter(threading.Thread):
             model_used = ""
 
         pl_hz = clip.get("detected_ctcss_hz")
-        clip_label = f"{clip['label']} [PL {pl_hz:.1f}]" if pl_hz else clip["label"]
+        if is_digital_voice and (dv_meta or dv_voice_decoded or dv_sync):
+            dv_tag = dv_meta if dv_meta else dv_proto
+            clip_label = f"{clip['label']} [{dv_tag}]"
+        elif pl_hz:
+            clip_label = f"{clip['label']} [PL {pl_hz:.1f}]"
+        else:
+            clip_label = clip["label"]
 
         tx_id = self.db.insert_transcription(
             channel_id=clip["channel_id"],
             label=clip_label,
             freq_hz=freq_hz,
             started_at=started_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
-            duration_sec=clip["duration_sec"],
+            duration_sec=clip_duration_sec,
             peak_snr_db=peak_snr_db,
             noise_floor_db=clip["noise_floor_db"],
             filename=final_filename,
@@ -1155,12 +1439,13 @@ class AudioClipWriter(threading.Thread):
                 )
 
         log.info(
-            "Saved %s (%.2fs, SNR %.1f dB, status=%s%s)",
+            "Saved %s (%.2fs, SNR %.1f dB, status=%s%s%s)",
             final_filename,
-            clip["duration_sec"],
+            clip_duration_sec,
             peak_snr_db,
             status,
             f", cw={clip['cw_metrics']}" if clip["is_cw"] else "",
+            f", dv={dv_meta or dv_proto}" if is_digital_voice else "",
         )
 
         if self.event_callback:
@@ -1173,7 +1458,7 @@ class AudioClipWriter(threading.Thread):
                         "label": clip_label,
                         "freq_hz": freq_hz,
                         "started_at": started_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
-                        "duration_sec": round(clip["duration_sec"], 2),
+                        "duration_sec": round(clip_duration_sec, 2),
                         "peak_snr_db": round(peak_snr_db, 2),
                         "noise_floor_db": round(clip["noise_floor_db"], 2),
                         "filename": final_filename,

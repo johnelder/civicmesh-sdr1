@@ -1752,7 +1752,11 @@ document.getElementById('ch-sq-close').addEventListener('input', (e) => {
 document.getElementById('ch-mod').addEventListener('change', (e) => {
   // Auto-suggest appropriate default bandwidth when adding a new channel
   if (document.getElementById('ch-id').value) return;
-  const defaults = { nfm: 12500, fm: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000, pocsag: 12500, aprs: 12500, eas: 25000 };
+  const defaults = {
+    nfm: 12500, fm: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000,
+    pocsag: 12500, aprs: 12500, eas: 25000,
+    dmr: 12500, p25: 12500, nxdn: 12500, ysf: 12500, dstar: 12500, digital: 12500,
+  };
   const bw = defaults[e.target.value];
   if (bw) document.getElementById('ch-bw').value = String(bw);
 });

@@ -11,7 +11,7 @@ It combines a real-time **Python DSP & Embedded Whisper STT engine** with a **No
 | Layer | Process (`PM2`) | Responsibility |
 | --- | --- | --- |
 | **Control Plane & Web UI** | `civicmesh-web` (`node server/index.js`) | Express REST API, SQLite WAL database (`data/civicmesh.db`), WebSocket telemetry/command hub (`/ws`), static Web UI, and MP3 recording server |
-| **Multi-Tuner DSP Engine** | `civicmesh-dsp` (`engine/dsp_worker.py`) | SoapySDR device management, passband window planning, vectorized FFT channelization, NFM/AM demodulation, adaptive squelch, signal discovery sweeps, scheduled recordings, and async `ffmpeg` MP3 encoding |
+| **Multi-Tuner DSP Engine** | `civicmesh-dsp` (`engine/dsp_worker.py`) | SoapySDR device management, passband window planning, vectorized FFT channelization, analog/SSB/CW/digital-data (`multimon-ng`)/digital-voice (`dsd-fme`) demodulation, CTCSS tone squelch, adaptive squelch, signal discovery sweeps, scheduled recordings, and async `ffmpeg` MP3 encoding |
 | **Embedded Whisper STT** | `civicmesh-stt` (`engine/stt_worker.py`) | Isolated low-priority (`nice +10`) `faster-whisper` transcription worker with Silero VAD, system + per-channel prompt conditioning, and automatic queue cleanup |
 
 ### Directory Layout
@@ -62,9 +62,12 @@ It combines a real-time **Python DSP & Embedded Whisper STT engine** with a **No
 - **High-Efficiency Vectorized FFT Channelizer**:
   - Decoupled USB IQ reader threads prevent `readStream` stalls during FFT computation.
   - `scipy.fft` `complex64` 25%-overlap (75%-hop) channelizer (`K_out=32`, 9-tap zero-phase Kaiser FIR kernel) with exact conjugate frame phase continuity (`< 0.5 Hz` carrier error, zero frame-rate squeal).
-  - Supports **NFM** (`atan2` quadrature discriminator + 75 µs de-emphasis + 300–3400 Hz voice bandpass) and **AM** (envelope + DC blocker + voice bandpass).
+  - **Supported Modes & Decoders**:
+    - **Analog Voice**: **NFM** (12.5 kHz, 75 µs de-emphasis + 300–3400 Hz bandpass), **FM** (25 kHz NOAA/Marine), **AM** (Airband envelope + DC blocker), **USB / LSB** (6th-order Weaver SSB, >36–40 dB opposite-sideband rejection), plus 38-tone EIA **CTCSS / PL** detection & optional tone squelch.
+    - **Digital Voice (`dsd-fme` + `mbelib`)**: **DMR** (TDMA Slot 1/2), **P25 Phase 1**, **NXDN / IDAS** (auto-selects 4800/9600 bps), **YSF (Yaesu System Fusion)**, **D-STAR**, and **Digital Auto-Detect**. Captures raw 48 kHz DC-coupled FM discriminator output, decodes clear voice into playable MP3s, extracts Talkgroup / Source ID / Color Code / NAC / RAN / Callsign metadata, flags encrypted transmissions without wasting Whisper CPU, and automatically pipes decoded clear speech to `faster-whisper`.
+    - **Digital Data & Tone Decoders (`multimon-ng`)**: **POCSAG / FLEX** pagers, **APRS / AX.25** packet, **EAS / SAME** weather alerts, and **CW** (700 Hz BFO Morse decoder).
 - **Zero-Clip 500 ms Pre-Trigger Buffer**: Continuously buffers decimated baseband IQ per channel in RAM and demodulates the pre-trigger window seamlessly when squelch opens—capturing the very first syllable with minimal idle CPU overhead.
-- **CW / Morse ID Rejection**: Per-frame spectral tonality, flatness, and frequency-lock detector filters out pure Morse ID bursts (e.g., repeater callsign IDs) so they don't trigger Whisper hallucinations.
+- **CW / Tone Detection & Auto-Decode**: Per-frame spectral tonality, flatness, and frequency-lock detector intercepts pure Morse/tone bursts before Whisper and attempts narrowband `multimon-ng` **MORSE_CW** and **DTMF** decoding instead of discarding them blindly.
 
 ### 2. Adaptive 2-Level Squelch & 60-Second Calibration
 - **Always-On Rolling Noise-Floor Tracking**: Tracks a rolling 25th-percentile noise floor (`noise_floor_db`) per channel so squelch triggers on live **SNR above local noise** rather than static RSSI.
@@ -119,6 +122,7 @@ It combines a real-time **Python DSP & Embedded Whisper STT engine** with a **No
   - Node.js 18+ and `npm`
   - `ffmpeg` (for MP3 encoding and audio decoding)
   - `pm2` (for production process supervision; installed automatically by `install.sh`)
+  - Optional digital decoders (auto-detected in `/usr/local/bin` or `PATH`): `multimon-ng` (POCSAG/FLEX, APRS, EAS, CW/DTMF) and `mbelib` + `dsd-fme` (DMR, P25, NXDN, YSF, D-STAR)
 - **Hardware**: One or more supported SDR dongles (e.g., SDRplay RSPduo, RTL-SDR Blog V3/V4). If using an SDRplay device, ensure `sdrplay.service` is installed and running.
 
 ---
