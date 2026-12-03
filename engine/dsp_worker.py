@@ -75,6 +75,14 @@ DSD_FME_BIN = shutil.which("dsd-fme") or (
 )
 DIGITAL_TEXT_MODES = {"pocsag", "aprs", "eas", "cw"}
 DIGITAL_VOICE_MODES = {"dmr", "p25", "nxdn", "ysf", "dstar", "digital"}
+ANALOG_VOICE_MODES = {"nfm", "fm", "am", "usb", "lsb"}
+ANALOG_VOICE_FFMPEG_AF = (
+    "highpass=f=280,"
+    "lowpass=f=3200,"
+    "afftdn=nf=-25:tn=1,"
+    "compand=attacks=0.01:decays=0.15:points=-80/-80|-38/-52|-28/-28|0/0:gain=0,"
+    "afade=t=in:ss=0:d=0.06"
+)
 
 # 38 Standard EIA CTCSS / PL Tones (Hz)
 CTCSS_TONES = np.array(
@@ -464,6 +472,97 @@ def sanitize_label(label: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", (label or "CH").strip())
     cleaned = re.sub(r"_+", "_", cleaned).strip("_")
     return cleaned or "CH"
+
+
+_VOICE_CLEAN_SOS = sp_signal.butter(4, [300.0, 3000.0], btype="bandpass", fs=AUDIO_RATE, output="sos")
+
+
+def attenuate_static_bursts(audio_16k: np.ndarray, sample_rate: int = AUDIO_RATE) -> np.ndarray:
+    """
+    Attenuate and trim leading/trailing FM unsquelched static bursts in memory before
+    writing WAV (for Whisper) and MP3:
+    1. Analyze 20 ms chunks on pre-lowpass audio: compare high-band hiss (2.5-4.5 kHz)
+       to voice-band energy (300-2500 Hz) + spectral flatness.
+    2. Trim pure leading pre-carrier static (up to 420 ms) and trailing squelch-crash
+       static (up to 400 ms) while preserving 40-60 ms natural voice margins.
+    3. Apply a smooth -16 dB (0.15x) spectral gate on remaining flat-noise frames.
+    4. Apply 4th-order Butterworth 300-3000 Hz bandpass + 50 ms cosine fade-in/out.
+    """
+    if audio_16k.size < int(sample_rate * 0.25):
+        return audio_16k.astype(np.float32, copy=False)
+
+    x = audio_16k.astype(np.float64, copy=False)
+    frame_len = max(160, int(round(sample_rate * 0.02)))  # 20 ms (320 samples @ 16 kHz)
+    n_frames = x.size // frame_len
+    if n_frames < 4:
+        return audio_16k.astype(np.float32, copy=False)
+
+    win = np.hanning(frame_len)
+    freqs = np.fft.rfftfreq(frame_len, d=1.0 / sample_rate)
+    voice_mask = (freqs >= 300.0) & (freqs <= 2500.0)
+    hiss_mask = (freqs >= 2500.0) & (freqs <= 4500.0)
+    flat_mask = (freqs >= 300.0) & (freqs <= 3400.0)
+
+    is_static = np.zeros(n_frames, dtype=bool)
+    for i in range(n_frames):
+        seg = x[i * frame_len : (i + 1) * frame_len]
+        rms = float(np.sqrt(np.mean(seg * seg) + 1e-12))
+        if rms < 0.008:
+            is_static[i] = True
+            continue
+        spec = np.abs(np.fft.rfft(seg * win)) ** 2
+        e_voice = float(np.sum(spec[voice_mask])) + 1e-15
+        e_hiss = float(np.sum(spec[hiss_mask]))
+        hiss_ratio = e_hiss / e_voice
+
+        band_psd = spec[flat_mask] + 1e-15
+        flatness = float(np.exp(np.mean(np.log(band_psd))) / (np.mean(band_psd) + 1e-15))
+        if flatness >= 0.34 or hiss_ratio >= 0.48:
+            is_static[i] = True
+
+    # Smooth frame gain envelope: 0.15 (-16.5 dB) on static, 1.0 on voice/tonal
+    raw_gain = np.where(is_static, 0.15, 1.0).astype(np.float64)
+    # Expand voice hold slightly (1 frame lookahead + 2 frames release) so consonants never clip
+    smooth_gain = raw_gain.copy()
+    for i in range(n_frames):
+        if raw_gain[i] > 0.5:
+            lo_i = max(0, i - 1)
+            hi_i = min(n_frames, i + 3)
+            smooth_gain[lo_i:hi_i] = 1.0
+
+    # Sample-level linearly interpolated gain curve
+    frame_centers = (np.arange(n_frames, dtype=np.float64) + 0.5) * frame_len
+    sample_idx = np.arange(x.size, dtype=np.float64)
+    gain_curve = np.interp(sample_idx, frame_centers, smooth_gain)
+
+    # 4th-order Butterworth 300-3000 Hz bandpass + soft spectral gate
+    bp_sos = _VOICE_CLEAN_SOS if sample_rate == AUDIO_RATE else sp_signal.butter(
+        4, [300.0, min(3000.0, sample_rate * 0.45)], btype="bandpass", fs=sample_rate, output="sos"
+    )
+    cleaned = sp_signal.sosfilt(bp_sos, x) * gain_curve
+
+    # Trim pure leading/trailing static bursts if genuine voice frames exist
+    non_static_idx = np.flatnonzero(~is_static)
+    if non_static_idx.size >= 3:
+        first_v = int(non_static_idx[0])
+        last_v = int(non_static_idx[-1])
+        # Keep 2 frames (40 ms) lead-in, cap trim at 21 frames (420 ms)
+        lead_trim_frames = min(21, max(0, first_v - 2))
+        # Keep 3 frames (60 ms) tail, cap trim at 20 frames (400 ms)
+        tail_trim_frames = min(20, max(0, (n_frames - 1 - last_v) - 3))
+        start_s = lead_trim_frames * frame_len
+        end_s = cleaned.size - tail_trim_frames * frame_len
+        if (end_s - start_s) >= int(sample_rate * 0.35):
+            cleaned = cleaned[start_s:end_s]
+
+    # Smooth 50 ms cosine fade-in & fade-out to eliminate edge clicks/pops
+    fade_n = min(int(sample_rate * 0.05), cleaned.size // 4)
+    if fade_n > 8:
+        ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, np.pi, fade_n)))
+        cleaned[:fade_n] *= ramp
+        cleaned[-fade_n:] *= ramp[::-1]
+
+    return np.clip(cleaned, -0.98, 0.98).astype(np.float32)
 
 
 def detect_cw_burst(audio_16k: np.ndarray, sample_rate: int = AUDIO_RATE) -> Tuple[bool, Dict[str, float]]:
@@ -1303,6 +1402,12 @@ class AudioClipWriter(threading.Thread):
             low_snr_skip = (not clip["is_cw"]) and (not is_digital_mode) and (peak_snr_db < min_whisper_snr_db)
             should_queue_stt = (not clip["is_cw"]) and (not is_digital_mode) and (not low_snr_skip)
 
+        # Apply fast in-memory spectral static gate & leading/trailing burst trim on analog voice clips
+        is_analog_voice = (mod in ANALOG_VOICE_MODES) and (not clip["is_cw"])
+        if is_analog_voice and audio_16k.size >= int(AUDIO_RATE * 0.25):
+            audio_16k = attenuate_static_bursts(audio_16k, AUDIO_RATE)
+            clip_duration_sec = float(audio_16k.size / AUDIO_RATE)
+
         started_dt: datetime = clip["started_dt"]
         local_dt = started_dt.astimezone()
         safe_label = sanitize_label(clip["label"])
@@ -1315,25 +1420,30 @@ class AudioClipWriter(threading.Thread):
 
         sf.write(wav_tmp_path, audio_16k, AUDIO_RATE, subtype="PCM_16")
 
-        # Encode MP3 via ffmpeg (fallback to keeping WAV if ffmpeg unavailable)
+        # Encode MP3 via ffmpeg (with analog voice denoise/compand filter chain)
         final_filename = mp3_name
         try:
+            ff_cmd = [
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                wav_tmp_path,
+            ]
+            if is_analog_voice:
+                ff_cmd.extend(["-af", ANALOG_VOICE_FFMPEG_AF])
+            ff_cmd.extend([
+                "-ac",
+                "1",
+                "-ar",
+                str(AUDIO_RATE),
+                "-b:a",
+                bitrate,
+                mp3_path,
+            ])
             proc = subprocess.run(
-                [
-                    "ffmpeg",
-                    "-y",
-                    "-loglevel",
-                    "error",
-                    "-i",
-                    wav_tmp_path,
-                    "-ac",
-                    "1",
-                    "-ar",
-                    str(AUDIO_RATE),
-                    "-b:a",
-                    bitrate,
-                    mp3_path,
-                ],
+                ff_cmd,
                 capture_output=True,
                 timeout=30,
                 check=False,
@@ -2576,6 +2686,8 @@ class ScheduledRecorderThread(threading.Thread):
             ff_cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", raw_wav_path]
             if trim_tail_sec > 0 and effective_dur < duration_recorded:
                 ff_cmd.extend(["-t", f"{effective_dur:.2f}"])
+            if (self.channel_cfg.get("modulation") or "nfm").lower() in ANALOG_VOICE_MODES:
+                ff_cmd.extend(["-af", ANALOG_VOICE_FFMPEG_AF])
             ff_cmd.extend(["-ac", "1", "-ar", str(AUDIO_RATE), "-b:a", bitrate, mp3_path])
 
             proc = subprocess.run(ff_cmd, capture_output=True, timeout=120, check=False)
