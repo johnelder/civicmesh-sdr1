@@ -22,6 +22,7 @@ import gc
 import glob
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import math
 import os
 import queue
@@ -153,6 +154,26 @@ def detect_ctcss_tone(raw_fm: np.ndarray, fs: float) -> Optional[float]:
     if tone_ratio >= 0.38 and rms_tone >= 0.03:
         return float(CTCSS_TONES[pk_idx])
     return None
+
+
+def resample_poly_1d(sig: np.ndarray, src_fs: float, dst_fs: float) -> np.ndarray:
+    """Bandlimited polyphase resampler for continuous 4FSK/C4FM discriminator streams (zero chunk-edge glitches)."""
+    if sig.size == 0:
+        return np.empty(0, dtype=np.float32)
+    if abs(src_fs - dst_fs) < 1.0:
+        return sig.astype(np.float32, copy=False)
+    s_i = max(1, int(round(src_fs)))
+    d_i = max(1, int(round(dst_fs)))
+    g = math.gcd(s_i, d_i)
+    up, down = d_i // g, s_i // g
+    if up > 256 or down > 256:
+        ratio = dst_fs / src_fs
+        up = max(1, int(round(ratio * 128)))
+        down = 128
+        g2 = math.gcd(up, down)
+        up //= g2
+        down //= g2
+    return sp_signal.resample_poly(sig.astype(np.float64, copy=False), up, down).astype(np.float32)
 
 
 def resample_linear_1d(sig: np.ndarray, src_fs: float, dst_fs: float) -> np.ndarray:
@@ -291,8 +312,76 @@ _DSD_SYNC_TOKEN_RE = re.compile(
 )
 
 
-def parse_dsd_metadata(log_text: str, mode: str) -> Tuple[str, bool, str, bool]:
-    """Parse dsd-fme console logs for protocol, TG/SRC/CC/NAC/RAN/Callsign, encryption, and REAL RF sync."""
+def merge_site_info(prev: Optional[Dict[str, Any]], nxt: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Merge newly decoded dsd-fme site/control-channel fields into accumulated state for a frequency."""
+    if not nxt:
+        return prev
+    if not prev:
+        return dict(nxt)
+    out = dict(prev)
+    # Scalar fields: prefer non-empty new values, keeping previously discovered ones
+    for k in (
+        "protocol", "system_type", "cc", "nac", "ran", "wacn", "sys_id", "net_id",
+        "rfss", "site_id", "area", "category", "rest_lsn", "callsign",
+    ):
+        if nxt.get(k) not in (None, "", 0) or (k in ("cc", "ran", "rfss", "site_id", "rest_lsn", "area") and nxt.get(k) is not None):
+            out[k] = nxt[k]
+    out["is_control_channel"] = bool(prev.get("is_control_channel") or nxt.get("is_control_channel"))
+    out["ras"] = bool(prev.get("ras") or nxt.get("ras"))
+    out["encrypted"] = bool(prev.get("encrypted") or nxt.get("encrypted"))
+
+    # Merge deduplicated list fields cleanly
+    for lk, cap in (("slots", 4), ("talkgroups", 10), ("sources", 10), ("frequencies", 12), ("neighbors", 10)):
+        merged: List[Any] = list(prev.get(lk) or [])
+        for item in (nxt.get(lk) or []):
+            if item not in merged:
+                merged.append(item)
+        out[lk] = merged[:cap]
+
+    out["summary"] = format_site_summary(out)
+    return out
+
+
+def format_site_summary(si: Dict[str, Any]) -> str:
+    """Build a compact 1-line control-channel / site summary string."""
+    parts: List[str] = []
+    sys_t = si.get("system_type") or si.get("protocol") or ""
+    if sys_t:
+        parts.append(str(sys_t))
+    if si.get("wacn"):
+        parts.append(f"WACN:{si['wacn']}")
+    if si.get("sys_id"):
+        parts.append(f"Sys:{si['sys_id']}")
+    if si.get("net_id") is not None:
+        parts.append(f"Net:{si['net_id']}")
+    if si.get("rfss") is not None:
+        parts.append(f"RFSS:{si['rfss']}")
+    if si.get("site_id") is not None:
+        parts.append(f"Site:{si['site_id']}")
+    if si.get("area") is not None:
+        parts.append(f"Area:{si['area']}")
+    if si.get("nac"):
+        parts.append(f"NAC:{si['nac']}")
+    elif si.get("cc") is not None:
+        parts.append(f"CC:{si['cc']}")
+    elif si.get("ran") is not None:
+        parts.append(f"RAN:{si['ran']}")
+    if si.get("rest_lsn") is not None:
+        parts.append(f"Rest:{si['rest_lsn']}")
+    if si.get("callsign"):
+        parts.append(f"ID:{si['callsign']}")
+    if si.get("ras"):
+        parts.append("RAS")
+    if si.get("talkgroups"):
+        parts.append(f"TG:{si['talkgroups'][0]}")
+    if si.get("encrypted"):
+        parts.append("ENC")
+    return " · ".join(parts)
+
+
+def parse_dsd_metadata(log_text: str, mode: str) -> Tuple[str, bool, str, bool, Optional[Dict[str, Any]]]:
+    """Parse dsd-fme console logs for protocol, TG/SRC/CC/NAC/RAN/Callsign, encryption, REAL RF sync,
+    and structured trunking control-channel site data (DMR TIII/Cap+/Con+/XPT, P25, NXDN, EDACS, YSF, D-STAR)."""
     clean = _ANSI_RE.sub("", log_text or "")
     lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
     # Ignore startup banner, audio setup, and EOF summary footer lines so silence NEVER triggers false sync!
@@ -332,15 +421,15 @@ def parse_dsd_metadata(log_text: str, mode: str) -> Tuple[str, bool, str, bool]:
     if had_sync:
         if re.search(r"\bdPMR\b", body, re.I):
             proto = "dPMR"
-        elif re.search(r"\bDMR\b|\bSLOT\s*[12]\b|BS\s+(?:DATA|VOICE)|MS\s+(?:DATA|VOICE)|\bCACH\b|\bCSBK\b", body, re.I):
+        elif re.search(r"\bDMR\b|\bSLOT\s*[12]\b|BS\s+(?:DATA|VOICE)|MS\s+(?:DATA|VOICE)|\bCACH\b|\bCSBK\b|\bSLCO\b|\bC_ALOHA|\bCap\+|\bCon\+|\bTIII\b", body, re.I):
             proto = "DMR"
         elif re.search(r"\bP25p2\b", body, re.I):
             proto = "P25p2"
-        elif re.search(r"\bP25p1\b|\bP25\b|\bNAC\s*[\[:=]|\bLDU[12]\b|\bHDU\b|\bTDU\b|\bTSDU\b", body, re.I):
+        elif re.search(r"\bP25p1\b|\bP25\b|\bNAC\s*[\[:=]|\bLDU[12]\b|\bHDU\b|\bTDU\b|\bTSDU\b|\bNET_STS\b", body, re.I):
             proto = "P25"
         elif re.search(r"\bNXDN96\b", body, re.I):
             proto = "NXDN96"
-        elif re.search(r"\bNXDN48\b|\bNXDN\b|\bRAN\s*[:=]?\s*\d+|\bSCCH\b|\bFACCH\b|\bVCALL\b", body, re.I):
+        elif re.search(r"\bNXDN48\b|\bNXDN\b|\bRAN\s*[:=]?\s*\d+|\bSCCH\b|\bFACCH\b|\bVCALL\b|\bIDAS\b", body, re.I):
             proto = "NXDN48" if re.search(r"NXDN48", body, re.I) else "NXDN"
         elif re.search(r"\bYSF\b|\bFusion\b|\bDG-ID\b|\bFICH\b", body, re.I):
             proto = "YSF"
@@ -350,8 +439,6 @@ def parse_dsd_metadata(log_text: str, mode: str) -> Tuple[str, bool, str, bool]:
             proto = "ProVoice"
         elif re.search(r"\bEDACS\b", body, re.I):
             proto = "EDACS"
-        elif re.search(r"\bdPMR\b", body, re.I):
-            proto = "dPMR"
         elif re.search(r"\bX2-TDMA\b", body, re.I):
             proto = "X2-TDMA"
         elif re.search(r"\bM17\b", body, re.I):
@@ -363,12 +450,15 @@ def parse_dsd_metadata(log_text: str, mode: str) -> Tuple[str, bool, str, bool]:
     m_nac = re.search(r"\bNAC\s*[\[:=]\s*([0-9A-Fa-f]{2,4})", body)
     m_cc = re.search(r"\b(?:CC|Color\s*Code)\s*[:=]\s*(\d+)", body, re.I)
     m_ran = re.search(r"\bRAN\s*[:=]?\s*(\d+)", body)
-    if m_nac:
-        parts.append(f"NAC:{m_nac.group(1).upper()}")
-    elif m_cc:
-        parts.append(f"CC:{m_cc.group(1)}")
-    elif m_ran:
-        parts.append(f"RAN:{m_ran.group(1)}")
+    nac_val = m_nac.group(1).upper() if m_nac else None
+    cc_val = int(m_cc.group(1)) if m_cc else None
+    ran_val = int(m_ran.group(1)) if m_ran else None
+    if nac_val:
+        parts.append(f"NAC:{nac_val}")
+    elif cc_val is not None:
+        parts.append(f"CC:{cc_val}")
+    elif ran_val is not None:
+        parts.append(f"RAN:{ran_val}")
 
     # TDMA Slot (DMR)
     slots = sorted(set(re.findall(r"\bSlot\s*([12])\b", body, re.I)))
@@ -376,21 +466,33 @@ def parse_dsd_metadata(log_text: str, mode: str) -> Tuple[str, bool, str, bool]:
         parts.append(f"S{'/'.join(slots)}")
 
     # Talkgroup (prefer non-zero)
-    tgs = re.findall(r"\b(?:TGT|Dst/TG|TG)\s*[:=]\s*(\d+)", body)
-    tg_val = next((t for t in tgs if t != "0"), tgs[0] if tgs else None)
-    if tg_val:
-        parts.append(f"TG:{tg_val}")
+    tgs_all = [t for t in re.findall(r"\b(?:TGT|Dst/TG|TG)\s*[:=]\s*(\d+)", body) if t != "0"]
+    tgs_uniq: List[str] = []
+    for t in tgs_all:
+        if t not in tgs_uniq:
+            tgs_uniq.append(t)
+    if tgs_uniq:
+        parts.append(f"TG:{tgs_uniq[0]}")
 
     # Source radio ID (prefer non-zero)
-    srcs = re.findall(r"\b(?:SRC|Src)\s*[:=]\s*(\d+)", body)
-    src_val = next((s for s in srcs if s != "0"), srcs[0] if srcs else None)
-    if src_val:
-        parts.append(f"SRC:{src_val}")
+    srcs_all = [s for s in re.findall(r"\b(?:SRC|Src|Source)\s*[:=]\s*(\d+)", body) if s != "0"]
+    srcs_uniq: List[str] = []
+    for s in srcs_all:
+        if s not in srcs_uniq:
+            srcs_uniq.append(s)
+    if srcs_uniq:
+        parts.append(f"SRC:{srcs_uniq[0]}")
 
-    # Callsigns (D-STAR / YSF)
-    m_my = re.search(r"\bMY:\s*([A-Z0-9/_-]{3,12})", body)
-    if m_my:
-        parts.append(f"MY:{m_my.group(1)}")
+    # Callsigns / Station IDs (P25, NXDN, D-STAR, YSF)
+    callsign: Optional[str] = None
+    m_cs = (
+        re.search(r"NXDN\s+Digital\s+Station\s+ID:\s*([A-Z0-9/_-]{3,16})", body, re.I)
+        or re.search(r"Station\s+ID:\s*([A-Z0-9/_-]{3,16})", body, re.I)
+        or re.search(r"\bMY:\s*([A-Z0-9/_-]{3,12})", body)
+    )
+    if m_cs:
+        callsign = m_cs.group(1).strip()
+        parts.append(f"ID:{callsign}")
 
     # Encryption indicators (note: P25 ALG 80 / 00 is clear/unencrypted)
     is_encrypted = bool(
@@ -401,29 +503,233 @@ def parse_dsd_metadata(log_text: str, mode: str) -> Tuple[str, bool, str, bool]:
         )
     )
 
-    meta_summary = " ".join(parts) if len(parts) > 1 else ""
-    return meta_summary, is_encrypted, proto, had_sync
+    # ---- Structured Trunked Control-Channel & Site Identity Extraction ----
+    site_info: Optional[Dict[str, Any]] = None
+    if had_sync:
+        system_type = proto
+        is_cc = False
+        wacn: Optional[str] = None
+        sys_id: Optional[str] = None
+        net_id: Optional[int] = None
+        rfss: Optional[int] = None
+        site_id: Optional[str] = None
+        area: Optional[str] = None
+        category: Optional[str] = None
+        rest_lsn: Optional[int] = None
+        ras = bool(re.search(r"\{RAS\b|CRC/\(RAS\)|RAS\s+Key", body, re.I))
+        freqs: List[str] = []
+        neighbors: List[str] = []
+
+        # 1. DMR Tier III / Capacity Max
+        m_tiii = re.search(
+            r"(?:C_ALOHA_SYS_PARMS|SLC_C_SYS_PARMS|SLC_P_SYS_PARMS)\s*:\s*([^;]+);\s*Net\s*ID:\s*(\d+);\s*Site\s*ID:\s*([0-9.]+)(?:;\s*Cat:\s*([^;]+))?",
+            body,
+            re.I,
+        )
+        m_tiii_tag = re.search(r"\bTIII\s+([A-Za-z]+):(\d+)-([0-9.]+);([0-9A-Fa-f]{3,6})", body)
+        if m_tiii:
+            system_type = f"DMR TIII ({m_tiii.group(1).strip()})"
+            net_id = int(m_tiii.group(2))
+            site_id = m_tiii.group(3).strip()
+            if m_tiii.group(4):
+                category = m_tiii.group(4).strip()
+            is_cc = True
+        elif m_tiii_tag:
+            system_type = f"DMR TIII ({m_tiii_tag.group(1).strip()})"
+            net_id = int(m_tiii_tag.group(2))
+            site_id = m_tiii_tag.group(3).strip()
+            sys_id = m_tiii_tag.group(4).upper()
+            is_cc = True
+
+        # 2. DMR Connect Plus (Con+)
+        m_conp = re.search(r"Connect\s+Plus\s+(Control|Traffic)\s+Channel\s*-\s*Net\s*ID:\s*(\d+)\s+Site\s*ID:\s*(\d+)", body, re.I)
+        if m_conp:
+            system_type = f"DMR Con+ ({m_conp.group(1)})"
+            net_id = int(m_conp.group(2))
+            site_id = m_conp.group(3)
+            is_cc = is_cc or (m_conp.group(1).lower() == "control")
+        elif re.search(r"\bCon\+\b", body):
+            system_type = "DMR Con+"
+            is_cc = True
+
+        # 3. DMR Capacity Plus (Cap+)
+        m_capp_site = re.search(r"Capacity\s+Plus\s+Site:\s*(\d+)\s*-\s*Rest\s+LSN:\s*(\d+)", body, re.I)
+        m_rest = re.search(r"Rest\s+LSN(?:\s+Change)?:\s*(\d+)", body, re.I)
+        if m_capp_site:
+            system_type = "DMR Cap+"
+            site_id = m_capp_site.group(1)
+            rest_lsn = int(m_capp_site.group(2))
+            is_cc = True
+        elif re.search(r"\bCap\+\b|Capacity\s+Plus", body, re.I):
+            system_type = "DMR Cap+"
+            if m_rest:
+                rest_lsn = int(m_rest.group(1))
+            is_cc = True
+
+        # 4. Hytera XPT
+        if re.search(r"\bXPT\b", body):
+            system_type = "Hytera XPT"
+            is_cc = True
+
+        # 5. P25 Phase 1 / Phase 2 Trunked Control Channel
+        m_p25_hdr = re.search(r"P25p([12])\s*-\s*([0-9A-Fa-f]{5}):([0-9A-Fa-f]{3}):([0-9A-Fa-f]{3});\s*RFSS:\s*(\d+)\s+SITE:\s*(\d+)", body)
+        m_net_sts = re.search(r"NET_STS:\s*([0-9A-Fa-f]{4,5}):([0-9A-Fa-f]{2,4}):(\d+)\.(\d+)", body)
+        m_wacn = re.search(r"WACN:\s*([0-9A-Fa-f]{4,6})", body, re.I)
+        m_sys_h = re.search(r"\b(?:SYS|SYSID)\s*[:=]\s*([0-9A-Fa-f]{2,5})", body, re.I)
+        m_rfss = re.search(r"\bRFSS\s*[:=]\s*(\d+)", body, re.I)
+        m_p25_site = re.search(r"\bSITE\s*[:=]\s*(\d+)", body, re.I)
+        if m_p25_hdr:
+            system_type = f"P25p{m_p25_hdr.group(1)} Trunked"
+            wacn = m_p25_hdr.group(2).upper()
+            sys_id = m_p25_hdr.group(3).upper()
+            nac_val = nac_val or m_p25_hdr.group(4).upper()
+            rfss = int(m_p25_hdr.group(5))
+            site_id = m_p25_hdr.group(6)
+            is_cc = True
+        elif m_net_sts:
+            system_type = "P25 Trunked CC"
+            wacn = m_net_sts.group(1).upper()
+            sys_id = m_net_sts.group(2).upper()
+            rfss = int(m_net_sts.group(3))
+            site_id = m_net_sts.group(4)
+            is_cc = True
+        else:
+            if m_wacn:
+                wacn = m_wacn.group(1).upper()
+                is_cc = True
+            if m_sys_h and proto.startswith("P25"):
+                sys_id = m_sys_h.group(1).upper()
+                is_cc = True
+            if m_rfss:
+                rfss = int(m_rfss.group(1))
+                is_cc = True
+            if m_p25_site and site_id is None:
+                site_id = m_p25_site.group(1)
+            if proto.startswith("P25") and re.search(r"\bTSDU\b|\bTSBK\b|RFSS_STS|NET_STS|ADJ_STS|IDEN_UP", body, re.I):
+                system_type = f"{proto} Control Ch"
+                is_cc = True
+
+        # 6. NXDN48 / NXDN96 Type-C Trunked & IDAS
+        m_nxdn_loc = re.search(r"Location\s+Information\s*-\s*Cat:\s*([^-]+)-\s*Sys\s+Code:\s*(\d+)\s*-\s*Site\s+Code\s*:?\s*(\d+)", body, re.I)
+        m_nxdn_sys = re.search(r"Sys\s+Code:\s*(\d+)", body, re.I)
+        m_nxdn_site = re.search(r"Site\s+Code\s*:?\s*(\d+)", body, re.I)
+        m_idas = re.search(r"IDAS\s*-\s*Area:\s*(\d+)", body, re.I)
+        m_loc_id = re.search(r"Location\s+ID\s*\[([0-9A-Fa-f]{4,8})\]", body, re.I)
+        if m_nxdn_loc:
+            system_type = f"{proto} Type-C Trunked"
+            category = m_nxdn_loc.group(1).strip()
+            sys_id = m_nxdn_loc.group(2)
+            site_id = m_nxdn_loc.group(3)
+            is_cc = True
+        else:
+            if m_nxdn_sys and not sys_id:
+                sys_id = m_nxdn_sys.group(1)
+                is_cc = True
+            if m_nxdn_site and site_id is None:
+                site_id = m_nxdn_site.group(1)
+                is_cc = True
+            if m_idas:
+                system_type = f"{proto} IDAS"
+                area = m_idas.group(1)
+                is_cc = True
+            if m_loc_id and not sys_id:
+                sys_id = f"Loc:{m_loc_id.group(1).upper()}"
+                is_cc = True
+
+        # 7. EDACS
+        m_edacs = re.search(r"AFS:\s*([0-9-]+).*?LCN:\s*(\d+);\s*Site:\s*(\d+)", body, re.I)
+        if m_edacs:
+            system_type = "EDACS Trunked"
+            site_id = m_edacs.group(3)
+            rest_lsn = int(m_edacs.group(2))
+            is_cc = True
+
+        # 8. Announced Channel / Neighbor Frequencies (MHz)
+        for fm in re.findall(r"(?:Frequency|Freq|LCN\s*\[\d+\])\s*[:\[]?\s*(\d{2,4}\.\d{3,6})\s*\]?\s*MHz", body, re.I):
+            try:
+                f_mhz = float(fm)
+                if 25.0 <= f_mhz <= 1300.0:
+                    f_str = f"{f_mhz:.4f}"
+                    if f_str not in freqs:
+                        freqs.append(f_str)
+            except ValueError:
+                pass
+
+        # 9. Adjacent / Neighbor Sites (DMR Cap+, XPT, NXDN, P25)
+        for m_adj in re.finditer(r"Site:\s*(\d+)\s+Rest:\s*(\d+)", body):
+            nb = f"Site {m_adj.group(1)} (Rest {m_adj.group(2)})"
+            if nb not in neighbors:
+                neighbors.append(nb)
+        for m_adj in re.finditer(r"Site:(\d+)\s+Free:(\d+)", body):
+            nb = f"Site {m_adj.group(1)} (Free {m_adj.group(2)})"
+            if nb not in neighbors:
+                neighbors.append(nb)
+        for m_adj in re.finditer(r"Adjacent\s+Information\s*-\s*Cat:\s*([^-]+)-\s*Sys\s+Code:\s*(\d+)\s*-\s*Site\s+Code\s*:?\s*(\d+)", body, re.I):
+            nb = f"Sys {m_adj.group(2)} Site {m_adj.group(3)}"
+            if nb not in neighbors:
+                neighbors.append(nb)
+        for m_adj in re.finditer(r"Site\s+ID\s*\[[0-9A-Fa-f]+\]\[(\d+)\].*?(?:CC\s+)?LCN\s*\[(\d+)\]", body, re.I):
+            nb = f"Site {int(m_adj.group(1))} (LCN {int(m_adj.group(2))})"
+            if nb not in neighbors:
+                neighbors.append(nb)
+
+        # Fallback DMR control-channel hint when BS DATA / CACH / CSBK is continuously active
+        if not is_cc and proto == "DMR" and re.search(r"\bBS\s+DATA\b|\bCSBK\b|\bC_BCAST\b", body, re.I):
+            system_type = "DMR Data / BS"
+
+        site_info = {
+            "protocol": proto,
+            "system_type": system_type,
+            "is_control_channel": is_cc,
+            "cc": cc_val,
+            "nac": nac_val,
+            "ran": ran_val,
+            "wacn": wacn,
+            "sys_id": sys_id,
+            "net_id": net_id,
+            "rfss": rfss,
+            "site_id": site_id,
+            "area": area,
+            "category": category,
+            "rest_lsn": rest_lsn,
+            "ras": ras,
+            "callsign": callsign,
+            "slots": slots,
+            "talkgroups": tgs_uniq[:8],
+            "sources": srcs_uniq[:8],
+            "frequencies": freqs[:12],
+            "neighbors": neighbors[:10],
+            "encrypted": is_encrypted,
+        }
+        site_info["summary"] = format_site_summary(site_info)
+
+    meta_summary = (site_info["summary"] if (site_info and site_info.get("summary") and site_info["summary"] != proto) else (" ".join(parts) if len(parts) > 1 else ""))
+    return meta_summary, is_encrypted, proto, had_sync, site_info
 
 
 def run_dsd_fme(
-    mode: str, raw_48k: Optional[np.ndarray], bandwidth_hz: int = 12500
-) -> Tuple[Optional[np.ndarray], str, bool, str, bool]:
+    mode: str,
+    raw_48k: Optional[np.ndarray],
+    bandwidth_hz: int = 12500,
+    freq_hz: Optional[float] = None,
+    context: str = "",
+) -> Tuple[Optional[np.ndarray], str, bool, str, bool, Optional[Dict[str, Any]]]:
     """
-    Decode digital voice (DMR, P25, NXDN, YSF, D-STAR, or Auto) from 48 kHz DC-coupled
-    FM discriminator audio via dsd-fme.
-    Returns (voice_16k_or_none, meta_summary, is_encrypted, detected_proto, had_sync).
+    Decode digital voice & trunked control-channel site data (DMR, P25, NXDN, YSF, D-STAR, EDACS)
+    from 48 kHz DC-coupled FM discriminator audio via dsd-fme.
+    Returns (voice_16k_or_none, meta_summary, is_encrypted, detected_proto, had_sync, site_info).
     """
     mode_l = (mode or "digital").lower()
     if not DSD_FME_BIN:
-        return None, "", False, mode_l.upper(), False
+        return None, "", False, mode_l.upper(), False, None
     if raw_48k is None or raw_48k.size < int(DSD_RATE * 0.2):
-        return None, "", False, mode_l.upper(), False
+        return None, "", False, mode_l.upper(), False, None
 
     flag_attempts: List[List[str]]
     if mode_l == "dmr":
         flag_attempts = [["-fs"]]
     elif mode_l == "p25":
-        flag_attempts = [["-f1"], ["-ft"]]
+        flag_attempts = [["-ft"], ["-f1"]]
     elif mode_l == "nxdn":
         # NXDN48 (6.25 kHz) and NXDN96 (12.5 kHz) cannot be auto-detected; try bandwidth match first
         flag_attempts = [["-fi"], ["-fn"]] if int(bandwidth_hz) <= 9000 else [["-fn"], ["-fi"]]
@@ -437,31 +743,29 @@ def run_dsd_fme(
     else:
         flag_attempts = [["-fa"]]
 
-    # Normalize 48 kHz discriminator cleanly with headroom (dsd-fme expects ~25-60% FS, unclipped)
-    p995 = float(np.percentile(np.abs(raw_48k), 99.5) + 1e-6)
-    scaled = np.clip(raw_48k / max(p995, 0.30) * 0.55, -0.98, 0.98).astype(np.float32)
+    # Center carrier frequency-error DC bias (4FSK symbols are symmetric around 0) & scale cleanly for dsd-fme
+    dc_off = float(np.median(raw_48k))
+    centered = raw_48k - dc_off
+    p995 = float(np.percentile(np.abs(centered), 99.5) + 1e-6)
+    scaled = np.clip(centered / max(p995, 0.25) * 0.52, -0.98, 0.98).astype(np.float32)
 
     best_meta = ""
     best_enc = False
     best_proto = mode_l.upper()
     best_sync = False
+    best_site: Optional[Dict[str, Any]] = None
 
     with tempfile.TemporaryDirectory(prefix="civicmesh_dsd_") as tmpdir:
         in_wav = os.path.join(tmpdir, "disc_48k.wav")
         out_wav = os.path.join(tmpdir, "voice_out.wav")
         sf.write(in_wav, scaled, DSD_RATE, subtype="PCM_16")
 
-        for flags in flag_attempts:
+        def _invoke(flags: List[str]) -> Tuple[str, bool, str, bool, Optional[Dict[str, Any]], Optional[np.ndarray]]:
             if os.path.exists(out_wav):
                 os.remove(out_wav)
             cmd = [DSD_FME_BIN, *flags, "-i", in_wav, "-s", str(DSD_RATE), "-o", "null", "-w", out_wav]
             try:
-                proc = subprocess.run(
-                    cmd,
-                    capture_output=True,
-                    timeout=30,
-                    check=False,
-                )
+                proc = subprocess.run(cmd, capture_output=True, timeout=30, check=False)
                 combined_log = (
                     proc.stdout.decode("utf-8", "replace")
                     + "\n"
@@ -469,17 +773,14 @@ def run_dsd_fme(
                 )
             except Exception as exc:
                 log.warning("dsd-fme (%s %s) error: %s", mode_l, flags, exc)
-                continue
+                return "", False, mode_l.upper(), False, None, None
 
-            meta_summary, is_enc, proto, had_sync = parse_dsd_metadata(combined_log, mode_l)
-            if had_sync or meta_summary or is_enc:
-                best_meta, best_enc, best_proto, best_sync = meta_summary, is_enc, proto, had_sync
-
+            meta_s, enc_b, pr_s, sync_b, si_d = parse_dsd_metadata(combined_log, mode_l)
+            voice_out: Optional[np.ndarray] = None
             if os.path.exists(out_wav) and os.path.getsize(out_wav) > 44:
                 try:
                     v_data, v_sr = sf.read(out_wav, dtype="float32")
                     if v_data.ndim == 2:
-                        # TDMA stereo: sum active slots cleanly without 6 dB attenuation
                         ch0, ch1 = v_data[:, 0], v_data[:, 1]
                         r0 = float(np.sqrt(np.mean(ch0 * ch0) + 1e-12))
                         r1 = float(np.sqrt(np.mean(ch1 * ch1) + 1e-12))
@@ -491,7 +792,6 @@ def run_dsd_fme(
                             mono = ch0
                     else:
                         mono = v_data
-
                     dur_sec = mono.size / float(v_sr) if v_sr > 0 else 0.0
                     rms = float(np.sqrt(np.mean(mono * mono) + 1e-12)) if mono.size > 0 else 0.0
                     if dur_sec >= 0.25 and rms >= 0.004:
@@ -504,14 +804,64 @@ def run_dsd_fme(
                         pk = float(np.max(np.abs(voice_16k)) + 1e-9)
                         if pk > 0.01:
                             voice_16k = np.clip(voice_16k * min(6.0, 0.84 / pk), -0.98, 0.98).astype(np.float32)
-                        return voice_16k, meta_summary, is_enc, proto, True
+                        voice_out = voice_16k
                 except Exception as exc:
                     log.warning("Failed reading dsd-fme synthesized WAV: %s", exc)
+
+            # Log stripped dsd-fme frame output to /opt/civicmesh/logs/dsd-fme.log for live verification
+            try:
+                in_sec = raw_48k.size / float(DSD_RATE)
+                v_sec = (voice_out.size / float(AUDIO_RATE)) if voice_out is not None else 0.0
+                f_lbl = f"{float(freq_hz) / 1e6:.4f} MHz" if freq_hz else "unknown MHz"
+                ctx_lbl = context or mode_l
+                clean_lines = [
+                    ln.strip()
+                    for ln in _ANSI_RE.sub("", combined_log).splitlines()
+                    if ln.strip() and "██" not in ln and "╚" not in ln and "══" not in ln
+                    and not ln.strip().startswith(("Build Version:", "MBElib Version:", "Audio In", "Audio Out", "Output ", "Writing ", "Decoding ", "Assuming ", "Setting ", "Demodulating ", "Synthesizing ", "End of ", "Total ", "Exiting"))
+                ]
+                hdr = (
+                    f"[{ctx_lbl}] {f_lbl} | mode={mode_l} flags={' '.join(flags)} | "
+                    f"in={in_sec:.2f}s sync={'YES' if sync_b else 'NO'} proto={pr_s} voice={v_sec:.2f}s"
+                    + (f" | {meta_s}" if meta_s else "")
+                )
+                if clean_lines:
+                    dsd_log.info("%s\n  %s", hdr, "\n  ".join(clean_lines[:40]))
+                else:
+                    dsd_log.info("%s", hdr)
+            except Exception:
+                pass
+            return meta_s, enc_b, pr_s, sync_b, si_d, voice_out
+
+        for flags in flag_attempts:
+            meta_summary, is_enc, proto, had_sync, site_info, voice_16k = _invoke(flags)
+            if had_sync or meta_summary or is_enc:
+                best_meta, best_enc, best_proto, best_sync = meta_summary, is_enc, proto, had_sync
+                best_site = merge_site_info(best_site, site_info)
+
+            # If DMR RAS is active without Site/Net ID yet, relax RAS CSBK check (-F) to pull TIII/Cap+/Con+ site parms!
+            if had_sync and best_site and best_site.get("ras") and best_site.get("site_id") is None and "-F" not in flags:
+                m2, e2, p2, s2, si2, _ = _invoke([*flags, "-F"])
+                if s2 and si2:
+                    best_site = merge_site_info(best_site, si2)
+                    if best_site and best_site.get("summary"):
+                        best_meta = best_site["summary"]
+
+            # If -fa locked onto P25 without WACN/RFSS/Site yet, run -ft (TDMA/P25 trunking) to pull TSBK site info!
+            if had_sync and proto.startswith("P25") and best_site and not best_site.get("wacn") and "-ft" not in flags:
+                m2, e2, p2, s2, si2, _ = _invoke(["-ft"])
+                if s2 and si2:
+                    best_site = merge_site_info(best_site, si2)
+                    if best_site and best_site.get("summary"):
+                        best_meta = best_site["summary"]
+
+            if voice_16k is not None:
+                return voice_16k, best_meta or meta_summary, best_enc or is_enc, best_proto or proto, True, best_site
 
             if had_sync or is_enc:
                 break
 
-    return None, best_meta, best_enc, best_proto, best_sync
+    return None, best_meta, best_enc, best_proto, best_sync, best_site
 
 os.makedirs(QUEUE_DIR, exist_ok=True)
 os.makedirs(RECORDINGS_DIR, exist_ok=True)
@@ -525,6 +875,14 @@ logging.basicConfig(
     ],
 )
 log = logging.getLogger("civicmesh.dsp")
+
+DSD_LOG_PATH = os.path.join(LOG_DIR, "dsd-fme.log")
+dsd_log = logging.getLogger("civicmesh.dsd_fme")
+dsd_log.setLevel(logging.INFO)
+dsd_log.propagate = False
+_dsd_fh = RotatingFileHandler(DSD_LOG_PATH, maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8")
+_dsd_fh.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+dsd_log.addHandler(_dsd_fh)
 
 
 def sanitize_label(label: str) -> str:
@@ -828,9 +1186,9 @@ class ChannelPipeline:
         )
         self.pocsag_zi = np.zeros((self.pocsag_sos.shape[0], 2), dtype=np.float64)
 
-        # Digital voice DC-coupled FM discriminator lowpass (<=5500 Hz, NO highpass, NO de-emphasis)
+        # Gentle 2nd-order DC-coupled anti-alias lowpass (<=7200 Hz, preserves linear phase across 4FSK symbol edges)
         self.dv_lp_sos = sp_signal.butter(
-            4, min(5500.0, nyq * 0.9), btype="lowpass", fs=self.fs_ch, output="sos"
+            2, min(7200.0, nyq * 0.85), btype="lowpass", fs=self.fs_ch, output="sos"
         )
         self.dv_lp_zi = np.zeros((self.dv_lp_sos.shape[0], 2), dtype=np.float64)
 
@@ -1071,9 +1429,9 @@ class ChannelPipeline:
                 # AFSK/EAS decodes best without 75 us de-emphasis rolloff
                 self.digital_chunks_22k.append(resample_linear_1d(raw_fm, self.fs_ch, MULTIMON_RATE))
             elif mod in DIGITAL_VOICE_MODES and self.squelch_open:
-                # DC-coupled, un-deemphasized 48 kHz FM discriminator for dsd-fme (4-level C4FM/GFSK)
+                # DC-coupled, un-deemphasized FM discriminator at native fs_ch (polyphase-resampled once per clip/window!)
                 dv_raw, self.dv_lp_zi = sp_signal.sosfilt(self.dv_lp_sos, raw_fm, zi=self.dv_lp_zi)
-                self.digital_voice_chunks_48k.append(resample_linear_1d(dv_raw, self.fs_ch, DSD_RATE))
+                self.digital_voice_chunks_48k.append(dv_raw.astype(np.float32, copy=False))
 
             # 75 us de-emphasis + audio filter (full-fidelity 7 kHz for Broadcast WFM, 300-3400 Hz for NFM/FM)
             raw, self.deemph_zi = sp_signal.lfilter(
@@ -1292,11 +1650,11 @@ class ChannelPipeline:
         )
         self.digital_chunks_22k = []
 
-        raw_48k = (
-            np.concatenate(self.digital_voice_chunks_48k)
-            if self.digital_voice_chunks_48k
-            else np.empty(0, dtype=np.float32)
-        )
+        if self.digital_voice_chunks_48k:
+            raw_dv_native = np.concatenate(self.digital_voice_chunks_48k)
+            raw_48k = resample_poly_1d(raw_dv_native, self.fs_ch, DSD_RATE)
+        else:
+            raw_48k = np.empty(0, dtype=np.float32)
         self.digital_voice_chunks_48k = []
 
         lora_iq = (
@@ -1440,12 +1798,20 @@ class FFTChannelizer:
             str(ch.get("modulation") or "").lower() == "wfm" or float(ch.get("bandwidth_hz") or 0) >= 80_000
             for ch in channels
         )
+        has_dv = any(
+            str(ch.get("modulation") or "").lower() in DIGITAL_VOICE_MODES
+            for ch in channels
+        )
         if has_lora:
             self.k_out = 512
             min_fs_ch = min(self.sample_rate, 500_000)
         elif has_wfm:
             self.k_out = 256
             min_fs_ch = 240_000
+        elif has_dv:
+            # 4FSK/C4FM digital voice (DMR/P25/NXDN/YSF): fs_ch >= 48 kHz & 17-tap Kaiser FIR -> clean symbol eye!
+            self.k_out = 64
+            min_fs_ch = 48_000
         else:
             self.k_out = 32
             min_fs_ch = 24_000
@@ -1485,8 +1851,17 @@ class FFTChannelizer:
             bin_indices = (b_k + k_offsets_int) % self.n_fft
 
             # Time-limited zero-phase Kaiser FIR lowpass filter (eliminates frame-rate aliasing)
+            ch_mod = str(ch.get("modulation") or "nfm").lower()
             bw = float(ch.get("bandwidth_hz") or 12500)
-            cutoff_hz = min(self.fs_ch * 0.42, max(3500.0, bw * 0.55))
+            if ch_mod in ("dmr", "p25", "ysf", "digital"):
+                # Never choke 12.5 kHz 4FSK/C4FM symbols even if channel was saved with narrower BW (e.g. 6250 Hz)
+                bw = max(bw, 12500.0)
+                cutoff_hz = min(self.fs_ch * 0.42, max(6500.0, bw * 0.55))
+            elif ch_mod in ("nxdn", "dstar"):
+                bw = max(bw, 8000.0)
+                cutoff_hz = min(self.fs_ch * 0.42, max(4500.0, bw * 0.55))
+            else:
+                cutoff_hz = min(self.fs_ch * 0.42, max(3500.0, bw * 0.55))
             h_fir = sp_signal.firwin(fir_len, cutoff_hz, fs=self.fs_ch, window=("kaiser", 6.0))
             h_pad = np.zeros(self.k_out, dtype=np.float64)
             half = fir_len // 2
@@ -1723,8 +2098,9 @@ class AudioClipWriter(threading.Thread):
                 raw_22k = resample_linear_1d(audio_16k, AUDIO_RATE, MULTIMON_RATE)
             digital_text, digital_model = run_multimon_ng(mod, raw_22k)
         elif is_digital_voice:
-            dv_voice, dv_meta, dv_encrypted, dv_proto, dv_sync = run_dsd_fme(
-                mod, clip.get("raw_48k"), int(clip.get("bandwidth_hz") or 12500)
+            dv_voice, dv_meta, dv_encrypted, dv_proto, dv_sync, _dv_site = run_dsd_fme(
+                mod, clip.get("raw_48k"), int(clip.get("bandwidth_hz") or 12500),
+                freq_hz=clip.get("freq_hz"), context=f"clip:{clip.get('label', '')}",
             )
             if dv_voice is not None and dv_voice.size >= int(AUDIO_RATE * 0.25):
                 audio_16k = dv_voice
@@ -2895,9 +3271,9 @@ def classify_signal_iq(
     # for NXDN48, NXDN96, P25p2/Trunking, dPMR, EDACS/ProVoice, and multimon-ng POCSAG/FLEX/APRS!)
     if allow_dsd and DSD_FME_BIN and pl_hz is None and fm_48k_f.size >= int(DSD_RATE * 0.22):
         fm_dsd = (fm_48k_f.astype(np.float64) * (float(AUTO_SYNC_FS) / (2.0 * np.pi * 3000.0))).astype(np.float32)
-        _, dsd_meta, dsd_enc, dsd_proto, dsd_sync = run_dsd_fme("digital", fm_dsd, int(occ_bw_hz or 12500))
+        _, dsd_meta, dsd_enc, dsd_proto, dsd_sync, dsd_site = run_dsd_fme("digital", fm_dsd, int(occ_bw_hz or 12500), freq_hz=freq_hz, context="autodetect")
         if not dsd_sync and (looks_digital_control or rms_cv < 0.24):
-            _, dsd_meta, dsd_enc, dsd_proto, dsd_sync = run_dsd_fme("probe_extra", fm_dsd, int(occ_bw_hz or 12500))
+            _, dsd_meta, dsd_enc, dsd_proto, dsd_sync, dsd_site = run_dsd_fme("probe_extra", fm_dsd, int(occ_bw_hz or 12500), freq_hz=freq_hz, context="autodetect-probe")
         if dsd_sync:
             p_low = (dsd_proto or "").lower()
             if "dmr" in p_low:
@@ -2912,8 +3288,8 @@ def classify_signal_iq(
                 p_mode = "dstar"
             else:
                 p_mode = "digital"
-            det_txt = dsd_meta or f"{dsd_proto}{' (Enc)' if dsd_enc else ''}"
-            result.update(mode=p_mode, detail=det_txt, ctcss_hz=None, confidence=99, is_rfi=False)
+            det_txt = (dsd_site.get("summary") if dsd_site and dsd_site.get("summary") else None) or dsd_meta or f"{dsd_proto}{' (Enc)' if dsd_enc else ''}"
+            result.update(mode=p_mode, detail=det_txt, ctcss_hz=None, confidence=99, is_rfi=False, site_info=dsd_site)
             return result
 
         # Also check multimon-ng POCSAG / FLEX pager if signal looks digital
@@ -3374,12 +3750,42 @@ class DiscoveryThread(threading.Thread):
             finally:
                 decode_busy.release()
 
+        acc_site_info: List[Optional[Dict[str, Any]]] = [None]
+
+        def _emit_site_info(new_si: Optional[Dict[str, Any]], det_mode_hint: Optional[str] = None) -> None:
+            if not new_si:
+                return
+            merged = merge_site_info(acc_site_info[0], new_si)
+            if not merged:
+                return
+            acc_site_info[0] = merged
+            if self.event_callback:
+                self.event_callback(
+                    {
+                        "type": "discovery_site_info",
+                        "freq_hz": freq_hz,
+                        "site_info": merged,
+                    }
+                )
+            try:
+                self.db.update_discovered_site_info(
+                    freq_hz=freq_hz,
+                    site_info_json=json.dumps(merged),
+                    detected_mode=det_mode_hint,
+                    detected_detail=merged.get("summary"),
+                )
+            except Exception:
+                pass
+
         def _bg_decode_voice(cur_mod: str, cur_bw: int, buf_48k: np.ndarray) -> None:
             try:
-                v16, meta, is_enc, proto, had_sync = run_dsd_fme(cur_mod, buf_48k, cur_bw)
+                v16, meta, is_enc, proto, had_sync, site_info = run_dsd_fme(cur_mod, buf_48k, cur_bw, freq_hz=freq_hz, context="listen")
                 proto_norm = (proto or cur_mod).lower().split()[0]
                 if proto_norm not in ("dmr", "p25", "nxdn", "ysf", "dstar"):
                     proto_norm = cur_mod if cur_mod in ("dmr", "p25", "nxdn", "ysf", "dstar") else "digital"
+                if site_info:
+                    _emit_site_info(site_info, proto_norm)
+                sum_txt = (acc_site_info[0].get("summary") if acc_site_info[0] else None) or meta
                 if v16 is not None and v16.size >= 800:
                     last_dv_voice_mono[0] = time.monotonic()
                     for pos in range(0, v16.size, chunk_samples):
@@ -3392,13 +3798,13 @@ class DiscoveryThread(threading.Thread):
                                 "type": "discovery_decode",
                                 "freq_hz": freq_hz,
                                 "modulation": cur_mod,
-                                "text": f"[Voice] {meta or proto}",
+                                "text": f"[Voice] {sum_txt or proto}",
                                 "timestamp": utc_now_iso(),
                             }
                         )
-                    _emit_autodetect(proto_norm, meta or f"{proto_norm.upper()} Voice", None, 99)
+                    _emit_autodetect(proto_norm, sum_txt or f"{proto_norm.upper()} Voice", None, 99)
                 elif (is_enc or had_sync) and self.event_callback:
-                    msg = f"[Encrypted {proto}] {meta}" if is_enc else f"[{proto} Sync/Data] {meta or 'No voice frames'}"
+                    msg = f"[Encrypted {proto}] {sum_txt}" if is_enc else f"[{proto} Sync/Data] {sum_txt or 'No voice frames'}"
                     self.event_callback(
                         {
                             "type": "discovery_decode",
@@ -3408,7 +3814,7 @@ class DiscoveryThread(threading.Thread):
                             "timestamp": utc_now_iso(),
                         }
                     )
-                    _emit_autodetect(proto_norm, meta or ("Encrypted" if is_enc else "Sync Lock"), None, 98)
+                    _emit_autodetect(proto_norm, sum_txt or ("Encrypted" if is_enc else "Sync Lock"), None, 98)
             finally:
                 decode_busy.release()
 
@@ -3449,6 +3855,8 @@ class DiscoveryThread(threading.Thread):
                                 det_conf,
                             )
                         _emit_autodetect(det_mode, det_detail, det_ctcss, det_conf)
+                        if det_res.get("site_info"):
+                            _emit_site_info(det_res.get("site_info"), det_mode)
                     elif auto_mode and not auto_locked:
                         _emit_autodetect(None, det_detail or "Waiting for carrier...", None, 0)
 
@@ -3571,12 +3979,13 @@ class DiscoveryThread(threading.Thread):
                         if decode_busy.acquire(blocking=False):
                             threading.Thread(target=_bg_decode_text, args=(active_mod, buf_22k), daemon=True).start()
 
-                # Trigger background digital voice decode every ~1.2 s
+                # Trigger background digital voice decode every ~1.2 s (polyphase resample continuous stream to 48 kHz!)
                 if is_digital_voice and pipe.digital_voice_chunks_48k:
-                    total_48k = sum(c.size for c in pipe.digital_voice_chunks_48k)
-                    if total_48k >= int(DSD_RATE * 1.2):
-                        buf_48k = np.concatenate(pipe.digital_voice_chunks_48k)
+                    total_dv = sum(c.size for c in pipe.digital_voice_chunks_48k)
+                    if total_dv >= int(chz.fs_ch * 1.2):
+                        buf_dv = np.concatenate(pipe.digital_voice_chunks_48k)
                         pipe.digital_voice_chunks_48k = []
+                        buf_48k = resample_poly_1d(buf_dv, float(chz.fs_ch), DSD_RATE)
                         if decode_busy.acquire(blocking=False):
                             threading.Thread(target=_bg_decode_voice, args=(active_mod, bw_hz, buf_48k), daemon=True).start()
 
@@ -3805,12 +4214,42 @@ class DiscoveryThread(threading.Thread):
             finally:
                 decode_busy.release()
 
+        acc_site_info: List[Optional[Dict[str, Any]]] = [None]
+
+        def _emit_site_info(v_snap: int, new_si: Optional[Dict[str, Any]], det_mode_hint: Optional[str] = None) -> None:
+            if not new_si or cur_vfo != v_snap:
+                return
+            merged = merge_site_info(acc_site_info[0], new_si)
+            if not merged:
+                return
+            acc_site_info[0] = merged
+            if self.event_callback:
+                self.event_callback(
+                    {
+                        "type": "discovery_site_info",
+                        "freq_hz": v_snap,
+                        "site_info": merged,
+                    }
+                )
+            try:
+                self.db.update_discovered_site_info(
+                    freq_hz=v_snap,
+                    site_info_json=json.dumps(merged),
+                    detected_mode=det_mode_hint,
+                    detected_detail=merged.get("summary"),
+                )
+            except Exception:
+                pass
+
         def _bg_decode_voice(v_snap: int, m_snap: str, bw_snap: int, buf_48k: np.ndarray) -> None:
             try:
-                v16, meta, is_enc, proto, had_sync = run_dsd_fme(m_snap, buf_48k, bw_snap)
+                v16, meta, is_enc, proto, had_sync, site_info = run_dsd_fme(m_snap, buf_48k, bw_snap, freq_hz=v_snap, context="browse")
                 proto_norm = (proto or m_snap).lower().split()[0]
                 if proto_norm not in ("dmr", "p25", "nxdn", "ysf", "dstar"):
                     proto_norm = m_snap if m_snap in ("dmr", "p25", "nxdn", "ysf", "dstar") else "digital"
+                if site_info:
+                    _emit_site_info(v_snap, site_info, proto_norm)
+                sum_txt = (acc_site_info[0].get("summary") if acc_site_info[0] and cur_vfo == v_snap else None) or meta
                 if v16 is not None and v16.size >= 800:
                     last_dv_voice_mono[0] = time.monotonic()
                     for pos in range(0, v16.size, chunk_samples):
@@ -3823,13 +4262,13 @@ class DiscoveryThread(threading.Thread):
                                 "type": "discovery_decode",
                                 "freq_hz": v_snap,
                                 "modulation": m_snap,
-                                "text": f"[Voice] {meta or proto}",
+                                "text": f"[Voice] {sum_txt or proto}",
                                 "timestamp": utc_now_iso(),
                             }
                         )
-                    _emit_autodetect(v_snap, proto_norm, meta or f"{proto_norm.upper()} Voice", None, 99)
+                    _emit_autodetect(v_snap, proto_norm, sum_txt or f"{proto_norm.upper()} Voice", None, 99)
                 elif (is_enc or had_sync) and self.event_callback:
-                    msg = f"[Encrypted {proto}] {meta}" if is_enc else f"[{proto} Sync/Data] {meta or 'No voice frames'}"
+                    msg = f"[Encrypted {proto}] {sum_txt}" if is_enc else f"[{proto} Sync/Data] {sum_txt or 'No voice frames'}"
                     self.event_callback(
                         {
                             "type": "discovery_decode",
@@ -3839,7 +4278,7 @@ class DiscoveryThread(threading.Thread):
                             "timestamp": utc_now_iso(),
                         }
                     )
-                    _emit_autodetect(v_snap, proto_norm, meta or ("Encrypted" if is_enc else "Sync Lock"), None, 98)
+                    _emit_autodetect(v_snap, proto_norm, sum_txt or ("Encrypted" if is_enc else "Sync Lock"), None, 98)
             finally:
                 decode_busy.release()
 
@@ -3894,6 +4333,7 @@ class DiscoveryThread(threading.Thread):
                         last_auto_sig[0] = (None, None, None)
                         last_reported_pl[0] = None
                         pending_auto_res[0] = None
+                        acc_site_info[0] = None
                         auto_wide_chunks.clear()
                         auto_nb_chunks.clear()
                         auto_wide_samples = 0
@@ -3992,6 +4432,8 @@ class DiscoveryThread(threading.Thread):
                                 out_accum = np.empty(0, dtype=np.float32)
                                 _emit_browse_status()
                             _emit_autodetect(cur_vfo, det_mode, det_detail, det_ctcss, det_conf)
+                            if det_res.get("site_info"):
+                                _emit_site_info(cur_vfo, det_res.get("site_info"), det_mode)
                         elif cur_req_mod == "auto" and not auto_locked:
                             _emit_autodetect(cur_vfo, None, det_detail or "Waiting for carrier...", None, 0)
 
@@ -4052,10 +4494,11 @@ class DiscoveryThread(threading.Thread):
                             threading.Thread(target=_bg_decode_text, args=(cur_vfo, active_mod, buf_22k), daemon=True).start()
 
                 if is_dv and pipe.digital_voice_chunks_48k:
-                    total_48k = sum(c.size for c in pipe.digital_voice_chunks_48k)
-                    if total_48k >= int(DSD_RATE * 1.2):
-                        buf_48k = np.concatenate(pipe.digital_voice_chunks_48k)
+                    total_dv = sum(c.size for c in pipe.digital_voice_chunks_48k)
+                    if total_dv >= int(chz.fs_ch * 1.2):
+                        buf_dv = np.concatenate(pipe.digital_voice_chunks_48k)
                         pipe.digital_voice_chunks_48k = []
+                        buf_48k = resample_poly_1d(buf_dv, float(chz.fs_ch), DSD_RATE)
                         if decode_busy.acquire(blocking=False):
                             threading.Thread(target=_bg_decode_voice, args=(cur_vfo, active_mod, bw_hz, buf_48k), daemon=True).start()
 
@@ -4164,6 +4607,7 @@ class DiscoveryThread(threading.Thread):
                 detected_detail=res.get("detail"),
                 detected_ctcss_hz=res.get("ctcss_hz"),
                 detected_confidence=res.get("confidence"),
+                site_info_json=json.dumps(res["site_info"]) if res.get("site_info") else None,
             )
             with self.cfg_lock:
                 self.active_disc_freqs.add(f_hz)

@@ -157,6 +157,16 @@ wss.on('connection', (ws, req) => {
             if (changed > 0) broadcastUI({ type: 'discovery_updated' });
           }
           broadcastUI(msg);
+        } else if (msg.type === 'discovery_site_info') {
+          if (msg.site_info && msg.freq_hz) {
+            if (latestDiscoveryListen.active && Math.abs(latestDiscoveryListen.freq_hz - Number(msg.freq_hz)) <= 12500) {
+              latestDiscoveryListen = { ...latestDiscoveryListen, site_info: msg.site_info };
+            }
+            if (latestDiscoveryBrowse.active && latestDiscoveryBrowse.vfo_hz && Math.abs(latestDiscoveryBrowse.vfo_hz - Number(msg.freq_hz)) <= 12500) {
+              latestDiscoveryBrowse = { ...latestDiscoveryBrowse, site_info: msg.site_info };
+            }
+          }
+          broadcastUI(msg);
         } else if (msg.type === 'discovery_browse_status') {
           latestDiscoveryBrowse = {
             ...latestDiscoveryBrowse,
@@ -644,7 +654,7 @@ app.post('/api/discovery/browse', (req, res) => {
     audio_enabled: audioEnabled,
     device_id: discDev.id,
     device_label: discDev.label,
-    ...(vfoChanged ? { detected_mode: null, detected_detail: null, detected_ctcss_hz: null, detected_confidence: null } : {}),
+    ...(vfoChanged ? { detected_mode: null, detected_detail: null, detected_ctcss_hz: null, detected_confidence: null, site_info: null } : {}),
   };
   sendToDSP({
     cmd: 'discovery_browse',
@@ -669,6 +679,7 @@ app.post('/api/discovery/browse/stop', (_req, res) => {
     detected_detail: null,
     detected_ctcss_hz: null,
     detected_confidence: null,
+    site_info: null,
   };
   sendToDSP({ cmd: 'discovery_browse_stop' });
   broadcastUI({ type: 'discovery_browse_status', browse: latestDiscoveryBrowse });
@@ -710,6 +721,7 @@ app.post('/api/discovery/listen', (req, res) => {
     bandwidth_hz: bandwidthHz,
     device_id: discDev.id,
     device_label: discDev.label,
+    site_info: null,
   };
   sendToDSP({
     cmd: 'discovery_listen',
@@ -760,7 +772,7 @@ app.post('/api/discovery/signals/:id/promote', (req, res) => {
     const rawMod = (body.modulation && body.modulation !== 'auto')
       ? body.modulation
       : (sig.detected_mode || settings.discovery_modulation || 'nfm');
-    const defaultBwMap = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+    const defaultBwMap = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, dmr: 12500, p25: 12500, ysf: 12500, digital: 12500, nxdn: 12500, dstar: 12500, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
     const defaultBw = defaultBwMap[String(rawMod).toLowerCase()] || sig.est_bandwidth_hz || 12500;
     const ctcssVal = body.ctcss_hz !== undefined && body.ctcss_hz !== '' && body.ctcss_hz !== null
       ? Number(body.ctcss_hz)

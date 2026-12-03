@@ -3549,6 +3549,80 @@ function panDiscoveryBrowse(fractionOfSpan) {
   }
 }
 
+function renderDiscoverySitePanel(siteInfo) {
+  const wrap = document.getElementById('disc-site-info-wrap');
+  if (!wrap) return;
+  if (!siteInfo || typeof siteInfo !== 'object') {
+    wrap.classList.add('hidden');
+    wrap.innerHTML = '';
+    return;
+  }
+
+  const kvItems = [];
+  if (siteInfo.wacn) kvItems.push(['WACN', siteInfo.wacn]);
+  if (siteInfo.sys_id) kvItems.push(['Sys ID', siteInfo.sys_id]);
+  if (siteInfo.net_id != null) kvItems.push(['Net ID', String(siteInfo.net_id)]);
+  if (siteInfo.rfss != null) kvItems.push(['RFSS', String(siteInfo.rfss)]);
+  if (siteInfo.site_id != null) kvItems.push(['Site', String(siteInfo.site_id)]);
+  if (siteInfo.area != null) kvItems.push(['Area', String(siteInfo.area)]);
+  if (siteInfo.nac) kvItems.push(['NAC', siteInfo.nac]);
+  if (siteInfo.cc != null) kvItems.push(['Color Code', String(siteInfo.cc)]);
+  if (siteInfo.ran != null) kvItems.push(['RAN', String(siteInfo.ran)]);
+  if (siteInfo.rest_lsn != null) kvItems.push(['Rest LSN', String(siteInfo.rest_lsn)]);
+  if (siteInfo.callsign) kvItems.push(['Station ID', siteInfo.callsign]);
+  if (siteInfo.category) kvItems.push(['Category', siteInfo.category]);
+  if (Array.isArray(siteInfo.slots) && siteInfo.slots.length) kvItems.push(['Slots', siteInfo.slots.map((x) => `S${x}`).join('/')]);
+  if (Array.isArray(siteInfo.talkgroups) && siteInfo.talkgroups.length) kvItems.push(['Active TGs', siteInfo.talkgroups.slice(0, 6).join(', ')]);
+  if (Array.isArray(siteInfo.sources) && siteInfo.sources.length) kvItems.push(['Radio IDs', siteInfo.sources.slice(0, 5).join(', ')]);
+
+  const freqs = Array.isArray(siteInfo.frequencies) ? siteInfo.frequencies : [];
+  const neighbors = Array.isArray(siteInfo.neighbors) ? siteInfo.neighbors : [];
+  if (!kvItems.length && !freqs.length && !neighbors.length && !siteInfo.is_control_channel) {
+    wrap.classList.add('hidden');
+    wrap.innerHTML = '';
+    return;
+  }
+
+  const ccBadge = siteInfo.is_control_channel
+    ? '<span class="badge badge-blue">CONTROL CHANNEL</span>'
+    : '<span class="badge badge-muted">DIGITAL SITE</span>';
+  const sysBadge = `<strong class="mono small">${esc(siteInfo.system_type || siteInfo.protocol || 'Digital')}</strong>`;
+  const rasBadge = siteInfo.ras ? '<span class="badge badge-amber" title="Restricted Access to System">RAS</span>' : '';
+  const encBadge = siteInfo.encrypted ? '<span class="badge badge-red">ENCRYPTED</span>' : '';
+
+  const kvHtml = kvItems.length
+    ? `<div class="site-kv-grid">${kvItems.map(([k, v]) => `<span class="site-kv"><span class="site-kv-k">${esc(k)}</span><span class="site-kv-v">${esc(v)}</span></span>`).join('')}</div>`
+    : '';
+  const freqHtml = freqs.length
+    ? `<div class="site-subrow"><span class="muted">Channels / Freqs:</span>${freqs.map((f) => `<button type="button" class="site-freq-chip" data-mhz="${esc(f)}" title="Click to tune to ${esc(f)} MHz">${esc(f)} MHz</button>`).join('')}</div>`
+    : '';
+  const nbHtml = neighbors.length
+    ? `<div class="site-subrow"><span class="muted">Neighbors:</span><span class="mono">${neighbors.map((n) => esc(n)).join(' · ')}</span></div>`
+    : '';
+
+  wrap.innerHTML = `<div class="disc-site-hdr">${ccBadge}${sysBadge}${rasBadge}${encBadge}</div>${kvHtml}${freqHtml}${nbHtml}`;
+  wrap.classList.remove('hidden');
+
+  wrap.querySelectorAll('.site-freq-chip').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const mhz = Number(btn.dataset.mhz);
+      if (!Number.isFinite(mhz) || mhz < 1) return;
+      const hz = Math.round(mhz * 1e6);
+      if (state.discoveryBrowse.active) {
+        const bStart = Number(state.discoveryBrowse.start_hz || 0);
+        const bEnd = Number(state.discoveryBrowse.end_hz || 0);
+        const inSpan = bStart > 0 && hz >= bStart + 25000 && hz <= bEnd - 25000;
+        discAudio.ensure();
+        discAudio.reset();
+        updateDiscoveryBrowse(inSpan ? { vfo_hz: hz, audio_enabled: true } : { center_hz: hz, vfo_hz: hz, audio_enabled: true });
+      } else {
+        const mod = document.getElementById('disc-listen-mod')?.value || 'auto';
+        startDiscoveryListen(hz, mod, 12500);
+      }
+    });
+  });
+}
+
 function renderDiscoveryListenBar() {
   const bar = document.getElementById('disc-listen-bar');
   if (!bar) return;
@@ -3569,6 +3643,7 @@ function renderDiscoveryListenBar() {
   if (!active) {
     if (detBadge) detBadge.classList.add('hidden');
     if (muteBtn) muteBtn.classList.add('hidden');
+    renderDiscoverySitePanel(null);
     discAudio.reset();
     drawDiscoverySpectrum();
     return;
@@ -3631,6 +3706,7 @@ function renderDiscoveryListenBar() {
       detBadge.classList.add('hidden');
     }
   }
+  renderDiscoverySitePanel((!isBrowse || db.audio_enabled) ? (src.site_info || null) : null);
   drawDiscoverySpectrum();
 }
 
@@ -3689,16 +3765,25 @@ function renderDiscoveredSignals() {
   }
 
   const badgeFor = (s) => {
+    const si = s.site_info || null;
     const det = s.detected_mode
-      ? ` <span class="badge badge-blue" title="${esc(s.detected_detail || '')}">${esc(String(s.detected_mode).toUpperCase())}${s.detected_ctcss_hz ? ` · PL ${Number(s.detected_ctcss_hz).toFixed(1)}` : (s.detected_detail && !String(s.detected_detail).toLowerCase().includes('analog') ? ` · ${esc(String(s.detected_detail).slice(0, 24))}` : '')}</span>`
+      ? ` <span class="badge badge-blue" title="${esc(s.detected_detail || '')}">${esc(String(s.detected_mode).toUpperCase())}${s.detected_ctcss_hz ? ` · PL ${Number(s.detected_ctcss_hz).toFixed(1)}` : (s.detected_detail && !String(s.detected_detail).toLowerCase().includes('analog') ? ` · ${esc(String(s.detected_detail).slice(0, 32))}` : '')}</span>`
       : '';
+    let siteSub = '';
+    if (si && si.summary) {
+      const extras = [];
+      if (Array.isArray(si.frequencies) && si.frequencies.length) extras.push(`Freqs: ${si.frequencies.join(', ')} MHz`);
+      if (Array.isArray(si.neighbors) && si.neighbors.length) extras.push(`Neighbors: ${si.neighbors.join(', ')}`);
+      const ccTag = si.is_control_channel ? 'CC · ' : '';
+      siteSub = `<div class="disc-site-subline" title="${esc(extras.join(' | ') || si.summary)}">${ccTag}${esc(si.summary)}</div>`;
+    }
     if (s.status === 'rfi') {
       const rfiTip = s.detected_detail ? ` · ${esc(String(s.detected_detail).slice(0, 24))}` : '';
       return `<span class="badge badge-red" title="Rejected by Modulation Gatekeeper">RFI / Birdie${rfiTip}</span>`;
     }
-    if (s.status === 'ignored') return `<span class="badge badge-muted">Hidden</span>${det}`;
-    if (s.known_channel_label) return `<span class="badge badge-blue">Known: ${esc(s.known_channel_label)}</span>`;
-    return `<span class="badge badge-amber">New</span>${det}`;
+    if (s.status === 'ignored') return `<span class="badge badge-muted">Hidden</span>${det}${siteSub}`;
+    if (s.known_channel_label) return `<span class="badge badge-blue">Known: ${esc(s.known_channel_label)}</span>${siteSub}`;
+    return `<span class="badge badge-amber">New</span>${det}${siteSub}`;
   };
 
   const listenFreq = state.discoveryListen && state.discoveryListen.active ? Number(state.discoveryListen.freq_hz) : null;
@@ -3758,7 +3843,7 @@ tbody.querySelectorAll('tr[data-sig-id]').forEach((row) => {
         document.getElementById('disc-mod').value ||
         'nfm';
       const detectedPl = (isActivelyListening && state.discoveryListen.detected_ctcss_hz) || sig.detected_ctcss_hz || null;
-      const bwMap = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+      const bwMap = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, dmr: 12500, p25: 12500, ysf: 12500, digital: 12500, nxdn: 12500, dstar: 12500, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
       const bwHz = bwMap[detectedMod] || sig.est_bandwidth_hz || 12500;
       const plHint = detectedPl ? ` · PL ${Number(detectedPl).toFixed(1)} Hz` : '';
       const defaultLabel = `Disc_${(sig.freq_hz / 1e6).toFixed(4)}`;
@@ -4667,7 +4752,7 @@ document.getElementById('btn-disc-listen-promote').addEventListener('click', asy
   const sig = state.discoveredSignals.find((x) => Math.abs(Number(x.freq_hz) - freqHz) <= 2000);
   const chosenMod = dl.detected_mode || (dl.modulation && dl.modulation !== 'auto' ? dl.modulation : null) || (sig && sig.detected_mode) || 'nfm';
   const chosenPl = dl.detected_ctcss_hz || (sig && sig.detected_ctcss_hz) || null;
-  const bwMap = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
+  const bwMap = { wfm: 200000, lora: 250000, meshtastic: 250000, meshcore: 125000, lorawan: 125000, cdp: 125000, fm: 25000, eas: 25000, dmr: 12500, p25: 12500, ysf: 12500, digital: 12500, nxdn: 12500, dstar: 12500, am: 10000, usb: 3000, lsb: 3000, cw: 2000 };
   const chosenBw = bwMap[chosenMod] || dl.bandwidth_hz || 12500;
   const plHint = chosenPl ? ` · PL ${Number(chosenPl).toFixed(1)} Hz` : '';
   const defaultLabel = `${isBrowse ? 'Browse' : 'Disc'}_${(freqHz / 1e6).toFixed(4)}`;
@@ -4956,6 +5041,16 @@ function connectWS() {
             detected_confidence: msg.confidence != null ? Number(msg.confidence) : null,
           };
           renderDiscoveryListenBar();
+        }
+      } else if (msg.type === 'discovery_site_info') {
+        if (msg.site_info && msg.freq_hz) {
+          if (state.discoveryBrowse.active && Math.abs(Number(state.discoveryBrowse.vfo_hz || 0) - Number(msg.freq_hz)) <= 12500) {
+            state.discoveryBrowse = { ...state.discoveryBrowse, site_info: msg.site_info };
+            renderDiscoveryListenBar();
+          } else if (state.discoveryListen.active && Math.abs(Number(state.discoveryListen.freq_hz || 0) - Number(msg.freq_hz)) <= 12500) {
+            state.discoveryListen = { ...state.discoveryListen, site_info: msg.site_info };
+            renderDiscoveryListenBar();
+          }
         }
       } else if (msg.type === 'discovery_decode') {
         const wrap = document.getElementById('disc-listen-decode-wrap');

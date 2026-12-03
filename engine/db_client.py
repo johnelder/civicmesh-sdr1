@@ -469,6 +469,7 @@ class DBClient:
         detected_detail: Optional[str] = None,
         detected_ctcss_hz: Optional[float] = None,
         detected_confidence: Optional[int] = None,
+        site_info_json: Optional[str] = None,
     ) -> Dict[str, Any]:
         now = utc_now_iso()
         freq_i = int(freq_hz)
@@ -477,9 +478,10 @@ class DBClient:
         bw_i = int(est_bandwidth_hz)
         st = status if status in ("new", "ignored", "rfi") else "new"
         det_mode = str(detected_mode).lower() if detected_mode else None
-        det_detail = str(detected_detail)[:120] if detected_detail else None
+        det_detail = str(detected_detail)[:160] if detected_detail else None
         det_pl = round(float(detected_ctcss_hz), 1) if detected_ctcss_hz is not None else None
         det_conf = int(detected_confidence) if detected_confidence is not None else None
+        site_j = str(site_info_json)[:4000] if site_info_json else None
         with self.connection() as conn:
             existing = conn.execute(
                 "SELECT * FROM discovered_signals WHERE freq_hz = ?", (freq_i,)
@@ -499,10 +501,11 @@ class DBClient:
                         detected_detail = COALESCE(?, detected_detail),
                         detected_ctcss_hz = COALESCE(?, detected_ctcss_hz),
                         detected_confidence = COALESCE(?, detected_confidence),
+                        site_info_json = COALESCE(?, site_info_json),
                         last_seen_at = ?
                     WHERE id = ?
                     """,
-                    (peak_snr, snr_f, nf_f, bw_i, device_id, det_mode, det_detail, det_pl, det_conf, now, existing["id"]),
+                    (peak_snr, snr_f, nf_f, bw_i, device_id, det_mode, det_detail, det_pl, det_conf, site_j, now, existing["id"]),
                 )
                 row = conn.execute(
                     "SELECT * FROM discovered_signals WHERE id = ?", (existing["id"],)
@@ -514,15 +517,39 @@ class DBClient:
                         freq_hz, hit_count, peak_snr_db, last_snr_db, noise_floor_db,
                         est_bandwidth_hz, device_id, status, notes,
                         detected_mode, detected_detail, detected_ctcss_hz, detected_confidence,
-                        first_seen_at, last_seen_at
-                    ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?)
+                        site_info_json, first_seen_at, last_seen_at
+                    ) VALUES (?, 1, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (freq_i, snr_f, snr_f, nf_f, bw_i, device_id, st, det_mode, det_detail, det_pl, det_conf, now, now),
+                    (freq_i, snr_f, snr_f, nf_f, bw_i, device_id, st, det_mode, det_detail, det_pl, det_conf, site_j, now, now),
                 )
                 row = conn.execute(
                     "SELECT * FROM discovered_signals WHERE freq_hz = ?", (freq_i,)
                 ).fetchone()
             return dict(row)
+
+    def update_discovered_site_info(
+        self,
+        freq_hz: int,
+        site_info_json: str,
+        detected_mode: Optional[str] = None,
+        detected_detail: Optional[str] = None,
+    ) -> None:
+        """Enrich an existing discovered_signals entry near freq_hz with decoded control-channel site data."""
+        freq_i = int(freq_hz)
+        site_j = str(site_info_json)[:4000]
+        det_mode = str(detected_mode).lower() if detected_mode else None
+        det_detail = str(detected_detail)[:160] if detected_detail else None
+        with self.connection() as conn:
+            conn.execute(
+                """
+                UPDATE discovered_signals
+                SET site_info_json = ?,
+                    detected_mode = COALESCE(?, detected_mode),
+                    detected_detail = COALESCE(?, detected_detail)
+                WHERE ABS(freq_hz - ?) <= 6250
+                """,
+                (site_j, det_mode, det_detail, freq_i),
+            )
 
     def get_ignored_discovery_freqs(self) -> List[int]:
         with self.connection() as conn:

@@ -241,6 +241,9 @@ class CivicMeshDB {
     if (!discCols.has('detected_confidence')) {
       this.db.exec('ALTER TABLE discovered_signals ADD COLUMN detected_confidence INTEGER DEFAULT NULL');
     }
+    if (!discCols.has('site_info_json')) {
+      this.db.exec('ALTER TABLE discovered_signals ADD COLUMN site_info_json TEXT DEFAULT NULL');
+    }
     const insSetting = this.db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)');
     for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) {
       insSetting.run(k, String(v));
@@ -619,6 +622,7 @@ class CivicMeshDB {
       const match = chs.find((c) => Math.abs(c.freq_hz - s.freq_hz) <= 6250);
       return {
         ...s,
+        site_info: safeJsonParse(s.site_info_json, null),
         known_channel_id: match ? match.id : null,
         known_channel_label: match ? match.label : null,
       };
