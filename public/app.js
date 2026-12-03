@@ -19,6 +19,7 @@ const state = {
   chSortDir: 'asc',
   chSearch: '',
   chFilterGroup: '',
+  groupColorMap: new Map(),
 };
 
 // ---- Helpers ----
@@ -846,8 +847,11 @@ function updateChannelSortIndicators() {
 
 function syncChannelGroupControls() {
   const groups = [...new Set(state.channels.map((c) => (c.group_name || '').trim()).filter(Boolean))].sort((a, b) =>
-    a.localeCompare(b)
+    a.localeCompare(b, undefined, { sensitivity: 'base' })
   );
+  state.groupColorMap = new Map();
+  groups.forEach((g, idx) => state.groupColorMap.set(g, idx % 10));
+
   const dl = document.getElementById('ch-group-list');
   if (dl) {
     dl.innerHTML = groups.map((g) => `<option value="${esc(g)}"></option>`).join('');
@@ -861,6 +865,13 @@ function syncChannelGroupControls() {
       groups.map((g) => `<option value="${esc(g)}">${esc(g)}</option>`).join('');
     sel.value = prev;
   }
+}
+
+function groupPillHtml(groupName) {
+  const g = (groupName || '').trim();
+  if (!g) return '<span class="muted small">—</span>';
+  const idx = state.groupColorMap.has(g) ? state.groupColorMap.get(g) : 0;
+  return `<span class="badge group-pill-${idx}">${esc(g)}</span>`;
 }
 
 function renderChannels() {
@@ -892,7 +903,7 @@ function renderChannels() {
           <strong>${esc(c.label)}</strong>
           ${c.whisper_prompt ? `<div class="small muted" title="${esc(c.whisper_prompt)}" style="max-width:260px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">Prompt: ${esc(c.whisper_prompt)}</div>` : ''}
         </td>
-        <td>${c.group_name ? `<span class="badge badge-blue">${esc(c.group_name)}</span>` : '<span class="muted small">—</span>'}</td>
+        <td>${groupPillHtml(c.group_name)}</td>
         <td>${esc(c.modulation.toUpperCase())} / ${(c.bandwidth_hz / 1000).toFixed(1)} kHz</td>
         <td class="mono">${Number(c.squelch_open_db).toFixed(1)} / ${Number(c.squelch_close_db).toFixed(1)} dB</td>
         <td class="mono">${c.hangtime_ms} ms</td>
