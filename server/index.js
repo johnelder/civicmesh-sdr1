@@ -35,6 +35,7 @@ let dspSocket = null;
 let sttSocket = null;
 let latestTelemetry = { timestamp: null, devices: [], channels: [] };
 let latestDiscovery = { timestamp: null, active: false, devices: [], spectrum: null };
+let latestDiscoveryListen = { active: false, freq_hz: null, modulation: 'nfm', bandwidth_hz: 12500, device_id: null };
 
 function broadcastUI(payload) {
   const raw = JSON.stringify(payload);
@@ -102,6 +103,18 @@ wss.on('connection', (ws, req) => {
           broadcastUI(msg);
         } else if (msg.type === 'discovery_hit') {
           broadcastUI(msg);
+        } else if (msg.type === 'discovery_audio' || msg.type === 'discovery_decode') {
+          broadcastUI(msg);
+        } else if (msg.type === 'discovery_listen_status') {
+          latestDiscoveryListen = {
+            active: Boolean(msg.active),
+            freq_hz: msg.freq_hz ? Number(msg.freq_hz) : null,
+            modulation: msg.modulation || 'nfm',
+            bandwidth_hz: msg.bandwidth_hz ? Number(msg.bandwidth_hz) : 12500,
+            device_id: msg.device_id ? Number(msg.device_id) : null,
+            device_label: msg.device_label || '',
+          };
+          broadcastUI({ type: 'discovery_listen_status', listen: latestDiscoveryListen });
         } else if (msg.type === 'calibration_complete') {
           broadcastUI({ ...msg, channels: db.listChannels() });
         } else if (msg.type === 'schedule_updated') {
@@ -154,6 +167,7 @@ wss.on('connection', (ws, req) => {
         workers: supervisor.getStatus(),
         telemetry: latestTelemetry,
         discovery: latestDiscovery,
+        discovery_listen: latestDiscoveryListen,
         stats: db.getStats(),
       })
     );
@@ -373,8 +387,13 @@ app.post('/api/channels/import', (req, res) => {
 app.post('/api/channels', (req, res) => {
   try {
     const channel = db.createChannel(req.body || {});
+    const removedDisc = db.deleteDiscoveredSignalsNearFreq(channel.freq_hz);
     sendToDSP({ cmd: 'update_channels' });
     broadcastUI({ type: 'channels_updated', channels: db.listChannels() });
+    if (removedDisc > 0) {
+      sendToDSP({ cmd: 'update_discovery' });
+      broadcastUI({ type: 'discovery_updated' });
+    }
     res.status(201).json({ channel });
   } catch (err) {
     res.status(400).json({ error: err.message });
@@ -486,17 +505,84 @@ app.get('/api/transcriptions/export', (req, res) => {
 
 // ---- Discovery ----
 app.get('/api/discovery/signals', (req, res) => {
-  const { status = '', sort = 'last_seen', limit = 250 } = req.query;
+  const { status = '', show_ignored = '0', sort = 'last_seen', limit = 250 } = req.query;
+  const showIgnored = show_ignored === '1' || show_ignored === 'true';
   res.json({
-    signals: db.listDiscoveredSignals({ status, sort, limit }),
+    signals: db.listDiscoveredSignals({ status, showIgnored, sort, limit }),
+    hidden_count: db.countIgnoredDiscoveredSignals(),
     discovery: latestDiscovery,
+    listen: latestDiscoveryListen,
   });
+});
+
+app.post('/api/discovery/listen', (req, res) => {
+  const body = req.body || {};
+  const freqHz = Math.round(Number(body.freq_hz));
+  if (!Number.isFinite(freqHz) || freqHz < 100000) {
+    return res.status(400).json({ error: 'Invalid freq_hz' });
+  }
+  const modulation = String(body.modulation || 'nfm').toLowerCase().trim();
+  const bandwidthHz = Math.max(2000, Math.min(50000, Math.round(Number(body.bandwidth_hz || 12500))));
+  const requestedDevId = body.device_id ? Number(body.device_id) : null;
+
+  const devices = db.listDevices();
+  let discDev = devices.find((d) => d.role === 'discovery' && d.enabled);
+  if (!discDev && requestedDevId) {
+    const cand = devices.find((d) => Number(d.id) === requestedDevId);
+    if (cand && (!cand.enabled || cand.role === 'standby' || cand.role === 'discovery')) {
+      discDev = db.updateDevice(cand.id, { enabled: 1, role: 'discovery' });
+      sendToDSP({ cmd: 'reload_plan', device_id: cand.id });
+      broadcastUI({ type: 'devices_updated', devices: db.listDevices() });
+    }
+  }
+  if (!discDev) {
+    return res.status(400).json({
+      error: 'No SDR is currently assigned to Discovery. Select a tuner above and click "Start Sweep" first.',
+    });
+  }
+
+  latestDiscoveryListen = {
+    active: true,
+    freq_hz: freqHz,
+    modulation,
+    bandwidth_hz: bandwidthHz,
+    device_id: discDev.id,
+    device_label: discDev.label,
+  };
+  sendToDSP({
+    cmd: 'discovery_listen',
+    device_id: discDev.id,
+    freq_hz: freqHz,
+    modulation,
+    bandwidth_hz: bandwidthHz,
+  });
+  broadcastUI({ type: 'discovery_listen_status', listen: latestDiscoveryListen });
+  res.json({ ok: true, listen: latestDiscoveryListen });
+});
+
+app.post('/api/discovery/listen/stop', (_req, res) => {
+  latestDiscoveryListen = {
+    active: false,
+    freq_hz: null,
+    modulation: latestDiscoveryListen.modulation || 'nfm',
+    bandwidth_hz: 12500,
+    device_id: null,
+    device_label: '',
+  };
+  sendToDSP({ cmd: 'discovery_listen_stop' });
+  broadcastUI({ type: 'discovery_listen_status', listen: latestDiscoveryListen });
+  res.json({ ok: true, listen: latestDiscoveryListen });
 });
 
 app.patch('/api/discovery/signals/:id', (req, res) => {
   const id = Number(req.params.id);
   const updated = db.updateDiscoveredSignal(id, req.body || {});
   if (!updated) return res.status(404).json({ error: 'Signal not found' });
+  if (updated.status === 'ignored' && latestDiscoveryListen.active && Math.abs(latestDiscoveryListen.freq_hz - updated.freq_hz) <= 6250) {
+    latestDiscoveryListen = { ...latestDiscoveryListen, active: false, freq_hz: null };
+    sendToDSP({ cmd: 'discovery_listen_stop' });
+    broadcastUI({ type: 'discovery_listen_status', listen: latestDiscoveryListen });
+  }
   sendToDSP({ cmd: 'update_discovery' });
   broadcastUI({ type: 'discovery_updated' });
   res.json({ signal: updated });
@@ -520,11 +606,19 @@ app.post('/api/discovery/signals/:id/promote', (req, res) => {
       enabled: body.enabled === undefined ? 1 : body.enabled ? 1 : 0,
       cw_filter: body.cw_filter === undefined ? 1 : body.cw_filter ? 1 : 0,
     });
-    const updatedSig = db.updateDiscoveredSignal(id, { status: 'promoted' });
+    // Remove promoted frequency from discovery list
+    db.deleteDiscoveredSignal(id);
+    db.deleteDiscoveredSignalsNearFreq(sig.freq_hz);
+    if (latestDiscoveryListen.active && Math.abs(latestDiscoveryListen.freq_hz - sig.freq_hz) <= 6250) {
+      latestDiscoveryListen = { ...latestDiscoveryListen, active: false, freq_hz: null };
+      sendToDSP({ cmd: 'discovery_listen_stop' });
+      broadcastUI({ type: 'discovery_listen_status', listen: latestDiscoveryListen });
+    }
     sendToDSP({ cmd: 'update_channels' });
+    sendToDSP({ cmd: 'update_discovery' });
     broadcastUI({ type: 'channels_updated', channels: db.listChannels() });
     broadcastUI({ type: 'discovery_updated' });
-    res.status(201).json({ channel, signal: updatedSig });
+    res.status(201).json({ channel, removed_signal_id: id });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }

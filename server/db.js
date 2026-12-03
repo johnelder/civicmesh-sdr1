@@ -566,12 +566,17 @@ class CivicMeshDB {
   }
 
   // ---- Discovery Signals ----
-  listDiscoveredSignals({ status = '', sort = 'last_seen', limit = 250 } = {}) {
+  listDiscoveredSignals({ status = '', showIgnored = false, sort = 'last_seen', limit = 250 } = {}) {
+    // Clean up any legacy 'promoted' rows so promoted frequencies stay removed from discovery
+    this.db.prepare("DELETE FROM discovered_signals WHERE status = 'promoted'").run();
+
     const where = [];
     const params = [];
     if (status && status !== 'all') {
       where.push('status = ?');
       params.push(status);
+    } else if (!showIgnored) {
+      where.push("status != 'ignored'");
     }
     const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
     const orderMap = {
@@ -597,6 +602,21 @@ class CivicMeshDB {
         known_channel_label: match ? match.label : null,
       };
     });
+  }
+
+  countIgnoredDiscoveredSignals() {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM discovered_signals WHERE status = 'ignored'")
+      .get();
+    return row ? Number(row.cnt || 0) : 0;
+  }
+
+  deleteDiscoveredSignalsNearFreq(freqHz, toleranceHz = 6250) {
+    const f = Math.round(Number(freqHz));
+    if (!Number.isFinite(f)) return 0;
+    return this.db
+      .prepare('DELETE FROM discovered_signals WHERE ABS(freq_hz - ?) <= ?')
+      .run(f, Math.round(Number(toleranceHz) || 6250)).changes;
   }
 
   getDiscoveredSignal(id) {

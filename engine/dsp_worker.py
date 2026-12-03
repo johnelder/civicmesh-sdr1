@@ -16,6 +16,7 @@ Features:
 
 import argparse
 import asyncio
+import base64
 import fcntl
 import gc
 import glob
@@ -1475,6 +1476,53 @@ class FFTChannelizer:
 
         return completed_clips
 
+    def extract_baseband_single(self, iq_samples: np.ndarray) -> np.ndarray:
+        """Extract raw complex64 baseband IQ for channel 0 without running squelch state machine
+        (used by live open-squelch Discovery Audio Monitor)."""
+        if iq_samples.size == 0 or not self.ch_specs:
+            return np.empty(0, dtype=np.complex64)
+
+        buf = np.concatenate((self.overlap_tail, iq_samples.astype(np.complex64, copy=False)))
+        n_total = buf.size
+        if n_total < self.n_fft:
+            self.overlap_tail = buf
+            return np.empty(0, dtype=np.complex64)
+
+        n_frames = (n_total - self.n_fft) // self.hop_in + 1
+        consumed = n_frames * self.hop_in
+        self.overlap_tail = buf[consumed:].copy()
+
+        itemsize = buf.strides[0]
+        frames = np.lib.stride_tricks.as_strided(
+            buf,
+            shape=(n_frames, self.n_fft),
+            strides=(self.hop_in * itemsize, itemsize),
+        )
+        spectrum = sp_fft.fft(frames, axis=1, workers=1)
+        frame_idx = (self.frame_mod4 + np.arange(n_frames, dtype=np.int64)) & 3
+        self.frame_mod4 = int((self.frame_mod4 + n_frames) & 3)
+
+        q_start = (self.k_out - self.hop_out) // 2
+        q_end = q_start + self.hop_out
+        n_out = n_frames * self.hop_out
+        sample_idx = np.arange(n_out, dtype=np.float32)
+
+        spec = self.ch_specs[0]
+        x_ch = spectrum[:, spec["bin_indices"]] * spec["h_mask"]
+        b_mod4 = spec["b_k"] & 3
+        if b_mod4 != 0:
+            x_ch *= self._phase4_lut[(b_mod4 * frame_idx) & 3][:, None]
+
+        y_frames = sp_fft.ifft(x_ch, axis=1, workers=1)
+        y_valid = y_frames[:, q_start:q_end].reshape(-1)
+        omega = spec["omega_res"]
+        if abs(omega) > 1e-12:
+            phases = spec["rotor_phase"] + omega * sample_idx
+            rotor = np.exp(1j * phases).astype(np.complex64)
+            y_valid = y_valid * rotor
+            spec["rotor_phase"] = float((spec["rotor_phase"] + omega * n_out) % (2.0 * np.pi))
+        return y_valid
+
     def flush_all(self) -> List[Dict[str, Any]]:
         clips = []
         for spec in self.ch_specs:
@@ -2280,10 +2328,27 @@ class DiscoveryThread(threading.Thread):
         self.cfg: Dict[str, Any] = {}
         self.known_freqs: List[int] = []
         self.ignored_freqs: set = set()
+        self.listen_cfg: Optional[Dict[str, Any]] = None
+        self.listen_changed = threading.Event()
         self.reload_config(reset_traces=True)
 
     def stop(self) -> None:
         self.stop_event.set()
+        self.listen_changed.set()
+
+    def start_listen(self, freq_hz: int, modulation: str = "nfm", bandwidth_hz: int = 12500) -> None:
+        with self.cfg_lock:
+            self.listen_cfg = {
+                "freq_hz": int(freq_hz),
+                "modulation": str(modulation or "nfm").lower(),
+                "bandwidth_hz": int(bandwidth_hz or 12500),
+            }
+        self.listen_changed.set()
+
+    def stop_listen(self) -> None:
+        with self.cfg_lock:
+            self.listen_cfg = None
+        self.listen_changed.set()
 
     def reload_config(self, reset_traces: bool = False) -> None:
         settings = self.db.get_settings()
@@ -2349,6 +2414,232 @@ class DiscoveryThread(threading.Thread):
             pos += hop_step
         return centers
 
+    def _run_listen_loop(
+        self,
+        sdr: Any,
+        rx_stream: Any,
+        actual_sr: int,
+        listen_cfg: Dict[str, Any],
+    ) -> None:
+        """Pause wideband sweep, park on listen_cfg['freq_hz'], and stream live demodulated
+        16 kHz PCM16 audio (plus live multimon-ng / dsd-fme decodes) over WebSocket."""
+        freq_hz = int(listen_cfg["freq_hz"])
+        mod = str(listen_cfg.get("modulation") or "nfm").lower()
+        bw_defaults = {
+            "nfm": 12500, "fm": 25000, "am": 10000, "usb": 3000, "lsb": 3000, "cw": 2000,
+            "pocsag": 12500, "aprs": 12500, "eas": 25000,
+            "dmr": 12500, "p25": 12500, "nxdn": 12500, "ysf": 12500, "dstar": 12500, "digital": 12500,
+        }
+        bw_hz = int(listen_cfg.get("bandwidth_hz") or bw_defaults.get(mod, 12500))
+        if mod in ("usb", "lsb", "cw", "fm", "eas"):
+            bw_hz = bw_defaults.get(mod, bw_hz)
+
+        center_hz = freq_hz + 25_000  # Avoid Zero-IF DC spike
+        self.current_center_hz = center_hz
+        sdr.setFrequency(SOAPY_SDR_RX, 0, float(center_hz))
+
+        # Flush 60 ms settling IQ
+        flush_buf = np.empty(min(32_768, max(8192, int(actual_sr * 0.02))), dtype=np.complex64)
+        flushed = 0
+        flush_target = int(actual_sr * 0.06)
+        t_fl = time.monotonic()
+        while flushed < flush_target and (time.monotonic() - t_fl) < 0.3 and not self.stop_event.is_set():
+            r = sdr.readStream(rx_stream, [flush_buf], len(flush_buf), timeoutUs=100_000)
+            if r.ret > 0:
+                flushed += int(r.ret)
+
+        virtual_ch = {
+            "id": 0,
+            "freq_hz": freq_hz,
+            "label": f"Listen_{freq_hz / 1e6:.4f}",
+            "modulation": mod,
+            "bandwidth_hz": bw_hz,
+            "squelch_open_db": 0.0,
+            "squelch_close_db": 0.0,
+            "hangtime_ms": 1000,
+            "cw_filter": 0,
+        }
+        chz = FFTChannelizer(
+            sample_rate=actual_sr,
+            center_hz=center_hz,
+            channels=[virtual_ch],
+            pre_trigger_ms=0,
+            min_tx_ms=200,
+            device_id=self.device_id,
+        )
+        pipe = chz.pipelines[0]
+        pipe.state = "recording"  # Keep open-squelch CTCSS + digital buffers active
+
+        if self.event_callback:
+            self.event_callback(
+                {
+                    "type": "discovery_listen_status",
+                    "active": True,
+                    "freq_hz": freq_hz,
+                    "modulation": mod,
+                    "bandwidth_hz": bw_hz,
+                    "device_id": self.device_id,
+                    "device_label": self.device_cfg["label"],
+                }
+            )
+        log.info(
+            "Discovery tuner %d listening live on %.4f MHz (%s, BW %d Hz)",
+            self.device_id,
+            freq_hz / 1e6,
+            mod.upper(),
+            bw_hz,
+        )
+
+        read_len = min(131_072, max(16_384, int(actual_sr * 0.04)))
+        read_len = (read_len // 1024) * 1024
+        iq_buf = np.empty(read_len, dtype=np.complex64)
+        out_accum = np.empty(0, dtype=np.float32)
+        chunk_samples = 1600  # 100 ms @ 16 kHz
+
+        is_digital_text = mod in DIGITAL_TEXT_MODES
+        is_digital_voice = mod in DIGITAL_VOICE_MODES
+        decode_busy = threading.Lock()
+        last_dv_voice_mono = [0.0]
+
+        def _emit_pcm_chunk(pcm_f32: np.ndarray, source: str = "analog") -> None:
+            if not self.event_callback or pcm_f32.size == 0:
+                return
+            pcm16 = (np.clip(pcm_f32, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+            self.event_callback(
+                {
+                    "type": "discovery_audio",
+                    "freq_hz": freq_hz,
+                    "modulation": mod,
+                    "source": source,
+                    "sample_rate": AUDIO_RATE,
+                    "pcm16_b64": base64.b64encode(pcm16).decode("ascii"),
+                    "snr_db": round(float(pipe.snr_db), 1),
+                    "rssi_db": round(float(pipe.rssi_db), 1),
+                    "noise_floor_db": round(float(pipe.noise_floor_db), 1),
+                    "ctcss_hz": pipe.detected_ctcss_hz,
+                }
+            )
+
+        def _bg_decode_text(buf_22k: np.ndarray) -> None:
+            try:
+                txt, _ = run_multimon_ng(mod, buf_22k)
+                if txt and self.event_callback:
+                    self.event_callback(
+                        {
+                            "type": "discovery_decode",
+                            "freq_hz": freq_hz,
+                            "modulation": mod,
+                            "text": txt,
+                            "timestamp": utc_now_iso(),
+                        }
+                    )
+            finally:
+                decode_busy.release()
+
+        def _bg_decode_voice(buf_48k: np.ndarray) -> None:
+            try:
+                v16, meta, is_enc, proto, had_sync = run_dsd_fme(mod, buf_48k, bw_hz)
+                if v16 is not None and v16.size >= 800:
+                    last_dv_voice_mono[0] = time.monotonic()
+                    for pos in range(0, v16.size, chunk_samples):
+                        seg = v16[pos : pos + chunk_samples]
+                        if seg.size > 0:
+                            _emit_pcm_chunk(seg, source="dsd-fme")
+                    if self.event_callback:
+                        self.event_callback(
+                            {
+                                "type": "discovery_decode",
+                                "freq_hz": freq_hz,
+                                "modulation": mod,
+                                "text": f"[Voice] {meta or proto}",
+                                "timestamp": utc_now_iso(),
+                            }
+                        )
+                elif (is_enc or had_sync) and self.event_callback:
+                    msg = f"[Encrypted {proto}] {meta}" if is_enc else f"[{proto} Sync/Data] {meta or 'No voice frames'}"
+                    self.event_callback(
+                        {
+                            "type": "discovery_decode",
+                            "freq_hz": freq_hz,
+                            "modulation": mod,
+                            "text": msg.strip(),
+                            "timestamp": utc_now_iso(),
+                        }
+                    )
+            finally:
+                decode_busy.release()
+
+        try:
+            while not self.stop_event.is_set() and not self.listen_changed.is_set():
+                sr_res = sdr.readStream(rx_stream, [iq_buf], read_len, timeoutUs=250_000)
+                if sr_res.ret <= 0:
+                    if sr_res.ret == getattr(SoapySDR, "SOAPY_SDR_OVERFLOW", -4):
+                        self.overflow_count += 1
+                    continue
+
+                y_bb = chz.extract_baseband_single(iq_buf[: sr_res.ret])
+                if y_bb.size == 0:
+                    continue
+
+                power = float(np.mean(y_bb.real * y_bb.real + y_bb.imag * y_bb.imag))
+                pipe.rssi_db = 10.0 * math.log10(power + 1e-12)
+                pipe.noise_history.append(pipe.rssi_db)
+                pipe.noise_floor_db = (
+                    float(np.percentile(pipe.noise_history, 25))
+                    if len(pipe.noise_history) >= 3
+                    else pipe.rssi_db
+                )
+                pipe.snr_db = pipe.rssi_db - pipe.noise_floor_db
+
+                audio_16k = pipe._demodulate(y_bb)
+                if audio_16k.size > 0:
+                    out_accum = np.concatenate((out_accum, audio_16k)) if out_accum.size else audio_16k
+
+                # Stream 100 ms PCM16 chunks; for digital voice attenuate raw buzz when DSD isn't actively voicing
+                while out_accum.size >= chunk_samples:
+                    seg = out_accum[:chunk_samples]
+                    out_accum = out_accum[chunk_samples:]
+                    if is_digital_voice:
+                        if (time.monotonic() - last_dv_voice_mono[0]) > 1.8:
+                            _emit_pcm_chunk(seg * 0.22, source="raw")
+                    else:
+                        _emit_pcm_chunk(seg, source="analog")
+
+                # Trigger background digital data decode every ~1.5 s
+                if is_digital_text and pipe.digital_chunks_22k:
+                    total_22k = sum(c.size for c in pipe.digital_chunks_22k)
+                    if total_22k >= int(MULTIMON_RATE * 1.5):
+                        buf_22k = np.concatenate(pipe.digital_chunks_22k)
+                        pipe.digital_chunks_22k = []
+                        if decode_busy.acquire(blocking=False):
+                            threading.Thread(target=_bg_decode_text, args=(buf_22k,), daemon=True).start()
+
+                # Trigger background digital voice decode every ~1.2 s
+                if is_digital_voice and pipe.digital_voice_chunks_48k:
+                    total_48k = sum(c.size for c in pipe.digital_voice_chunks_48k)
+                    if total_48k >= int(DSD_RATE * 1.2):
+                        buf_48k = np.concatenate(pipe.digital_voice_chunks_48k)
+                        pipe.digital_voice_chunks_48k = []
+                        if decode_busy.acquire(blocking=False):
+                            threading.Thread(target=_bg_decode_voice, args=(buf_48k,), daemon=True).start()
+        finally:
+            self.listen_changed.clear()
+            with self.cfg_lock:
+                still_listening = self.listen_cfg is not None
+            if not still_listening and self.event_callback:
+                self.event_callback(
+                    {
+                        "type": "discovery_listen_status",
+                        "active": False,
+                        "freq_hz": None,
+                        "modulation": mod,
+                        "bandwidth_hz": bw_hz,
+                        "device_id": self.device_id,
+                        "device_label": self.device_cfg["label"],
+                    }
+                )
+            log.info("Discovery tuner %d exited live listen on %.4f MHz", self.device_id, freq_hz / 1e6)
+
     def run(self) -> None:
         sdr = None
         rx_stream = None
@@ -2398,6 +2689,12 @@ class DiscoveryThread(threading.Thread):
             local_buf = np.empty(read_chunk, dtype=np.complex64)
 
             while not self.stop_event.is_set():
+                with self.cfg_lock:
+                    lc = dict(self.listen_cfg) if self.listen_cfg else None
+                if lc is not None:
+                    self._run_listen_loop(sdr, rx_stream, actual_sr, lc)
+                    continue
+
                 with self.cfg_lock:
                     cfg = dict(self.cfg)
                     known_freqs = list(self.known_freqs)
@@ -2519,10 +2816,10 @@ class DiscoveryThread(threading.Thread):
                         }
                     )
 
-                # Honor remaining dwell pacing if FFT finished early
+                # Honor remaining dwell pacing if FFT finished early (interrupt immediately on listen request!)
                 elapsed = time.monotonic() - t_start
-                if elapsed < dwell_sec and not self.stop_event.is_set():
-                    self.stop_event.wait(min(0.5, dwell_sec - elapsed))
+                if elapsed < dwell_sec and not self.stop_event.is_set() and not self.listen_changed.is_set():
+                    self.listen_changed.wait(min(0.5, dwell_sec - elapsed))
 
                 hop_idx = (hop_idx + 1) % len(centers)
 
@@ -3510,6 +3807,31 @@ class DSPManager:
             self.push_ws_event({"type": "plan_updated", "plan": plan})
         elif cmd == "update_discovery":
             await asyncio.to_thread(self.reload_discovery_configs)
+        elif cmd == "discovery_listen":
+            freq_hz = msg.get("freq_hz")
+            mod = str(msg.get("modulation") or "nfm").lower()
+            bw = int(msg.get("bandwidth_hz") or 12500)
+            dev_id = msg.get("device_id")
+            if freq_hz:
+                def _start_listen():
+                    with self.lock:
+                        dt = (
+                            self.discovery_threads.get(int(dev_id))
+                            if dev_id is not None and int(dev_id) in self.discovery_threads
+                            else next(iter(self.discovery_threads.values()), None)
+                        )
+                    if dt is not None:
+                        dt.start_listen(int(freq_hz), mod, bw)
+                    else:
+                        log.warning("discovery_listen requested but no DiscoveryThread active")
+                await asyncio.to_thread(_start_listen)
+        elif cmd == "discovery_listen_stop":
+            def _stop_listen():
+                with self.lock:
+                    dts = list(self.discovery_threads.values())
+                for dt in dts:
+                    dt.stop_listen()
+            await asyncio.to_thread(_stop_listen)
         elif cmd in ("reload_plan", "update_channels", "update_settings", "start_device", "toggle_device"):
             plan = await asyncio.to_thread(self.reload_plan)
             self.push_ws_event({"type": "plan_updated", "plan": plan})

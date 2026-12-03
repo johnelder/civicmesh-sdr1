@@ -18,7 +18,9 @@ const state = {
   zoomedChannelId: null,
   zoomGraphWin: '60s',
   discovery: { active: false, bins_db: [], max_hold_db: [] },
+  discoveryListen: { active: false, freq_hz: null, modulation: 'nfm', bandwidth_hz: 12500, device_id: null, device_label: '' },
   discoveredSignals: [],
+  discoveredHiddenCount: 0,
   schedules: [],
   localMaxHold: null,
   selectedTxIds: new Set(),
@@ -1942,26 +1944,152 @@ function drawDiscoverySpectrum() {
   ctx.restore();
 }
 
+// ---- Live Discovery Web Audio Player ----
+const discAudio = {
+  ctx: null,
+  gainNode: null,
+  nextTime: 0,
+  ensure() {
+    if (!this.ctx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      this.ctx = new AC({ sampleRate: 16000 });
+      this.gainNode = this.ctx.createGain();
+      const volSlider = document.getElementById('disc-listen-vol');
+      this.gainNode.gain.value = volSlider ? Number(volSlider.value) / 100 : 0.9;
+      this.gainNode.connect(this.ctx.destination);
+      this.nextTime = 0;
+    }
+    if (this.ctx.state === 'suspended') {
+      this.ctx.resume().catch(() => { });
+    }
+    return this.ctx;
+  },
+  setVolume(v) {
+    if (this.gainNode) this.gainNode.gain.value = Math.max(0, Math.min(2.0, Number(v)));
+  },
+  reset() {
+    this.nextTime = 0;
+  },
+  enqueuePcm16Base64(b64, sampleRate = 16000) {
+    if (!state.discoveryListen.active || !b64) return;
+    const ctx = this.ensure();
+    if (!ctx) return;
+    try {
+      const bin = atob(b64);
+      const nSamples = Math.floor(bin.length / 2);
+      if (nSamples <= 0) return;
+      const buf = ctx.createBuffer(1, nSamples, sampleRate);
+      const ch = buf.getChannelData(0);
+      for (let i = 0; i < nSamples; i++) {
+        let s = bin.charCodeAt(i * 2) | (bin.charCodeAt(i * 2 + 1) << 8);
+        if (s >= 0x8000) s -= 0x10000;
+        ch[i] = s / 32768.0;
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(this.gainNode);
+      const now = ctx.currentTime;
+      if (this.nextTime < now + 0.02 || this.nextTime > now + 0.55) {
+        this.nextTime = now + 0.12;
+      }
+      src.start(this.nextTime);
+      this.nextTime += buf.duration;
+    } catch {
+      // ignore malformed chunk
+    }
+  },
+};
+
+function renderDiscoveryListenBar() {
+  const bar = document.getElementById('disc-listen-bar');
+  if (!bar) return;
+  const dl = state.discoveryListen || {};
+  const active = Boolean(dl.active && dl.freq_hz);
+  bar.classList.toggle('hidden', !active);
+  if (!active) {
+    discAudio.reset();
+    return;
+  }
+  document.getElementById('disc-listen-freq').textContent = fmtMHz(dl.freq_hz);
+  document.getElementById('disc-listen-dev').textContent = dl.device_label
+    ? `Tuner: ${dl.device_label} (wideband sweep paused while listening)`
+    : 'Wideband sweep paused while listening';
+  const modSel = document.getElementById('disc-listen-mod');
+  if (modSel && dl.modulation && modSel.value !== dl.modulation) {
+    modSel.value = dl.modulation;
+  }
+}
+
+async function startDiscoveryListen(freqHz, modulation, bandwidthHz = 12500) {
+  discAudio.ensure();
+  discAudio.reset();
+  const mod = modulation || document.getElementById('disc-mod')?.value || 'nfm';
+  const devId = document.getElementById('disc-device-select')?.value || '';
+  try {
+    const res = await api('/api/discovery/listen', {
+      method: 'POST',
+      body: JSON.stringify({
+        freq_hz: Number(freqHz),
+        modulation: mod,
+        bandwidth_hz: Number(bandwidthHz || 12500),
+        device_id: devId ? Number(devId) : undefined,
+      }),
+    });
+    state.discoveryListen = res.listen || { active: true, freq_hz: Number(freqHz), modulation: mod, bandwidth_hz: Number(bandwidthHz || 12500) };
+    document.getElementById('disc-listen-meta').textContent = 'Tuning SDR...';
+    const decWrap = document.getElementById('disc-listen-decode-wrap');
+    if (decWrap) {
+      decWrap.classList.add('hidden');
+      document.getElementById('disc-listen-decode-text').textContent = '';
+    }
+    renderDiscoveryListenBar();
+    renderDiscoveredSignals();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function stopDiscoveryListen() {
+  try {
+    await api('/api/discovery/listen/stop', { method: 'POST' });
+  } catch {
+    // ignore
+  }
+  state.discoveryListen = { active: false, freq_hz: null, modulation: state.discoveryListen.modulation || 'nfm', bandwidth_hz: 12500, device_id: null, device_label: '' };
+  discAudio.reset();
+  renderDiscoveryListenBar();
+  renderDiscoveredSignals();
+}
+
 function renderDiscoveredSignals() {
   const tbody = document.getElementById('disc-tbody');
   document.getElementById('disc-count').textContent = String(state.discoveredSignals.length);
+  const hidEl = document.getElementById('disc-hidden-count');
+  if (hidEl) hidEl.textContent = String(state.discoveredHiddenCount || 0);
 
   if (!state.discoveredSignals.length) {
-    tbody.innerHTML = '<tr><td colspan="7" class="empty-state">No signals match this filter yet. Start a Discovery sweep above.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="7" class="empty-state">No discovered signals yet. Start a Discovery sweep above.</td></tr>';
     return;
   }
 
   const badgeFor = (s) => {
-    if (s.status === 'promoted') return '<span class="badge badge-green">Promoted</span>';
-    if (s.status === 'ignored') return '<span class="badge badge-muted">Ignored</span>';
+    if (s.status === 'ignored') return '<span class="badge badge-muted">Hidden</span>';
     if (s.known_channel_label) return `<span class="badge badge-blue">Known: ${esc(s.known_channel_label)}</span>`;
     return '<span class="badge badge-amber">New</span>';
   };
 
+  const listenFreq = state.discoveryListen && state.discoveryListen.active ? Number(state.discoveryListen.freq_hz) : null;
+
   tbody.innerHTML = state.discoveredSignals
-    .map(
-      (s) => `
-    <tr data-sig-id="${s.id}">
+    .map((s) => {
+      const isListening = listenFreq !== null && Math.abs(listenFreq - Number(s.freq_hz)) <= 2000;
+      const rowCls = [
+        s.status === 'ignored' ? 'disc-row-ignored' : '',
+        isListening ? 'disc-row-listening' : '',
+      ].filter(Boolean).join(' ');
+      return `
+        < tr data - sig - id="${s.id}" class= "${rowCls}" >
       <td class="mono"><strong>${fmtMHz(s.freq_hz)}</strong></td>
       <td>${badgeFor(s)}</td>
       <td class="mono">${s.hit_count}</td>
@@ -1972,73 +2100,94 @@ function renderDiscoveredSignals() {
       <td class="mono">${(Number(s.est_bandwidth_hz || 12500) / 1000).toFixed(1)} kHz</td>
       <td class="small mono">${esc(fmtTime(s.last_seen_at))}</td>
       <td style="white-space:nowrap">
-        ${s.status !== 'promoted' && !s.known_channel_id ? '<button class="btn btn-primary btn-sm btn-disc-promote">+ Add Channel</button>' : ''}
+        <button class="btn ${isListening ? 'btn-success' : 'btn-secondary'} btn-sm btn-disc-listen" title="Listen live without adding as a channel">${isListening ? 'Listening...' : 'Listen'}</button>
+        ${!s.known_channel_id ? '<button class="btn btn-primary btn-sm btn-disc-promote">+ Add Channel</button>' : ''}
         <button class="btn btn-secondary btn-sm btn-disc-ignore">${s.status === 'ignored' ? 'Unignore' : 'Ignore'}</button>
         <button class="btn btn-danger btn-sm btn-disc-del">Delete</button>
       </td>
-    </tr>`
-    )
+    </tr>`;
+})
     .join('');
 
-  tbody.querySelectorAll('tr[data-sig-id]').forEach((row) => {
-    const id = Number(row.dataset.sigId);
-    const sig = state.discoveredSignals.find((x) => x.id === id);
+tbody.querySelectorAll('tr[data-sig-id]').forEach((row) => {
+  const id = Number(row.dataset.sigId);
+  const sig = state.discoveredSignals.find((x) => x.id === id);
 
-    const promoteBtn = row.querySelector('.btn-disc-promote');
-    if (promoteBtn) {
-      promoteBtn.addEventListener('click', async () => {
-        const defaultLabel = `Disc_${(sig.freq_hz / 1e6).toFixed(4)}`;
-        const label = prompt(`Channel label for ${fmtMHz(sig.freq_hz)}:`, defaultLabel);
-        if (label === null) return;
-        try {
-          await api(`/api/discovery/signals/${id}/promote`, {
-            method: 'POST',
-            body: JSON.stringify({
-              label: label.trim() || defaultLabel,
-              modulation: document.getElementById('disc-mod').value || 'nfm',
-            }),
-          });
-          toast(`Promoted ${fmtMHz(sig.freq_hz)} to Channel Manager!`);
-          await Promise.all([loadChannels(), loadDiscoveredSignals()]);
-        } catch (err) {
-          toast(err.message, true);
-        }
-      });
+  row.querySelector('.btn-disc-listen').addEventListener('click', async () => {
+    const isListening =
+      state.discoveryListen.active && Math.abs(Number(state.discoveryListen.freq_hz) - Number(sig.freq_hz)) <= 2000;
+    if (isListening) {
+      await stopDiscoveryListen();
+    } else {
+      const mod = document.getElementById('disc-listen-mod')?.value || document.getElementById('disc-mod')?.value || 'nfm';
+      await startDiscoveryListen(sig.freq_hz, mod, sig.est_bandwidth_hz || 12500);
     }
-
-    row.querySelector('.btn-disc-ignore').addEventListener('click', async () => {
-      const nextStatus = sig.status === 'ignored' ? 'new' : 'ignored';
-      try {
-        await api(`/api/discovery/signals/${id}`, {
-          method: 'PATCH',
-          body: JSON.stringify({ status: nextStatus }),
-        });
-        toast(nextStatus === 'ignored' ? `Locked out ${fmtMHz(sig.freq_hz)}` : `Restored ${fmtMHz(sig.freq_hz)}`);
-        await loadDiscoveredSignals();
-      } catch (err) {
-        toast(err.message, true);
-      }
-    });
-
-    row.querySelector('.btn-disc-del').addEventListener('click', async () => {
-      try {
-        await api(`/api/discovery/signals/${id}`, { method: 'DELETE' });
-        await loadDiscoveredSignals();
-      } catch (err) {
-        toast(err.message, true);
-      }
-    });
   });
+
+  const promoteBtn = row.querySelector('.btn-disc-promote');
+  if (promoteBtn) {
+    promoteBtn.addEventListener('click', async () => {
+      const defaultLabel = `Disc_${(sig.freq_hz / 1e6).toFixed(4)}`;
+      const label = prompt(`Channel label for ${fmtMHz(sig.freq_hz)}:`, defaultLabel);
+      if (label === null) return;
+      const activeMod =
+        state.discoveryListen.active && Math.abs(Number(state.discoveryListen.freq_hz) - Number(sig.freq_hz)) <= 2000
+          ? state.discoveryListen.modulation
+          : (document.getElementById('disc-mod').value || 'nfm');
+      try {
+        await api(`/api/discovery/signals/${id}/promote`, {
+          method: 'POST',
+          body: JSON.stringify({
+            label: label.trim() || defaultLabel,
+            modulation: activeMod,
+          }),
+        });
+        toast(`Added ${fmtMHz(sig.freq_hz)} (${activeMod.toUpperCase()}) to Channel Manager`);
+        await Promise.all([loadChannels(), loadDiscoveredSignals()]);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+  }
+
+  row.querySelector('.btn-disc-ignore').addEventListener('click', async () => {
+    const nextStatus = sig.status === 'ignored' ? 'new' : 'ignored';
+    try {
+      await api(`/api/discovery/signals/${id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: nextStatus }),
+      });
+      toast(nextStatus === 'ignored' ? `Hidden / ignored ${fmtMHz(sig.freq_hz)}` : `Restored ${fmtMHz(sig.freq_hz)}`);
+      await loadDiscoveredSignals();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  row.querySelector('.btn-disc-del').addEventListener('click', async () => {
+    try {
+      await api(`/api/discovery/signals/${id}`, { method: 'DELETE' });
+      await loadDiscoveredSignals();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+});
 }
 
 async function loadDiscoveredSignals() {
-  const status = document.getElementById('disc-filter-status').value;
+  const showIgnored = document.getElementById('disc-show-ignored')?.checked ? '1' : '0';
   const sort = document.getElementById('disc-sort').value;
-  const params = new URLSearchParams({ status, sort, limit: '250' });
+  const params = new URLSearchParams({ show_ignored: showIgnored, sort, limit: '250' });
   const data = await api(`/api/discovery/signals?${params.toString()}`);
   state.discoveredSignals = data.signals || [];
+  state.discoveredHiddenCount = Number(data.hidden_count || 0);
   if (data.discovery && !state.discovery.bins_db?.length) {
     state.discovery = data.discovery;
+  }
+  if (data.listen) {
+    state.discoveryListen = data.listen;
+    renderDiscoveryListenBar();
   }
   renderDiscoveredSignals();
   drawDiscoverySpectrum();
@@ -2716,8 +2865,59 @@ document.getElementById('btn-disc-reset-hold').addEventListener('click', () => {
   }
 });
 
-document.getElementById('disc-filter-status').addEventListener('change', loadDiscoveredSignals);
+document.getElementById('disc-show-ignored').addEventListener('change', loadDiscoveredSignals);
 document.getElementById('disc-sort').addEventListener('change', loadDiscoveredSignals);
+
+document.getElementById('disc-listen-mod').addEventListener('change', async (e) => {
+  if (!state.discoveryListen.active || !state.discoveryListen.freq_hz) return;
+  await startDiscoveryListen(state.discoveryListen.freq_hz, e.target.value, state.discoveryListen.bandwidth_hz || 12500);
+});
+document.getElementById('disc-listen-vol').addEventListener('input', (e) => {
+  discAudio.setVolume(Number(e.target.value) / 100);
+});
+document.getElementById('btn-disc-listen-stop').addEventListener('click', stopDiscoveryListen);
+document.getElementById('btn-disc-listen-promote').addEventListener('click', async () => {
+  const dl = state.discoveryListen;
+  if (!dl.active || !dl.freq_hz) return;
+  const sig = state.discoveredSignals.find((x) => Math.abs(Number(x.freq_hz) - Number(dl.freq_hz)) <= 2000);
+  const defaultLabel = `Disc_${(dl.freq_hz / 1e6).toFixed(4)}`;
+  const label = prompt(`Channel label for ${fmtMHz(dl.freq_hz)}:`, defaultLabel);
+  if (label === null) return;
+  try {
+    if (sig) {
+      await api(`/api/discovery/signals/${sig.id}/promote`, {
+        method: 'POST',
+        body: JSON.stringify({ label: label.trim() || defaultLabel, modulation: dl.modulation || 'nfm' }),
+      });
+    } else {
+      await api('/api/channels', {
+        method: 'POST',
+        body: JSON.stringify({ freq_hz: dl.freq_hz, label: label.trim() || defaultLabel, modulation: dl.modulation || 'nfm', bandwidth_hz: dl.bandwidth_hz || 12500 }),
+      });
+      await stopDiscoveryListen();
+    }
+    toast(`Added ${fmtMHz(dl.freq_hz)} (${(dl.modulation || 'nfm').toUpperCase()}) to Channel Manager`);
+    await Promise.all([loadChannels(), loadDiscoveredSignals()]);
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+document.getElementById('btn-disc-listen-ignore').addEventListener('click', async () => {
+  const dl = state.discoveryListen;
+  if (!dl.active || !dl.freq_hz) return;
+  const sig = state.discoveredSignals.find((x) => Math.abs(Number(x.freq_hz) - Number(dl.freq_hz)) <= 2000);
+  if (!sig) return stopDiscoveryListen();
+  try {
+    await api(`/api/discovery/signals/${sig.id}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status: 'ignored' }),
+    });
+    toast(`Hidden / ignored ${fmtMHz(dl.freq_hz)}`);
+    await loadDiscoveredSignals();
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
 
 document.getElementById('btn-disc-clear').addEventListener('click', async () => {
   if (!confirm('Clear discovered signal hits (keeping ignored lockouts)?')) return;
@@ -2885,6 +3085,10 @@ function connectWS() {
         state.workers = msg.workers || state.workers;
         state.telemetry = msg.telemetry || state.telemetry;
         if (msg.discovery) state.discovery = msg.discovery;
+        if (msg.discovery_listen) {
+          state.discoveryListen = msg.discovery_listen;
+          renderDiscoveryListenBar();
+        }
         renderHeader();
         renderSignalBar();
         drawDiscoverySpectrum();
@@ -2905,6 +3109,29 @@ function connectWS() {
         drawDiscoverySpectrum();
       } else if (msg.type === 'discovery_hit' || msg.type === 'discovery_updated') {
         loadDiscoveredSignals();
+      } else if (msg.type === 'discovery_listen_status') {
+        if (msg.listen) {
+          state.discoveryListen = msg.listen;
+          renderDiscoveryListenBar();
+          renderDiscoveredSignals();
+        }
+      } else if (msg.type === 'discovery_audio') {
+        if (state.discoveryListen.active) {
+          discAudio.enqueuePcm16Base64(msg.pcm16_b64, msg.sample_rate || 16000);
+          const metaEl = document.getElementById('disc-listen-meta');
+          if (metaEl) {
+            const pl = msg.ctcss_hz ? ` · PL ${Number(msg.ctcss_hz).toFixed(1)}` : '';
+            const srcTag = msg.source === 'dsd-fme' ? ' · DSD Voice' : '';
+            metaEl.textContent = `SNR ${Number(msg.snr_db || 0).toFixed(1)} dB · RSSI ${Number(msg.rssi_db || 0).toFixed(1)} dB${pl}${srcTag}`;
+          }
+        }
+      } else if (msg.type === 'discovery_decode') {
+        const wrap = document.getElementById('disc-listen-decode-wrap');
+        const txtEl = document.getElementById('disc-listen-decode-text');
+        if (wrap && txtEl && msg.text) {
+          wrap.classList.remove('hidden');
+          txtEl.textContent = msg.text;
+        }
       } else if (msg.type === 'schedules_updated' || msg.type === 'schedule_updated') {
         if (msg.schedules) {
           state.schedules = msg.schedules;

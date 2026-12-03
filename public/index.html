@@ -96,11 +96,16 @@
           </div>
 
           <div class="sig-zoom-stats">
-            <div class="sig-zoom-stat"><span class="muted small">Live SNR</span><strong class="mono" id="sig-zoom-snr">—</strong></div>
-            <div class="sig-zoom-stat"><span class="muted small">Noise Floor</span><strong class="mono" id="sig-zoom-nf">—</strong></div>
-            <div class="sig-zoom-stat"><span class="muted small">RSSI</span><strong class="mono" id="sig-zoom-rssi">—</strong></div>
-            <div class="sig-zoom-stat"><span class="muted small">Tuner</span><strong class="mono" id="sig-zoom-tuner">—</strong></div>
-            <div class="sig-zoom-stat"><span class="muted small">Mode / PL</span><strong class="mono" id="sig-zoom-mode">—</strong></div>
+            <div class="sig-zoom-stat"><span class="muted small">Live SNR</span><strong class="mono"
+                id="sig-zoom-snr">—</strong></div>
+            <div class="sig-zoom-stat"><span class="muted small">Noise Floor</span><strong class="mono"
+                id="sig-zoom-nf">—</strong></div>
+            <div class="sig-zoom-stat"><span class="muted small">RSSI</span><strong class="mono"
+                id="sig-zoom-rssi">—</strong></div>
+            <div class="sig-zoom-stat"><span class="muted small">Tuner</span><strong class="mono"
+                id="sig-zoom-tuner">—</strong></div>
+            <div class="sig-zoom-stat"><span class="muted small">Mode / PL</span><strong class="mono"
+                id="sig-zoom-mode">—</strong></div>
           </div>
 
           <div class="sig-meter sig-zoom-meter">
@@ -116,11 +121,13 @@
 
           <div class="sig-sq-controls sig-zoom-controls">
             <div class="sig-sq-row sig-zoom-sq-row">
-              <span class="sig-sq-lbl"><span class="sig-sq-dot open"></span>Open <strong id="sig-zoom-open-val"></strong></span>
+              <span class="sig-sq-lbl"><span class="sig-sq-dot open"></span>Open <strong
+                  id="sig-zoom-open-val"></strong></span>
               <input type="range" class="sq-open-slider" id="sig-zoom-open-slider" min="1" max="32" step="0.5" />
             </div>
             <div class="sig-sq-row sig-zoom-sq-row">
-              <span class="sig-sq-lbl"><span class="sig-sq-dot close"></span>Close <strong id="sig-zoom-close-val"></strong></span>
+              <span class="sig-sq-lbl"><span class="sig-sq-dot close"></span>Close <strong
+                  id="sig-zoom-close-val"></strong></span>
               <input type="range" class="sq-close-slider" id="sig-zoom-close-slider" min="0.5" max="30" step="0.5" />
             </div>
             <div class="sig-sq-actions" style="margin-top:8px">
@@ -331,8 +338,10 @@
           <p class="muted small" style="margin-bottom:12px">
             Supports CSV exported from CivicMesh or any custom CSV with <code>freq_mhz</code> (or <code>freq_hz</code>)
             and <code>label</code> columns. Optional columns: <code>group_name</code> (or <code>group</code>),
-            <code>modulation</code> (nfm/fm/am/usb/lsb/cw/pocsag/aprs/eas/dmr/p25/nxdn/ysf/dstar/digital), <code>bandwidth_hz</code>, <code>squelch_open_db</code>,
-            <code>squelch_close_db</code>, <code>hangtime_ms</code>, <code>enabled</code>, <code>cw_filter</code>, <code>ctcss_hz</code>,
+            <code>modulation</code> (nfm/fm/am/usb/lsb/cw/pocsag/aprs/eas/dmr/p25/nxdn/ysf/dstar/digital),
+            <code>bandwidth_hz</code>, <code>squelch_open_db</code>,
+            <code>squelch_close_db</code>, <code>hangtime_ms</code>, <code>enabled</code>, <code>cw_filter</code>,
+            <code>ctcss_hz</code>,
             <code>preferred_device_id</code>, <code>whisper_prompt</code>.
           </p>
           <form id="import-ch-form" class="form-grid">
@@ -583,16 +592,64 @@
         </div>
       </div>
 
+      <div class="card disc-listen-card hidden" id="disc-listen-bar">
+        <div class="disc-listen-row">
+          <div class="disc-listen-info">
+            <span class="wsb-dot disc-listen-dot"></span>
+            <div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <strong class="mono" id="disc-listen-freq">—</strong>
+                <span class="badge badge-green" id="disc-listen-state">LIVE MONITOR</span>
+                <span class="muted small mono" id="disc-listen-meta">Waiting for audio...</span>
+              </div>
+              <div class="muted small" id="disc-listen-dev">Sweep paused while listening</div>
+            </div>
+          </div>
+          <div class="disc-listen-controls">
+            <label class="disc-listen-inline">
+              <span class="small muted">Decoder</span>
+              <select id="disc-listen-mod">
+                <option value="nfm">NFM (12.5 kHz)</option>
+                <option value="fm">FM (25 kHz)</option>
+                <option value="am">AM (Airband)</option>
+                <option value="usb">USB (SSB)</option>
+                <option value="lsb">LSB (SSB)</option>
+                <option value="cw">CW (Morse)</option>
+                <option value="pocsag">POCSAG / FLEX</option>
+                <option value="aprs">APRS (AFSK1200)</option>
+                <option value="eas">EAS / SAME</option>
+                <option value="dmr">DMR (DSD-FME)</option>
+                <option value="p25">P25 Phase 1</option>
+                <option value="nxdn">NXDN / IDAS</option>
+                <option value="ysf">YSF / Fusion</option>
+                <option value="dstar">D-STAR</option>
+                <option value="digital">Digital Auto</option>
+              </select>
+            </label>
+            <label class="disc-listen-inline">
+              <span class="small muted">Vol</span>
+              <input type="range" id="disc-listen-vol" min="0" max="150" step="5" value="90" style="width:82px" />
+            </label>
+            <button type="button" class="btn btn-primary btn-sm" id="btn-disc-listen-promote">+ Add Channel</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btn-disc-listen-ignore">Ignore</button>
+            <button type="button" class="btn btn-danger btn-sm" id="btn-disc-listen-stop">Stop Listening</button>
+          </div>
+        </div>
+        <div class="disc-listen-decode hidden" id="disc-listen-decode-wrap">
+          <span class="muted small">Live Decode:</span>
+          <span class="mono small" id="disc-listen-decode-text"></span>
+        </div>
+      </div>
+
       <div class="card">
         <div class="card-header wrap">
           <h2>Discovered Signals (<span id="disc-count">0</span>)</h2>
           <div class="feed-controls">
-            <select id="disc-filter-status">
-              <option value="all">All Statuses</option>
-              <option value="new" selected>New Only</option>
-              <option value="promoted">Promoted</option>
-              <option value="ignored">Ignored / Lockouts</option>
-            </select>
+            <label class="checkbox-field"
+              style="flex-direction:row;align-items:center;gap:6px;margin:0;white-space:nowrap">
+              <input type="checkbox" id="disc-show-ignored" style="width:auto" />
+              <span class="small">Show Hidden / Ignored (<span id="disc-hidden-count">0</span>)</span>
+            </label>
             <select id="disc-sort">
               <option value="last_seen">Sort: Last Seen</option>
               <option value="hits">Sort: Most Hits</option>
