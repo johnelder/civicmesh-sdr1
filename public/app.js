@@ -658,6 +658,85 @@ function renderChannels() {
 }
 
 // ---- Rendering: Transcript Feed ----
+function txStatusPillHtml(s) {
+  if (s === 'done') return '<span class="badge badge-green">Done</span>';
+  if (s === 'queued') return '<span class="badge badge-blue">Queued</span>';
+  if (s === 'processing') return '<span class="badge badge-amber">STT...</span>';
+  if (s === 'filtered_cw') return '<span class="badge badge-muted">CW Filtered</span>';
+  return '<span class="badge badge-red">Error</span>';
+}
+
+function updateTxRowInPlace(row, tx) {
+  const checked = state.selectedTxIds.has(tx.id);
+  const cb = row.querySelector('.tx-sel');
+  if (cb && cb.checked !== checked) cb.checked = checked;
+
+  const textVal = tx.transcript || (tx.status === 'queued' ? 'Awaiting Whisper transcription...' : '');
+  const textEl = row.querySelector('.tx-text');
+  if (textEl && textEl.textContent !== textVal) textEl.textContent = textVal;
+
+  const metaVal = `${tx.filename}${tx.model_used ? ` · ${tx.model_used}` : ''}`;
+  const metaEl = row.querySelector('.tx-file-meta');
+  if (metaEl && metaEl.textContent !== metaVal) metaEl.textContent = metaVal;
+
+  const statusSlot = row.querySelector('.tx-status-slot');
+  if (statusSlot && statusSlot.dataset.status !== tx.status) {
+    statusSlot.dataset.status = tx.status;
+    statusSlot.innerHTML = txStatusPillHtml(tx.status);
+  }
+}
+
+function createTxRow(tx) {
+  const row = document.createElement('tr');
+  row.dataset.txId = String(tx.id);
+
+  const snrBadge =
+    tx.peak_snr_db != null
+      ? `<span class="badge ${tx.peak_snr_db >= 18 ? 'badge-green' : 'badge-amber'}">SNR ${Number(tx.peak_snr_db).toFixed(1)} dB</span>`
+      : '';
+  const audioSrc = `/recordings/${encodeURIComponent(tx.filename)}`;
+  const textVal = tx.transcript || (tx.status === 'queued' ? 'Awaiting Whisper transcription...' : '');
+  const metaVal = `${tx.filename}${tx.model_used ? ` · ${tx.model_used}` : ''}`;
+
+  row.innerHTML = `
+    <td><input type="checkbox" class="tx-sel" ${state.selectedTxIds.has(tx.id) ? 'checked' : ''} /></td>
+    <td class="small mono">${esc(fmtTime(tx.started_at))}</td>
+    <td>
+      <strong>${esc(tx.label)}</strong>
+      <div class="small mono muted">${fmtMHz(tx.freq_hz)}</div>
+    </td>
+    <td>
+      ${snrBadge}
+      <div class="small mono muted" style="margin-top:4px">${Number(tx.duration_sec || 0).toFixed(1)}s</div>
+    </td>
+    <td>
+      <div class="tx-text">${esc(textVal)}</div>
+      <audio class="tx-audio" controls preload="none" src="${audioSrc}"></audio>
+      <div class="small muted mono tx-file-meta" style="margin-top:3px">${esc(metaVal)}</div>
+    </td>
+    <td>
+      <div class="tx-status-slot" data-status="${esc(tx.status)}">${txStatusPillHtml(tx.status)}</div>
+      <button class="btn btn-secondary btn-sm btn-retranscribe" style="margin-top:6px">Re-STT</button>
+    </td>`;
+
+  const id = Number(tx.id);
+  row.querySelector('.tx-sel').addEventListener('change', (e) => {
+    if (e.target.checked) state.selectedTxIds.add(id);
+    else state.selectedTxIds.delete(id);
+    updateBulkDeleteBtn();
+  });
+  row.querySelector('.btn-retranscribe').addEventListener('click', async () => {
+    try {
+      await api(`/api/transcriptions/${id}/retranscribe`, { method: 'POST' });
+      toast('Queued for re-transcription');
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  return row;
+}
+
 function renderTranscriptions() {
   const tbody = document.getElementById('tx-tbody');
   if (!state.transcriptions.length) {
@@ -666,63 +745,42 @@ function renderTranscriptions() {
     return;
   }
 
-  const statusPill = (s) => {
-    if (s === 'done') return '<span class="badge badge-green">Done</span>';
-    if (s === 'queued') return '<span class="badge badge-blue">Queued</span>';
-    if (s === 'processing') return '<span class="badge badge-amber">STT...</span>';
-    if (s === 'filtered_cw') return '<span class="badge badge-muted">CW Filtered</span>';
-    return '<span class="badge badge-red">Error</span>';
-  };
+  // Remove empty-state row if present
+  const emptyRow = tbody.querySelector('tr:not([data-tx-id])');
+  if (emptyRow) emptyRow.remove();
 
-  tbody.innerHTML = state.transcriptions
-    .map((tx) => {
-      const checked = state.selectedTxIds.has(tx.id) ? 'checked' : '';
-      const snrBadge =
-        tx.peak_snr_db != null
-          ? `<span class="badge ${tx.peak_snr_db >= 18 ? 'badge-green' : 'badge-amber'}">SNR ${Number(tx.peak_snr_db).toFixed(1)} dB</span>`
-          : '';
-      const audioSrc = `/recordings/${encodeURIComponent(tx.filename)}`;
-      return `
-        <tr data-tx-id="${tx.id}">
-          <td><input type="checkbox" class="tx-sel" ${checked} /></td>
-          <td class="small mono">${esc(fmtTime(tx.started_at))}</td>
-          <td>
-            <strong>${esc(tx.label)}</strong>
-            <div class="small mono muted">${fmtMHz(tx.freq_hz)}</div>
-          </td>
-          <td>
-            ${snrBadge}
-            <div class="small mono muted" style="margin-top:4px">${Number(tx.duration_sec || 0).toFixed(1)}s</div>
-          </td>
-          <td>
-            <div class="tx-text">${esc(tx.transcript || (tx.status === 'queued' ? 'Awaiting Whisper transcription...' : ''))}</div>
-            <audio class="tx-audio" controls preload="none" src="${audioSrc}"></audio>
-            <div class="small muted mono" style="margin-top:3px">${esc(tx.filename)}${tx.model_used ? ` · ${esc(tx.model_used)}` : ''}</div>
-          </td>
-          <td>
-            <div>${statusPill(tx.status)}</div>
-            <button class="btn btn-secondary btn-sm btn-retranscribe" style="margin-top:6px">Re-STT</button>
-          </td>
-        </tr>`;
-    })
-    .join('');
-
+  // Map existing rows and prune rows no longer in current list
+  const desiredIds = new Set(state.transcriptions.map((tx) => String(tx.id)));
+  const existingById = new Map();
   tbody.querySelectorAll('tr[data-tx-id]').forEach((row) => {
-    const id = Number(row.dataset.txId);
-    row.querySelector('.tx-sel').addEventListener('change', (e) => {
-      if (e.target.checked) state.selectedTxIds.add(id);
-      else state.selectedTxIds.delete(id);
-      updateBulkDeleteBtn();
-    });
-    row.querySelector('.btn-retranscribe').addEventListener('click', async () => {
-      try {
-        await api(`/api/transcriptions/${id}/retranscribe`, { method: 'POST' });
-        toast('Queued for re-transcription');
-      } catch (err) {
-        toast(err.message, true);
-      }
-    });
+    const k = row.dataset.txId;
+    if (!desiredIds.has(k)) {
+      row.remove();
+    } else {
+      existingById.set(k, row);
+    }
   });
+
+  // Insert new rows and update existing rows in place WITHOUT moving playing <audio> nodes
+  for (let i = 0; i < state.transcriptions.length; i++) {
+    const tx = state.transcriptions[i];
+    const k = String(tx.id);
+    let row = existingById.get(k);
+    if (!row) {
+      row = createTxRow(tx);
+      tbody.insertBefore(row, tbody.children[i] || null);
+      existingById.set(k, row);
+    } else {
+      updateTxRowInPlace(row, tx);
+      if (tbody.children[i] !== row) {
+        const audioEl = row.querySelector('audio');
+        const isPlaying = audioEl && !audioEl.paused && !audioEl.ended;
+        if (!isPlaying) {
+          tbody.insertBefore(row, tbody.children[i] || null);
+        }
+      }
+    }
+  }
 
   updateBulkDeleteBtn();
 }
