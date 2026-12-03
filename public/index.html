@@ -68,6 +68,7 @@
               <option value="done">Transcribed</option>
               <option value="queued">Queued</option>
               <option value="processing">Processing</option>
+              <option value="skipped_low_snr">Skipped (Low SNR)</option>
               <option value="filtered_cw">Filtered CW</option>
             </select>
             <button class="btn btn-secondary btn-sm" id="btn-export-csv">Export CSV</button>
@@ -446,6 +447,10 @@
           <label>
             Remote Whisper URL (optional)
             <input type="text" id="set-remote-url" placeholder="http://127.0.0.1:8080/inference" />
+          </label>
+          <label>
+            Min SNR for Auto-Whisper (dB)
+            <input type="number" id="set-whisper-min-snr" min="0" max="40" step="0.5" value="10" />
           </label>
           <label class="full-span">
             System Whisper Prompt <span class="muted small">(base vocabulary applied to all channels; individual channel prompts are appended after this)</span>

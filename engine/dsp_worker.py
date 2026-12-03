@@ -670,6 +670,15 @@ class AudioClipWriter(threading.Thread):
     def _write_clip(self, clip: Dict[str, Any]) -> None:
         settings = self.db.get_settings()
         bitrate = f"{int(settings.get('audio_bitrate_kbps', 48))}k"
+        try:
+            min_whisper_snr_db = float(settings.get("whisper_min_snr_db", 10.0))
+        except (TypeError, ValueError):
+            min_whisper_snr_db = 10.0
+
+        peak_snr_db = float(clip["peak_snr_db"])
+        low_snr_skip = (not clip["is_cw"]) and (peak_snr_db < min_whisper_snr_db)
+        should_queue_stt = (not clip["is_cw"]) and (not low_snr_skip)
+
         started_dt: datetime = clip["started_dt"]
         local_dt = started_dt.astimezone()
         safe_label = sanitize_label(clip["label"])
@@ -711,14 +720,14 @@ class AudioClipWriter(threading.Thread):
                 fallback_wav = f"{base_name}.wav"
                 os.replace(wav_tmp_path, os.path.join(RECORDINGS_DIR, fallback_wav))
                 final_filename = fallback_wav
-                if not clip["is_cw"]:
+                if should_queue_stt:
                     sf.write(wav_queue_path, audio_16k, AUDIO_RATE, subtype="PCM_16")
             else:
-                if clip["is_cw"]:
-                    os.remove(wav_tmp_path)
-                else:
+                if should_queue_stt:
                     # Atomically publish WAV to data/queue/ for stt_worker.py
                     os.replace(wav_tmp_path, wav_queue_path)
+                else:
+                    os.remove(wav_tmp_path)
         except Exception as exc:
             log.warning("MP3 encoding error: %s", exc)
             if os.path.exists(wav_tmp_path):
@@ -726,22 +735,31 @@ class AudioClipWriter(threading.Thread):
                 os.replace(wav_tmp_path, os.path.join(RECORDINGS_DIR, fallback_wav))
                 final_filename = fallback_wav
 
-        status = "filtered_cw" if clip["is_cw"] else "queued"
+        if clip["is_cw"]:
+            status = "filtered_cw"
+            init_transcript = "[CW/Morse ID Filtered]"
+        elif low_snr_skip:
+            status = "skipped_low_snr"
+            init_transcript = f"[Skipped auto-Whisper: SNR {peak_snr_db:.1f} dB < {min_whisper_snr_db:.1f} dB]"
+        else:
+            status = "queued"
+            init_transcript = ""
+
         tx_id = self.db.insert_transcription(
             channel_id=clip["channel_id"],
             label=clip["label"],
             freq_hz=freq_hz,
             started_at=started_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
             duration_sec=clip["duration_sec"],
-            peak_snr_db=clip["peak_snr_db"],
+            peak_snr_db=peak_snr_db,
             noise_floor_db=clip["noise_floor_db"],
             filename=final_filename,
             status=status,
-            transcript="[CW/Morse ID Filtered]" if clip["is_cw"] else "",
+            transcript=init_transcript,
         )
 
         # Write tiny sidecar JSON alongside queue WAV so stt_worker knows exact tx_id immediately
-        if not clip["is_cw"] and os.path.exists(wav_queue_path):
+        if should_queue_stt and os.path.exists(wav_queue_path):
             meta_path = wav_queue_path + ".json"
             with open(meta_path, "w", encoding="utf-8") as mf:
                 json.dump(
@@ -759,7 +777,7 @@ class AudioClipWriter(threading.Thread):
             "Saved %s (%.2fs, SNR %.1f dB, status=%s%s)",
             final_filename,
             clip["duration_sec"],
-            clip["peak_snr_db"],
+            peak_snr_db,
             status,
             f", cw={clip['cw_metrics']}" if clip["is_cw"] else "",
         )
@@ -775,11 +793,11 @@ class AudioClipWriter(threading.Thread):
                         "freq_hz": freq_hz,
                         "started_at": started_dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
                         "duration_sec": round(clip["duration_sec"], 2),
-                        "peak_snr_db": round(clip["peak_snr_db"], 2),
+                        "peak_snr_db": round(peak_snr_db, 2),
                         "noise_floor_db": round(clip["noise_floor_db"], 2),
                         "filename": final_filename,
                         "status": status,
-                        "transcript": "[CW/Morse ID Filtered]" if clip["is_cw"] else "",
+                        "transcript": init_transcript,
                     },
                 }
             )

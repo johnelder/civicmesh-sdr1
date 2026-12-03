@@ -855,6 +855,7 @@ function txStatusPillHtml(s) {
   if (s === 'done') return '<span class="badge badge-green">Done</span>';
   if (s === 'queued') return '<span class="badge badge-blue">Queued</span>';
   if (s === 'processing') return '<span class="badge badge-amber">STT...</span>';
+  if (s === 'skipped_low_snr') return '<span class="badge badge-muted">Low SNR</span>';
   if (s === 'filtered_cw') return '<span class="badge badge-muted">CW Filtered</span>';
   return '<span class="badge badge-red">Error</span>';
 }
@@ -994,6 +995,7 @@ function renderSettings() {
   document.getElementById('set-compute-device').value = s.whisper_compute_device || 'auto';
   document.getElementById('set-compute-type').value = s.whisper_compute_type || 'int8';
   document.getElementById('set-remote-url').value = s.whisper_remote_url || '';
+  document.getElementById('set-whisper-min-snr').value = s.whisper_min_snr_db ?? '10.0';
   document.getElementById('set-initial-prompt').value = s.whisper_initial_prompt || '';
   document.getElementById('set-pre-trigger').value = s.pre_trigger_ms || '500';
   document.getElementById('set-min-tx').value = s.min_transmission_ms || '450';
@@ -1485,6 +1487,7 @@ document.getElementById('settings-form').addEventListener('submit', async (e) =>
     whisper_compute_device: document.getElementById('set-compute-device').value,
     whisper_compute_type: document.getElementById('set-compute-type').value,
     whisper_remote_url: document.getElementById('set-remote-url').value.trim(),
+    whisper_min_snr_db: document.getElementById('set-whisper-min-snr').value,
     whisper_initial_prompt: document.getElementById('set-initial-prompt').value.trim(),
     pre_trigger_ms: document.getElementById('set-pre-trigger').value,
     min_transmission_ms: document.getElementById('set-min-tx').value,

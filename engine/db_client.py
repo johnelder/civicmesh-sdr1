@@ -117,6 +117,7 @@ DEFAULT_SETTINGS = {
         "Newberg, Dundee, Sheridan, Willamina, Amity, Lafayette, Dayton, Carlton, "
         "YCOM, dispatch, copy, 10-4, Code 3, medic, engine, sheriff, fire"
     ),
+    "whisper_min_snr_db": "10.0",
     "pre_trigger_ms": "500",
     "min_transmission_ms": "450",
     "max_transmission_sec": "180",
