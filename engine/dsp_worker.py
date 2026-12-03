@@ -1804,20 +1804,29 @@ def analyze_discovery_spectrum(
     sample_rate: int,
     center_hz: int,
     step_hz: int = 12500,
-    threshold_db: float = 12.0,
-    usable_ratio: float = 0.78,
+    threshold_db: float = 11.0,
+    usable_ratio: float = 0.70,
+    dc_exclude_hz: float = 40_000.0,
 ) -> Tuple[List[Dict[str, Any]], float, np.ndarray, np.ndarray]:
     """
-    Compute averaged FFT PSD of a wideband IQ dwell block and detect active
-    RF emissions exceeding local noise floor + threshold_db.
-    Returns (hits, median_noise_floor_db, usable_freqs_hz, usable_psd_db).
+    Compute 4096/8192-pt Hann-windowed averaged PSD of a wideband IQ dwell block and
+    detect active RF emissions exceeding local 30th-percentile noise floor + threshold_db.
+    - Removes per-block DC mean before windowing to prevent DC sidelobe leakage.
+    - Crops outer ~15% roll-off skirts on each edge AND excludes the central Zero-IF
+      DC/LO phase-noise zone (+/- dc_exclude_hz) completely (covered cleanly by the
+      50%-overlapping adjacent sweep hop so zero frequencies are missed and zero DC
+      bat-ear artifacts ever appear).
+    Returns (hits, window_noise_floor_db, usable_freqs_hz, usable_psd_db).
     """
-    n_fft = 2048 if sample_rate <= 2_600_000 else 4096
+    n_fft = 4096 if sample_rate <= 4_500_000 else 8192
     if iq.size < n_fft:
         return [], -100.0, np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float32)
 
     n_blocks = iq.size // n_fft
     trimmed = iq[: n_blocks * n_fft].reshape(n_blocks, n_fft)
+    # Subtract per-block complex DC mean BEFORE Hann windowing to kill Zero-IF DC spike & skirts!
+    trimmed = trimmed - np.mean(trimmed, axis=1, keepdims=True)
+
     win = np.hanning(n_fft).astype(np.float32)
     win_norm = float(np.sum(win * win))
     spec = sp_fft.fft(trimmed * win[None, :], axis=1, workers=1)
@@ -1826,44 +1835,44 @@ def analyze_discovery_spectrum(
     psd_db = (10.0 * np.log10(psd_shift + 1e-13)).astype(np.float32)
 
     freqs_off = np.fft.fftshift(np.fft.fftfreq(n_fft, d=1.0 / sample_rate))
-    half_usable = 0.5 * sample_rate * max(0.5, min(0.9, usable_ratio))
-    usable_mask = np.abs(freqs_off) <= half_usable
+    # Crop outer edges AND completely exclude central Zero-IF DC/LO shoulder zone
+    half_usable = 0.5 * sample_rate * max(0.5, min(0.84, usable_ratio))
+    usable_mask = (np.abs(freqs_off) <= half_usable) & (np.abs(freqs_off) >= float(dc_exclude_hz))
     u_off = freqs_off[usable_mask]
-    u_db = psd_db[usable_mask]
+    u_db = psd_db[usable_mask].copy()
     u_freqs = center_hz + u_off
 
-    if u_db.size < 16:
+    if u_db.size < 32:
         return [], -100.0, u_freqs, u_db
 
-    # Mask Zero-IF DC spike (+/- 18 kHz) by interpolating across neighbors
-    dc_mask = np.abs(u_off) <= 18_000.0
-    if np.any(dc_mask) and np.any(~dc_mask):
-        clean_median = float(np.percentile(u_db[~dc_mask], 35))
-        u_db = u_db.copy()
-        u_db[dc_mask] = clean_median
-
-    # Estimate local noise floor across sub-segments to resist passband tilt
-    n_seg = max(1, min(8, u_db.size // 64))
-    seg_len = u_db.size // n_seg
+    # Estimate local 30th-percentile noise floor independently on negative & positive half-bands
+    # so strong continuous carriers (e.g. NOAA Weather 162.550 MHz) never poison the noise floor
     local_nf = np.empty_like(u_db)
-    for i in range(n_seg):
-        s0 = i * seg_len
-        s1 = u_db.size if i == n_seg - 1 else (i + 1) * seg_len
-        local_nf[s0:s1] = float(np.percentile(u_db[s0:s1], 30))
+    for half_mask in (u_off < 0, u_off > 0):
+        idx_h = np.flatnonzero(half_mask)
+        if idx_h.size == 0:
+            continue
+        n_seg = max(1, min(4, idx_h.size // 128))
+        seg_len = idx_h.size // n_seg
+        for i in range(n_seg):
+            s0 = i * seg_len
+            s1 = idx_h.size if i == n_seg - 1 else (i + 1) * seg_len
+            sub = idx_h[s0:s1]
+            local_nf[sub] = float(np.percentile(u_db[sub], 30))
 
-    med_nf = float(np.median(local_nf))
+    med_nf = float(np.percentile(u_db, 30))
     snr_arr = u_db - local_nf
     above = snr_arr >= float(threshold_db)
 
     hits: List[Dict[str, Any]] = []
     if np.any(above):
         bin_hz = sample_rate / float(n_fft)
-        # Group contiguous bins above threshold into individual emissions
+        # Group contiguous bins above threshold at native ~500 Hz resolution before channel snapping
         idx_above = np.where(above)[0]
         groups: List[List[int]] = [[int(idx_above[0])]]
-        gap_bins = max(2, int(round(max(6250, step_hz) / bin_hz)))
+        gap_hz = max(6250.0, float(step_hz))
         for idx in idx_above[1:]:
-            if int(idx) - groups[-1][-1] <= gap_bins:
+            if (u_freqs[int(idx)] - u_freqs[groups[-1][-1]]) <= gap_hz:
                 groups[-1].append(int(idx))
             else:
                 groups.append([int(idx)])
@@ -2309,7 +2318,7 @@ class DiscoveryThread(threading.Thread):
     """Sweeps a configured frequency range on a discovery-role SDR, detects unknown signals,
     and streams live stitched spectrum & peak hits over WebSocket."""
 
-    NUM_SPECTRUM_BINS = 320
+    NUM_SPECTRUM_BINS = 2048
 
     def __init__(self, device_cfg: Dict[str, Any], db: DBClient, event_callback=None):
         super().__init__(daemon=True, name=f"Discovery-{device_cfg['id']}")
@@ -2400,18 +2409,19 @@ class DiscoveryThread(threading.Thread):
 
     def _build_hop_centers(self, start_hz: int, end_hz: int, usable_bw: int) -> List[int]:
         span = end_hz - start_hz
-        if span <= usable_bw:
-            return [(start_hz + end_hz) // 2]
-        hop_step = max(100_000, int(usable_bw * 0.90))
+        # 50%-overlap hops starting at start_hz through end_hz so EVERY hop's excluded
+        # central DC/LO zone (including both edges of the band!) is covered by a neighbor.
+        half_bw = usable_bw // 2
+        if span <= half_bw:
+            return [int(start_hz - half_bw // 2), int(end_hz + half_bw // 2)]
+        hop_step = max(200_000, int(usable_bw * 0.50))
         centers: List[int] = []
-        pos = start_hz + usable_bw // 2
-        while pos - usable_bw // 2 < end_hz:
-            c = min(pos, end_hz - usable_bw // 2) if (pos + usable_bw // 2 > end_hz and centers) else pos
-            if not centers or c != centers[-1]:
-                centers.append(int(c))
-            if pos + usable_bw // 2 >= end_hz:
-                break
+        pos = start_hz
+        while pos <= end_hz:
+            centers.append(int(pos))
             pos += hop_step
+        if centers[-1] < end_hz:
+            centers.append(int(end_hz))
         return centers
 
     def _run_listen_loop(
@@ -2500,6 +2510,10 @@ class DiscoveryThread(threading.Thread):
         is_digital_voice = mod in DIGITAL_VOICE_MODES
         decode_busy = threading.Lock()
         last_dv_voice_mono = [0.0]
+        last_spec_mono = 0.0
+        is_sdrplay_l = (self.device_cfg.get("driver") or "").lower() == "sdrplay"
+        usable_ratio_l = 0.72 if is_sdrplay_l else 0.70
+        dc_excl_l = max(180_000.0, actual_sr * 0.085) if is_sdrplay_l else max(40_000.0, actual_sr * 0.02)
 
         def _emit_pcm_chunk(pcm_f32: np.ndarray, source: str = "analog") -> None:
             if not self.event_callback or pcm_f32.size == 0:
@@ -2577,9 +2591,69 @@ class DiscoveryThread(threading.Thread):
                         self.overflow_count += 1
                     continue
 
-                y_bb = chz.extract_baseband_single(iq_buf[: sr_res.ret])
+                iq_slice = iq_buf[: sr_res.ret]
+                y_bb = chz.extract_baseband_single(iq_slice)
                 if y_bb.size == 0:
                     continue
+
+                # Keep live FFT/waterfall updating ~3x/sec around the listened frequency
+                now_l = time.monotonic()
+                if (now_l - last_spec_mono) >= 0.30 and self.event_callback:
+                    last_spec_mono = now_l
+                    try:
+                        with self.cfg_lock:
+                            l_start = self.cfg.get("start_hz", freq_hz - 1_000_000)
+                            l_end = self.cfg.get("end_hz", freq_hz + 1_000_000)
+                            l_step = self.cfg.get("step_hz", 12500)
+                            l_thresh = self.cfg.get("threshold_db", 11.0)
+                        _, l_nf, u_f, u_d = analyze_discovery_spectrum(
+                            iq=iq_slice,
+                            sample_rate=actual_sr,
+                            center_hz=center_hz,
+                            step_hz=l_step,
+                            threshold_db=l_thresh,
+                            usable_ratio=usable_ratio_l,
+                            dc_exclude_hz=dc_excl_l,
+                        )
+                        if u_f.size > 0 and l_end > l_start:
+                            in_r = (u_f >= l_start) & (u_f <= l_end)
+                            if np.any(in_r):
+                                f_in = u_f[in_r]
+                                d_in = u_d[in_r]
+                                b_ids = np.clip(
+                                    ((f_in - l_start) / float(l_end - l_start) * (self.NUM_SPECTRUM_BINS - 1)).astype(np.int64),
+                                    0,
+                                    self.NUM_SPECTRUM_BINS - 1,
+                                )
+                                with self.cfg_lock:
+                                    for b in np.unique(b_ids):
+                                        val = float(np.max(d_in[b_ids == b]))
+                                        self.sweep_bins[b] = val
+                                        if val > self.max_hold_bins[b]:
+                                            self.max_hold_bins[b] = val
+                                    b_snap = [round(float(x), 1) for x in self.sweep_bins]
+                                    m_snap = [round(float(x), 1) for x in self.max_hold_bins]
+                                self.event_callback(
+                                    {
+                                        "type": "discovery_spectrum",
+                                        "timestamp": utc_now_iso(),
+                                        "active": True,
+                                        "device_id": self.device_id,
+                                        "device_label": self.device_cfg["label"],
+                                        "start_hz": l_start,
+                                        "end_hz": l_end,
+                                        "current_center_hz": freq_hz,
+                                        "hop_index": 0,
+                                        "hop_count": 1,
+                                        "progress_pct": 100.0,
+                                        "noise_floor_db": round(l_nf, 1),
+                                        "threshold_db": l_thresh,
+                                        "bins_db": b_snap,
+                                        "max_hold_db": m_snap,
+                                    }
+                                )
+                    except Exception:
+                        pass
 
                 power = float(np.mean(y_bb.real * y_bb.real + y_bb.imag * y_bb.imag))
                 pipe.rssi_db = 10.0 * math.log10(power + 1e-12)
@@ -2646,7 +2720,12 @@ class DiscoveryThread(threading.Thread):
         try:
             sdr = _open_soapy_device(self.device_cfg)
             actual_sr = int(round(sdr.getSampleRate(SOAPY_SDR_RX, 0)))
-            usable_ratio = 0.80 if (self.device_cfg.get("driver") or "").lower() == "sdrplay" else 0.76
+            # Crop outer edges to eliminate anti-aliasing skirts.
+            # RSPduo Zero-IF DC/LO shoulder scales proportionally with sample rate (~8.5% of SR),
+            # covered cleanly across all sample rates (2..10 MS/s) by 50%-overlap hops!
+            is_sdrplay = (self.device_cfg.get("driver") or "").lower() == "sdrplay"
+            usable_ratio = 0.72 if is_sdrplay else 0.70
+            dc_exclude_hz = max(180_000.0, actual_sr * 0.085) if is_sdrplay else max(40_000.0, actual_sr * 0.02)
             usable_bw = int(actual_sr * usable_ratio)
 
             rx_stream = sdr.setupStream(SOAPY_SDR_RX, SOAPY_SDR_CF32)
@@ -2684,7 +2763,8 @@ class DiscoveryThread(threading.Thread):
             )
 
             hop_idx = 0
-            settle_buf = np.empty(min(32_768, max(8192, int(actual_sr * 0.015))), dtype=np.complex64)
+            settle_chunk = np.empty(min(32_768, max(8192, int(actual_sr * 0.015))), dtype=np.complex64)
+            settle_target = int(actual_sr * 0.045)  # Flush 45 ms post-retune PLL/AGC settling transient
             read_chunk = min(131_072, max(16_384, int(actual_sr * 0.05)))
             local_buf = np.empty(read_chunk, dtype=np.complex64)
 
@@ -2713,8 +2793,13 @@ class DiscoveryThread(threading.Thread):
                 self.current_center_hz = center_hz
 
                 sdr.setFrequency(SOAPY_SDR_RX, 0, float(center_hz))
-                # Discard brief PLL settling buffer
-                sdr.readStream(rx_stream, [settle_buf], len(settle_buf), timeoutUs=150_000)
+                # Flush first 45 ms of post-retune IQ so PLL lock & DC-offset loops settle completely
+                flushed = 0
+                t_flush = time.monotonic()
+                while flushed < settle_target and (time.monotonic() - t_flush) < 0.25 and not self.stop_event.is_set():
+                    fl_res = sdr.readStream(rx_stream, [settle_chunk], len(settle_chunk), timeoutUs=100_000)
+                    if fl_res.ret > 0:
+                        flushed += int(fl_res.ret)
 
                 # Capture dwell_ms of IQ samples (capped to ~200 ms worth of samples for fast FFT on Celeron)
                 target_samples = min(int(actual_sr * min(dwell_sec, 0.18)), int(actual_sr * dwell_sec))
@@ -2744,6 +2829,7 @@ class DiscoveryThread(threading.Thread):
                     step_hz=step_hz,
                     threshold_db=thresh_db,
                     usable_ratio=usable_ratio,
+                    dc_exclude_hz=dc_exclude_hz,
                 )
 
                 # Stitch PSD into fixed-grid sweep spectrum + max-hold

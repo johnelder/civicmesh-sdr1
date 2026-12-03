@@ -535,8 +535,8 @@
             </select>
           </label>
           <label>
-            Detection Threshold (SNR dB): <strong id="disc-thresh-val">12.0</strong>
-            <input type="range" id="disc-thresh-db" min="5" max="30" step="0.5" value="12.0" />
+            Detection Threshold (SNR dB): <strong id="disc-thresh-val">11.0</strong>
+            <input type="range" id="disc-thresh-db" min="5" max="30" step="0.5" value="11.0" />
           </label>
           <label>
             Dwell per Window (ms)
@@ -574,21 +574,34 @@
 
       <div class="card">
         <div class="card-header wrap">
-          <h2>Live Sweep Spectrum &amp; Max-Hold <span class="badge badge-muted" id="disc-sweep-status">Idle</span></h2>
-          <div style="display:flex;gap:10px;align-items:center">
+          <h2>Live Sweep FFT, Histogram &amp; Waterfall <span class="badge badge-muted" id="disc-sweep-status">Idle</span></h2>
+          <div class="disc-spectrum-tools">
             <span class="muted small mono" id="disc-sweep-meta">Assign a tuner to Discovery role and click Start
               Sweep.</span>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-disc-reset-hold">Reset Max-Hold</button>
+            <div class="disc-tool-group">
+              <button type="button" class="btn btn-secondary btn-sm disc-tool-btn active" id="btn-disc-toggle-hist" title="Toggle DPX Persistence Histogram overlay">Histogram</button>
+              <button type="button" class="btn btn-secondary btn-sm disc-tool-btn active" id="btn-disc-toggle-wf" title="Toggle live scrolling Waterfall spectrogram">Waterfall</button>
+              <button type="button" class="btn btn-secondary btn-sm disc-tool-btn active" id="btn-disc-toggle-auto" title="Auto-scale dB range around noise floor">Auto dB</button>
+            </div>
+            <div class="disc-tool-group">
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-disc-zoom-out" title="Zoom out spectrum">−</button>
+              <span class="mono small muted" id="disc-zoom-lbl" style="min-width:34px;text-align:center">1.0×</span>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-disc-zoom-in" title="Zoom in spectrum">+</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-disc-reset-hold" title="Reset Max-Hold, Histogram, Waterfall &amp; Zoom">Reset</button>
+            </div>
           </div>
         </div>
         <div class="spectrum-wrap">
-          <canvas id="discovery-canvas" height="220"></canvas>
+          <canvas id="discovery-canvas" height="240"></canvas>
+          <canvas id="discovery-waterfall" height="190"></canvas>
         </div>
         <div class="spectrum-legend small muted">
-          <span><span class="leg-dot" style="background:#38bdf8"></span>Live Spectrum</span>
-          <span><span class="leg-dot" style="background:#f59e0b"></span>Max-Hold Peaks</span>
-          <span><span class="leg-dot" style="background:#f87171"></span>Detection Threshold</span>
-          <span><span class="leg-dot" style="background:#22c55e"></span>Active Sweep Cursor</span>
+          <span><span class="leg-dot" style="background:#38bdf8"></span>Live FFT</span>
+          <span><span class="leg-grad"></span>DPX Histogram</span>
+          <span><span class="leg-dot" style="background:#f59e0b"></span>Max-Hold</span>
+          <span><span class="leg-dot" style="background:#f87171"></span>Threshold</span>
+          <span><span class="leg-dot" style="background:#22c55e"></span>Sweep / Listen</span>
+          <span class="spectrum-hint">Scroll to zoom · Drag to pan · Click any peak to Listen live</span>
         </div>
       </div>
 
