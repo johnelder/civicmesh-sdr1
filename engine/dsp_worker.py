@@ -185,6 +185,63 @@ def run_multimon_ng(mode: str, audio_22k: np.ndarray) -> Tuple[str, str]:
         log.warning("multimon-ng (%s) error: %s", mode_l, exc)
         return f"[multimon-ng error: {exc}]", f"multimon-ng ({mode_l})"
 
+
+def decode_detected_cw_or_dtmf(audio_16k: np.ndarray, cw_metrics: Dict[str, Any]) -> Tuple[str, str]:
+    """Attempt to decode a detected CW/tone burst via multimon-ng (narrowband-filtered MORSE_CW + full-band DTMF)
+    instead of discarding it blindly or sending it to Whisper."""
+    peak_hz = float(cw_metrics.get("peak_freq_hz") or 800.0)
+    if not MULTIMON_BIN or audio_16k.size < 2000:
+        return f"[CW/Tone Filtered — {peak_hz:.0f} Hz]", "tone-detector"
+
+    audio_22k = resample_linear_1d(audio_16k, AUDIO_RATE, MULTIMON_RATE)
+    results: List[str] = []
+    decoders_used: List[str] = []
+
+    # 1. Narrowband-filter around detected tone peak (+/- 120 Hz) to strip FM hiss before MORSE_CW
+    try:
+        lo = max(250.0, peak_hz - 120.0)
+        hi = min(3400.0, peak_hz + 120.0)
+        if hi > lo + 40.0 and audio_22k.size > 64:
+            sos = sp_signal.butter(4, [lo, hi], btype="bandpass", fs=MULTIMON_RATE, output="sos")
+            cw_clean = sp_signal.sosfiltfilt(sos, audio_22k).astype(np.float32)
+        else:
+            cw_clean = audio_22k
+        cw_txt, _ = run_multimon_ng("cw", cw_clean)
+        # Filter out pure punctuation/noise artifacts; keep meaningful alphanumeric Morse decodes
+        cw_clean_txt = cw_txt.replace("MORSE_CW:", "").strip()
+        alnum_count = sum(ch.isalnum() for ch in cw_clean_txt)
+        if alnum_count >= 2:
+            results.append(f"[CW {peak_hz:.0f} Hz] {cw_clean_txt}")
+            decoders_used.append("cw")
+    except Exception as exc:
+        log.debug("CW decode attempt skipped: %s", exc)
+
+    # 2. Check full-band audio for DTMF digits
+    try:
+        peak = float(np.max(np.abs(audio_22k)) + 1e-9)
+        pcm16 = (np.clip(audio_22k / max(peak, 0.25) * 0.85, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+        proc = subprocess.run(
+            [MULTIMON_BIN, "-t", "raw", "-q", "-a", "DTMF", "-"],
+            input=pcm16,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        dtmf_digits = []
+        for line in proc.stdout.decode("utf-8", "replace").splitlines():
+            m = re.search(r"DTMF:\s*([0-9A-D#*])", line)
+            if m:
+                dtmf_digits.append(m.group(1))
+        if dtmf_digits:
+            results.append(f"[DTMF] {''.join(dtmf_digits)}")
+            decoders_used.append("dtmf")
+    except Exception as exc:
+        log.debug("DTMF decode attempt skipped: %s", exc)
+
+    if results:
+        return " | ".join(results), f"multimon-ng ({'+'.join(decoders_used)})"
+    return f"[Tone/CW Filtered — {peak_hz:.0f} Hz (no Morse/DTMF decoded)]", "tone-detector"
+
 os.makedirs(QUEUE_DIR, exist_ok=True)
 os.makedirs(RECORDINGS_DIR, exist_ok=True)
 os.makedirs(LOG_DIR, exist_ok=True)
@@ -1053,11 +1110,12 @@ class AudioClipWriter(threading.Thread):
             model_used = digital_model
         elif clip["is_cw"]:
             status = "filtered_cw"
-            init_transcript = "[CW/Morse ID Filtered]"
-            model_used = ""
+            init_transcript, model_used = decode_detected_cw_or_dtmf(
+                clip["audio_16k"], clip.get("cw_metrics") or {}
+            )
         elif low_snr_skip:
             status = "skipped_low_snr"
-            init_transcript = f"[Skipped auto-Whisper: SNR {peak_snr_db:.1f} dB < {min_whisper_snr_db:.1f} dB]"
+            init_transcript = f"[Skipped: SNR {peak_snr_db:.1f} dB]"
             model_used = ""
         else:
             status = "queued"
