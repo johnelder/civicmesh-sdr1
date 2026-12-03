@@ -751,6 +751,26 @@
   </main>
 
   <div id="toast-container"></div>
+
+  <footer id="whisper-statusbar" class="whisper-statusbar" role="status" aria-live="polite">
+    <div class="wsb-left">
+      <span class="wsb-dot" id="wsb-dot"></span>
+      <span class="wsb-state-label" id="wsb-state">Whisper: Connecting...</span>
+      <span class="wsb-model mono" id="wsb-model">—</span>
+    </div>
+    <div class="wsb-center">
+      <span class="wsb-action" id="wsb-action">Waiting for STT worker telemetry...</span>
+      <span class="wsb-elapsed mono hidden" id="wsb-elapsed"></span>
+    </div>
+    <div class="wsb-right">
+      <button type="button" class="wsb-queue-pill" id="wsb-queue-btn" title="View queued clips in Live Feed">
+        <span>Queue:</span>
+        <strong id="wsb-queue-count">0</strong>
+      </button>
+      <span class="wsb-done muted small mono" id="wsb-done">Done: 0</span>
+    </div>
+  </footer>
+
   <script src="/app.js"></script>
 </body>
 

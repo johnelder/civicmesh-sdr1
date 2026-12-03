@@ -126,6 +126,97 @@ function renderHeader() {
   const enabledCh = state.channels.filter((c) => c.enabled).length;
   document.getElementById('pill-stats').textContent =
     `${activeTuners}/${state.devices.length} Tuners · ${enabledCh} Ch · ${state.transcriptions.length} Shown`;
+
+  renderWhisperStatusBar();
+}
+
+function renderWhisperStatusBar() {
+  const bar = document.getElementById('whisper-statusbar');
+  if (!bar) return;
+
+  const stt = state.workers.stt || {};
+  const meta = stt.meta || {};
+  const connected = Boolean(stt.connected);
+  const rawState = String(meta.state || (meta.loading ? 'loading' : meta.current_job ? 'transcribing' : 'idle')).toLowerCase();
+
+  let cssState = 'state-offline';
+  let stateText = 'Whisper: Offline';
+  let actionText = 'STT worker disconnected — waiting to reconnect...';
+
+  if (connected) {
+    if (meta.loading || rawState === 'loading') {
+      cssState = 'state-loading';
+      stateText = 'Whisper: Loading Model';
+      actionText = meta.action || `Loading model ${meta.loaded_model || state.settings.whisper_model || ''}...`;
+    } else if (rawState === 'transcribing' || rawState === 'retranscribing' || meta.current_job) {
+      cssState = 'state-active';
+      stateText = rawState === 'retranscribing' ? 'Whisper: Re-STT' : 'Whisper: Transcribing';
+      actionText = meta.action || `Transcribing ${meta.current_label || meta.current_job}`;
+    } else {
+      cssState = 'state-idle';
+      stateText = 'Whisper: Idle';
+      if (meta.last_action) {
+        const dur = meta.last_elapsed_sec != null ? ` (${Number(meta.last_elapsed_sec).toFixed(1)}s)` : '';
+        actionText = `Idle — watching queue · Last: ${meta.last_action}${dur}`;
+      } else {
+        actionText = meta.action || 'Idle — watching queue';
+      }
+    }
+  }
+
+  bar.className = `whisper-statusbar ${cssState}`;
+  document.getElementById('wsb-state').textContent = stateText;
+
+  const modelName = meta.loaded_model || state.settings.whisper_model || '—';
+  const computeTag = meta.compute ? ` · ${meta.compute}` : '';
+  document.getElementById('wsb-model').textContent = `${modelName}${computeTag}`;
+  document.getElementById('wsb-action').textContent = actionText;
+
+  const elapsedEl = document.getElementById('wsb-elapsed');
+  if (connected && cssState === 'state-active' && meta.job_started_at) {
+    const sec = Math.max(0, (Date.now() - Date.parse(meta.job_started_at)) / 1000);
+    elapsedEl.textContent = `${sec.toFixed(1)}s`;
+    elapsedEl.classList.remove('hidden');
+  } else {
+    elapsedEl.textContent = '';
+    elapsedEl.classList.add('hidden');
+  }
+
+  const qDepth = Number(meta.queue_depth ?? 0);
+  const qBtn = document.getElementById('wsb-queue-btn');
+  document.getElementById('wsb-queue-count').textContent = String(qDepth);
+  qBtn.classList.toggle('has-items', qDepth > 0);
+  qBtn.title = qDepth > 0
+    ? `${qDepth} clip(s) waiting in Whisper queue — click to view`
+    : 'Whisper queue is empty — click to open Live Feed';
+
+  const processed = Number(meta.processed_count ?? 0);
+  document.getElementById('wsb-done').textContent = `Done: ${processed}`;
+}
+
+setInterval(() => {
+  const meta = (state.workers.stt && state.workers.stt.meta) || {};
+  if (state.workers.stt && state.workers.stt.connected && meta.job_started_at) {
+    const el = document.getElementById('wsb-elapsed');
+    if (el && !el.classList.contains('hidden')) {
+      const sec = Math.max(0, (Date.now() - Date.parse(meta.job_started_at)) / 1000);
+      el.textContent = `${sec.toFixed(1)}s`;
+    }
+  }
+}, 250);
+
+const wsbQueueBtn = document.getElementById('wsb-queue-btn');
+if (wsbQueueBtn) {
+  wsbQueueBtn.addEventListener('click', () => {
+    const liveTabBtn = document.querySelector('.tab[data-tab="live"]');
+    if (liveTabBtn) liveTabBtn.click();
+    const statusSel = document.getElementById('feed-status');
+    const qDepth = Number((state.workers.stt && state.workers.stt.meta && state.workers.stt.meta.queue_depth) || 0);
+    if (statusSel) {
+      statusSel.value = qDepth > 0 ? 'queued' : '';
+      loadTranscriptions();
+    }
+  });
 }
 
 // ---- Rendering: Live Signal Bar ----
@@ -182,7 +273,7 @@ function drawSigCardGraph(card, chId, closeDb, openDb) {
   ctx.save();
   ctx.scale(dpr, dpr);
 
-  ctx.fillStyle = '#080e1a';
+  ctx.fillStyle = '#111';
   ctx.fillRect(0, 0, cssW, cssH);
 
   const padT = 5;
@@ -669,16 +760,16 @@ function renderTunerDeck() {
               Role
               <select class="dev-role">
                 ${['multichannel', 'window_scan', 'discovery', 'standby']
-                  .map((r) => `<option value="${r}" ${d.role === r ? 'selected' : ''}>${r}</option>`)
-                  .join('')}
+          .map((r) => `<option value="${r}" ${d.role === r ? 'selected' : ''}>${r}</option>`)
+          .join('')}
               </select>
             </label>
             <label>
               Sample Rate (Hz)
               <select class="dev-sr">
                 ${[1024000, 2048000, 2400000, 4000000, 6000000, 8000000, 10000000]
-                  .map((sr) => `<option value="${sr}" ${Number(d.sample_rate) === sr ? 'selected' : ''}>${(sr / 1e6).toFixed(3)} MS/s</option>`)
-                  .join('')}
+          .map((sr) => `<option value="${sr}" ${Number(d.sample_rate) === sr ? 'selected' : ''}>${(sr / 1e6).toFixed(3)} MS/s</option>`)
+          .join('')}
               </select>
             </label>
             <label>
@@ -828,11 +919,11 @@ function renderTunerDeck() {
     const activeDisc = state.devices.find((d) => d.role === 'discovery' && d.enabled);
     discDevSel.innerHTML = state.devices.length
       ? state.devices
-          .map(
-            (d) =>
-              `<option value="${d.id}">${esc(d.label)} [${esc(d.role)}${d.status === 'running' ? ' · running' : ''}]</option>`
-          )
-          .join('')
+        .map(
+          (d) =>
+            `<option value="${d.id}">${esc(d.label)} [${esc(d.role)}${d.status === 'running' ? ' · running' : ''}]</option>`
+        )
+        .join('')
       : '<option value="">No SDR devices found</option>';
     if (activeDisc) discDevSel.value = String(activeDisc.id);
     else if (prevDisc && state.devices.some((d) => String(d.id) === prevDisc)) discDevSel.value = prevDisc;
@@ -843,8 +934,8 @@ function renderTunerDeck() {
     const prevS = schedDevSel.value;
     schedDevSel.innerHTML = state.devices.length
       ? state.devices
-          .map((d) => `<option value="${d.id}">${esc(d.label)} (${esc(d.driver)})</option>`)
-          .join('')
+        .map((d) => `<option value="${d.id}">${esc(d.label)} (${esc(d.driver)})</option>`)
+        .join('')
       : '<option value="">No SDR devices found</option>';
     if (prevS && state.devices.some((d) => String(d.id) === prevS)) schedDevSel.value = prevS;
   }
@@ -1068,11 +1159,11 @@ function renderChannels() {
     const sorted = [...state.channels].sort((a, b) => Number(a.freq_hz) - Number(b.freq_hz));
     schedChSel.innerHTML = sorted.length
       ? sorted
-          .map(
-            (c) =>
-              `<option value="${c.id}">${esc(c.label)} — ${fmtMHz(c.freq_hz)}${c.group_name ? ` [${esc(c.group_name)}]` : ''}</option>`
-          )
-          .join('')
+        .map(
+          (c) =>
+            `<option value="${c.id}">${esc(c.label)} — ${fmtMHz(c.freq_hz)}${c.group_name ? ` [${esc(c.group_name)}]` : ''}</option>`
+        )
+        .join('')
       : '<option value="">Add preset channels in Channel Manager first</option>';
     if (prevCh && sorted.some((c) => String(c.id) === prevCh)) schedChSel.value = prevCh;
   }
@@ -1591,11 +1682,11 @@ function renderSchedules() {
       const startLocal = Number.isNaN(startDate.getTime())
         ? s.start_at
         : startDate.toLocaleString(undefined, {
-            month: 'short',
-            day: '2-digit',
-            hour: '2-digit',
-            minute: '2-digit',
-          });
+          month: 'short',
+          day: '2-digit',
+          hour: '2-digit',
+          minute: '2-digit',
+        });
 
       let subTime = '';
       if (s.status === 'active' && liveDev) {
@@ -2433,6 +2524,9 @@ function connectWS() {
           const idx = state.transcriptions.findIndex((x) => x.id === tx.id);
           if (idx >= 0) state.transcriptions[idx] = { ...state.transcriptions[idx], ...tx };
           else state.transcriptions.unshift(tx);
+          if (msg.type === 'recording_created' && tx.status === 'queued' && state.workers.stt && state.workers.stt.meta) {
+            state.workers.stt.meta.queue_depth = Number(state.workers.stt.meta.queue_depth || 0) + 1;
+          }
           renderTranscriptions();
           renderHeader();
         }

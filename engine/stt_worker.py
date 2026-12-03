@@ -283,16 +283,72 @@ class STTWorker:
         self.engine = WhisperEngine(MODELS_DIR)
         self.running = True
         self.ws_outbound: Optional[asyncio.Queue] = None
+        self.event_loop: Optional[asyncio.AbstractEventLoop] = None
         self.retranscribe_queue: asyncio.Queue = asyncio.Queue()
         self.processed_count = 0
         self.current_job: Optional[str] = None
+        self.current_label: Optional[str] = None
+        self.current_freq_hz: Optional[int] = None
+        self.job_started_at: Optional[str] = None
+        self.status_state: str = "idle"
+        self.current_action: str = "Idle — watching queue"
+        self.last_action: Optional[str] = None
+        self.last_elapsed_sec: Optional[float] = None
 
     def _enqueue_ws(self, payload: Dict[str, Any]) -> None:
-        if self.ws_outbound is not None:
+        if self.ws_outbound is None:
+            return
+        if self.event_loop is not None and self.event_loop.is_running():
+            def _put():
+                try:
+                    self.ws_outbound.put_nowait(payload)
+                except asyncio.QueueFull:
+                    pass
             try:
-                self.ws_outbound.put_nowait(payload)
-            except asyncio.QueueFull:
+                self.event_loop.call_soon_threadsafe(_put)
+                return
+            except RuntimeError:
                 pass
+        try:
+            self.ws_outbound.put_nowait(payload)
+        except asyncio.QueueFull:
+            pass
+
+    def _build_status_payload(self) -> Dict[str, Any]:
+        wav_q = len(self._find_queue_items())
+        re_q = self.retranscribe_queue.qsize()
+        state = "loading" if self.engine.loading else self.status_state
+        action = (
+            f"Loading Whisper model {self.engine.loaded_key[0] if self.engine.loaded_key else ''}...".strip()
+            if self.engine.loading and state == "loading" and self.status_state == "idle"
+            else self.current_action
+        )
+        return {
+            "type": "stt_status",
+            "state": state,
+            "action": action,
+            "loaded_model": self.engine.loaded_key[0] if self.engine.loaded_key else None,
+            "compute": (
+                f"{self.engine.loaded_key[1]}/{self.engine.loaded_key[2]}"
+                if self.engine.loaded_key
+                else None
+            ),
+            "loading": self.engine.loading,
+            "current_job": self.current_job,
+            "current_label": self.current_label,
+            "current_freq_hz": self.current_freq_hz,
+            "job_started_at": self.job_started_at,
+            "queue_depth": wav_q + re_q,
+            "wav_queue_depth": wav_q,
+            "retranscribe_depth": re_q,
+            "processed_count": self.processed_count,
+            "last_action": self.last_action,
+            "last_elapsed_sec": self.last_elapsed_sec,
+            "timestamp": utc_now_iso(),
+        }
+
+    def _emit_status(self) -> None:
+        self._enqueue_ws(self._build_status_payload())
 
     def _find_queue_items(self):
         items = []
@@ -330,6 +386,7 @@ class STTWorker:
 
         channel_id: Optional[int] = None
         freq_hz: Optional[int] = None
+        clip_label: Optional[str] = None
         if os.path.exists(meta_path):
             try:
                 with open(meta_path, "r", encoding="utf-8") as mf:
@@ -338,6 +395,8 @@ class STTWorker:
                         channel_id = int(meta["channel_id"])
                     if meta.get("freq_hz") is not None:
                         freq_hz = int(meta["freq_hz"])
+                    if meta.get("label"):
+                        clip_label = str(meta["label"])
             except Exception:
                 pass
 
@@ -346,21 +405,32 @@ class STTWorker:
             stem = os.path.splitext(base)[0]
             with self.db.connection() as conn:
                 row = conn.execute(
-                    "SELECT id, channel_id, freq_hz FROM transcriptions WHERE filename LIKE ? ORDER BY id DESC LIMIT 1",
+                    "SELECT id, channel_id, freq_hz, label FROM transcriptions WHERE filename LIKE ? ORDER BY id DESC LIMIT 1",
                     (f"{stem}.%",),
                 ).fetchone()
                 if row:
                     tx_id = int(row["id"])
                     channel_id = row["channel_id"]
                     freq_hz = row["freq_hz"]
-        elif channel_id is None:
+                    clip_label = clip_label or row["label"]
+        elif channel_id is None or clip_label is None:
             with self.db.connection() as conn:
                 row = conn.execute(
-                    "SELECT channel_id, freq_hz FROM transcriptions WHERE id = ?", (tx_id,)
+                    "SELECT channel_id, freq_hz, label FROM transcriptions WHERE id = ?", (tx_id,)
                 ).fetchone()
                 if row:
-                    channel_id = row["channel_id"]
-                    freq_hz = row["freq_hz"]
+                    channel_id = channel_id if channel_id is not None else row["channel_id"]
+                    freq_hz = freq_hz if freq_hz is not None else row["freq_hz"]
+                    clip_label = clip_label or row["label"]
+
+        display_label = clip_label or os.path.splitext(base)[0]
+        freq_tag = f" ({freq_hz / 1e6:.4f} MHz)" if freq_hz else ""
+        self.current_label = display_label
+        self.current_freq_hz = freq_hz
+        self.job_started_at = utc_now_iso()
+        self.status_state = "transcribing"
+        self.current_action = f"Transcribing {display_label}{freq_tag}"
+        self._emit_status()
 
         channel_prompt = self.db.get_channel_prompt(channel_id, freq_hz)
         initial_prompt = build_effective_prompt(system_prompt, channel_prompt)
@@ -388,6 +458,8 @@ class STTWorker:
                     model_used=model_used,
                 )
             self.processed_count += 1
+            self.last_action = f"Transcribed {display_label}{freq_tag}"
+            self.last_elapsed_sec = round(elapsed, 2)
             log.info(
                 "Transcribed %s in %.2fs (%s): %s",
                 base,
@@ -398,6 +470,8 @@ class STTWorker:
             return updated
         except Exception as exc:
             log.exception("Transcription failed for %s: %s", base, exc)
+            self.last_action = f"Error on {display_label}"
+            self.last_elapsed_sec = round(time.monotonic() - t0, 2)
             if tx_id is not None:
                 return self.db.update_transcription(
                     tx_id=tx_id,
@@ -407,13 +481,19 @@ class STTWorker:
             return None
         finally:
             self.current_job = None
-            # Delete temporary queue WAV and sidecar once handled
+            self.current_label = None
+            self.current_freq_hz = None
+            self.job_started_at = None
+            # Delete temporary queue WAV and sidecar once handled BEFORE emitting idle status
             for p in (wav_path, meta_path):
                 try:
                     if os.path.exists(p):
                         os.remove(p)
                 except OSError:
                     pass
+            self.status_state = "idle"
+            self.current_action = "Idle — watching queue"
+            self._emit_status()
 
     def _process_retranscribe(self, tx_id: int) -> Optional[Dict[str, Any]]:
         with self.db.connection() as conn:
@@ -431,7 +511,17 @@ class STTWorker:
             channel_prompt,
         )
         self.db.update_transcription(tx_id, status="processing")
+        t0 = time.monotonic()
+        display_label = row["label"] or row["filename"]
+        freq_hz = row["freq_hz"]
+        freq_tag = f" ({freq_hz / 1e6:.4f} MHz)" if freq_hz else ""
         self.current_job = row["filename"]
+        self.current_label = display_label
+        self.current_freq_hz = freq_hz
+        self.job_started_at = utc_now_iso()
+        self.status_state = "retranscribing"
+        self.current_action = f"Re-transcribing {display_label}{freq_tag}"
+        self._emit_status()
         try:
             text, model_used = self.engine.transcribe_file(
                 audio_path=audio_path,
@@ -441,7 +531,11 @@ class STTWorker:
                 initial_prompt=effective_prompt,
                 remote_url=settings.get("whisper_remote_url", ""),
             )
+            elapsed = time.monotonic() - t0
             final_text = text if text else "[No speech detected]"
+            self.processed_count += 1
+            self.last_action = f"Re-transcribed {display_label}{freq_tag}"
+            self.last_elapsed_sec = round(elapsed, 2)
             return self.db.update_transcription(
                 tx_id=tx_id,
                 status="done",
@@ -450,27 +544,44 @@ class STTWorker:
             )
         except Exception as exc:
             log.exception("Retranscribe failed for tx %d: %s", tx_id, exc)
+            self.last_action = f"Re-STT error on {display_label}"
+            self.last_elapsed_sec = round(time.monotonic() - t0, 2)
             return self.db.update_transcription(tx_id, status="error", transcript=f"[Error: {exc}]")
         finally:
             self.current_job = None
+            self.current_label = None
+            self.current_freq_hz = None
+            self.job_started_at = None
+            self.status_state = "idle"
+            self.current_action = "Idle — watching queue"
+            self._emit_status()
 
     async def queue_loop(self) -> None:
+        self.event_loop = asyncio.get_running_loop()
         # Warm up configured model on startup so first live clip transcribes instantly
         settings = self.db.get_settings()
         if (settings.get("whisper_compute_device") or "auto").lower() != "remote":
+            model_name = settings.get("whisper_model", "small.en")
             dev, ctype = detect_compute(
                 settings.get("whisper_compute_device", "auto"),
                 settings.get("whisper_compute_type", "int8"),
             )
+            self.status_state = "loading"
+            self.current_action = f"Loading model {model_name} ({dev}/{ctype})..."
+            self._emit_status()
             try:
                 await asyncio.to_thread(
                     self.engine.ensure_loaded,
-                    settings.get("whisper_model", "small.en"),
+                    model_name,
                     dev,
                     ctype,
                 )
             except Exception as exc:
                 log.warning("Initial model preload skipped/failed: %s", exc)
+            finally:
+                self.status_state = "idle"
+                self.current_action = "Idle — watching queue"
+                self._emit_status()
 
         while self.running:
             did_work = False
@@ -512,29 +623,14 @@ class STTWorker:
                         last_hb = 0.0
                         while self.running:
                             now = time.monotonic()
-                            if now - last_hb >= 3.0:
-                                await ws.send(
-                                    json.dumps(
-                                        {
-                                            "type": "stt_status",
-                                            "loaded_model": self.engine.loaded_key[0] if self.engine.loaded_key else None,
-                                            "compute": (
-                                                f"{self.engine.loaded_key[1]}/{self.engine.loaded_key[2]}"
-                                                if self.engine.loaded_key
-                                                else None
-                                            ),
-                                            "loading": self.engine.loading,
-                                            "current_job": self.current_job,
-                                            "queue_depth": len(self._find_queue_items()),
-                                            "processed_count": self.processed_count,
-                                            "timestamp": utc_now_iso(),
-                                        }
-                                    )
-                                )
+                            if now - last_hb >= 2.0:
+                                await ws.send(json.dumps(self._build_status_payload()))
                                 last_hb = now
                             try:
-                                evt = await asyncio.wait_for(self.ws_outbound.get(), timeout=0.25)
+                                evt = await asyncio.wait_for(self.ws_outbound.get(), timeout=0.2)
                                 await ws.send(json.dumps(evt))
+                                if evt.get("type") == "stt_status":
+                                    last_hb = time.monotonic()
                             except asyncio.TimeoutError:
                                 pass
 
@@ -546,20 +642,30 @@ class STTWorker:
                                 if cmd == "reload_settings":
                                     settings = self.db.get_settings()
                                     if (settings.get("whisper_compute_device") or "auto").lower() != "remote":
+                                        model_name = settings.get("whisper_model", "small.en")
                                         dev, ctype = detect_compute(
                                             settings.get("whisper_compute_device", "auto"),
                                             settings.get("whisper_compute_type", "int8"),
                                         )
-                                        asyncio.create_task(
-                                            asyncio.to_thread(
-                                                self.engine.ensure_loaded,
-                                                settings.get("whisper_model", "small.en"),
-                                                dev,
-                                                ctype,
-                                            )
-                                        )
+                                        async def _reload_model():
+                                            self.status_state = "loading"
+                                            self.current_action = f"Loading model {model_name} ({dev}/{ctype})..."
+                                            self._emit_status()
+                                            try:
+                                                await asyncio.to_thread(
+                                                    self.engine.ensure_loaded,
+                                                    model_name,
+                                                    dev,
+                                                    ctype,
+                                                )
+                                            finally:
+                                                self.status_state = "idle"
+                                                self.current_action = "Idle — watching queue"
+                                                self._emit_status()
+                                        asyncio.create_task(_reload_model())
                                 elif cmd == "retranscribe" and msg.get("id"):
                                     await self.retranscribe_queue.put(int(msg["id"]))
+                                    self._emit_status()
                             except Exception as exc:
                                 log.error("STT WS command error: %s", exc)
 
