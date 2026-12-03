@@ -144,6 +144,10 @@
         <div class="card-header wrap">
           <h2>Dispatch Transcript &amp; Audio Feed</h2>
           <div class="feed-controls">
+            <button type="button" class="btn btn-secondary btn-sm btn-autoplay-toggle" id="btn-feed-autoplay"
+              title="Automatically queue and play each newly arriving recording sequentially without overlapping">▶ Auto-Play: OFF</button>
+            <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-feed-autoplay-skip"
+              title="Skip currently playing clip and play next in queue">⏭ Skip</button>
             <input type="text" id="filter-search" placeholder="Search transcripts, labels, freq..." />
             <select id="filter-label">
               <option value="">All Channels</option>

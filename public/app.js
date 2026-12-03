@@ -4,6 +4,13 @@ const state = {
   devices: [],
   channels: [],
   transcriptions: [],
+  feedAutoPlay: {
+    enabled: false,
+    queue: [],
+    playingId: null,
+    seenIds: new Set(),
+    timer: null,
+  },
   settings: {},
   models: [],
   workers: { dsp: {}, stt: {} },
@@ -1824,6 +1831,37 @@ function createTxRow(tx) {
     </td>`;
 
   const id = Number(tx.id);
+  const audioEl = row.querySelector('audio.tx-audio');
+  if (audioEl) {
+    audioEl.addEventListener('play', () => {
+      // Prevent any two feed clips from overlapping when user manually starts playback
+      document.querySelectorAll('#tx-tbody audio.tx-audio').forEach((other) => {
+        if (other !== audioEl && !other.paused && !other.ended) {
+          try { other.pause(); } catch { /* ignore */ }
+        }
+      });
+      document.querySelectorAll('#tx-tbody tr.tx-row-playing').forEach((r) => r.classList.remove('tx-row-playing'));
+      row.classList.add('tx-row-playing');
+    });
+    audioEl.addEventListener('ended', () => {
+      row.classList.remove('tx-row-playing');
+      if (state.feedAutoPlay.playingId === id) {
+        state.feedAutoPlay.playingId = null;
+        updateFeedAutoPlayUI();
+        scheduleFeedAutoPlayNext(250);
+      } else if (state.feedAutoPlay.enabled && state.feedAutoPlay.playingId === null) {
+        scheduleFeedAutoPlayNext(250);
+      }
+    });
+    audioEl.addEventListener('error', () => {
+      row.classList.remove('tx-row-playing');
+      if (state.feedAutoPlay.playingId === id) {
+        state.feedAutoPlay.playingId = null;
+        updateFeedAutoPlayUI();
+        scheduleFeedAutoPlayNext(150);
+      }
+    });
+  }
   row.querySelector('.tx-sel').addEventListener('change', (e) => {
     if (e.target.checked) state.selectedTxIds.add(id);
     else state.selectedTxIds.delete(id);
@@ -1893,6 +1931,151 @@ function updateBulkDeleteBtn() {
   const btn = document.getElementById('btn-bulk-delete');
   btn.disabled = state.selectedTxIds.size === 0;
   btn.textContent = `Delete Selected (${state.selectedTxIds.size})`;
+}
+
+// ---- Feed Auto-Play Sequential Listen Queue ----
+function updateFeedAutoPlayUI() {
+  const btn = document.getElementById('btn-feed-autoplay');
+  const skipBtn = document.getElementById('btn-feed-autoplay-skip');
+  if (!btn) return;
+  const ap = state.feedAutoPlay;
+  btn.classList.toggle('active', ap.enabled);
+  const qLen = ap.queue.length;
+  if (!ap.enabled) {
+    btn.textContent = '▶ Auto-Play: OFF';
+  } else if (ap.playingId !== null) {
+    btn.textContent = qLen > 0 ? `🔊 Auto-Play: ON (${qLen} queued)` : '🔊 Auto-Play: Playing';
+  } else {
+    btn.textContent = qLen > 0 ? `🔊 Auto-Play: ON (${qLen} queued)` : '🔊 Auto-Play: ON';
+  }
+  if (skipBtn) {
+    skipBtn.classList.toggle('hidden', !ap.enabled || ap.playingId === null);
+  }
+}
+
+function matchesFeedAutoPlayFilter(tx) {
+  if (!tx || !tx.filename) return false;
+  const filterLabel = (document.getElementById('filter-label')?.value || '').trim();
+  if (filterLabel) {
+    const txLbl = String(tx.label || '');
+    if (txLbl !== filterLabel && !txLbl.startsWith(`${filterLabel} [`)) return false;
+  }
+  const filterStatus = (document.getElementById('filter-status')?.value || '').trim();
+  if (filterStatus && filterStatus !== 'queued' && filterStatus !== 'done' && tx.status !== filterStatus) {
+    return false;
+  }
+  const filterSearch = (document.getElementById('filter-search')?.value || '').trim().toLowerCase();
+  if (filterSearch) {
+    const hay = `${tx.label || ''} ${tx.transcript || ''} ${tx.filename || ''} ${tx.freq_hz || ''}`.toLowerCase();
+    if (!hay.includes(filterSearch)) return false;
+  }
+  return true;
+}
+
+function enqueueFeedAutoPlay(tx) {
+  const ap = state.feedAutoPlay;
+  if (!ap.enabled || !tx || tx.id == null) return;
+  const id = Number(tx.id);
+  if (ap.seenIds.has(id)) return;
+  if (!matchesFeedAutoPlayFilter(tx)) return;
+  ap.seenIds.add(id);
+  if (ap.seenIds.size > 500) {
+    const first = ap.seenIds.values().next().value;
+    ap.seenIds.delete(first);
+  }
+  ap.queue.push(id);
+  updateFeedAutoPlayUI();
+  processFeedAutoPlayQueue();
+}
+
+function scheduleFeedAutoPlayNext(delayMs = 250) {
+  const ap = state.feedAutoPlay;
+  if (ap.timer) clearTimeout(ap.timer);
+  ap.timer = setTimeout(() => {
+    ap.timer = null;
+    processFeedAutoPlayQueue();
+  }, delayMs);
+}
+
+function processFeedAutoPlayQueue() {
+  const ap = state.feedAutoPlay;
+  if (!ap.enabled) return;
+
+  if (ap.playingId !== null) {
+    const curRow = document.querySelector(`#tx-tbody tr[data-tx-id="${ap.playingId}"]`);
+    const curAudio = curRow && curRow.querySelector('audio.tx-audio');
+    if (curAudio && !curAudio.ended && !curAudio.paused) {
+      updateFeedAutoPlayUI();
+      return;
+    }
+    if (curRow) curRow.classList.remove('tx-row-playing');
+    ap.playingId = null;
+  }
+
+  // Wait politely if user is manually listening to another clip in the table
+  const manualPlaying = [...document.querySelectorAll('#tx-tbody audio.tx-audio')].some(
+    (a) => !a.paused && !a.ended
+  );
+  if (manualPlaying) {
+    updateFeedAutoPlayUI();
+    return;
+  }
+
+  while (ap.queue.length > 0) {
+    const nextId = ap.queue.shift();
+    const row = document.querySelector(`#tx-tbody tr[data-tx-id="${nextId}"]`);
+    const audioEl = row && row.querySelector('audio.tx-audio');
+    if (!audioEl) continue;
+
+    ap.playingId = nextId;
+    document.querySelectorAll('#tx-tbody tr.tx-row-playing').forEach((r) => r.classList.remove('tx-row-playing'));
+    row.classList.add('tx-row-playing');
+    updateFeedAutoPlayUI();
+
+    try {
+      audioEl.currentTime = 0;
+      const p = audioEl.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch((err) => {
+          row.classList.remove('tx-row-playing');
+          ap.playingId = null;
+          updateFeedAutoPlayUI();
+          if (err && err.name === 'NotAllowedError') {
+            toast('Browser blocked autoplay — click Auto-Play again to unlock audio', true);
+          } else {
+            scheduleFeedAutoPlayNext(200);
+          }
+        });
+      }
+      return;
+    } catch {
+      row.classList.remove('tx-row-playing');
+      ap.playingId = null;
+    }
+  }
+  updateFeedAutoPlayUI();
+}
+
+function stopFeedAutoPlay({ keepEnabled = false } = {}) {
+  const ap = state.feedAutoPlay;
+  if (ap.timer) {
+    clearTimeout(ap.timer);
+    ap.timer = null;
+  }
+  if (ap.playingId !== null) {
+    const curRow = document.querySelector(`#tx-tbody tr[data-tx-id="${ap.playingId}"]`);
+    const curAudio = curRow && curRow.querySelector('audio.tx-audio');
+    if (curAudio && !curAudio.paused) {
+      try { curAudio.pause(); } catch { /* ignore */ }
+    }
+    if (curRow) curRow.classList.remove('tx-row-playing');
+    ap.playingId = null;
+  }
+  if (!keepEnabled) {
+    ap.enabled = false;
+    ap.queue = [];
+  }
+  updateFeedAutoPlayUI();
 }
 
 // ---- Rendering: Settings ----
@@ -4631,6 +4814,32 @@ document.getElementById('filter-search').addEventListener('input', () => {
 });
 document.getElementById('filter-label').addEventListener('change', loadTranscriptions);
 document.getElementById('filter-status').addEventListener('change', loadTranscriptions);
+document.getElementById('btn-feed-autoplay')?.addEventListener('click', () => {
+  const ap = state.feedAutoPlay;
+  if (ap.enabled) {
+    stopFeedAutoPlay({ keepEnabled: false });
+    toast('Feed Auto-Play disabled');
+    return;
+  }
+  // Unlock Web Audio / HTML5 media playback inside the user gesture
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (AudioCtx) {
+      const ctx = new AudioCtx();
+      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+      setTimeout(() => ctx.close().catch(() => {}), 250);
+    }
+  } catch { /* ignore */ }
+  ap.enabled = true;
+  ap.queue = [];
+  ap.seenIds = new Set(state.transcriptions.map((t) => Number(t.id)));
+  updateFeedAutoPlayUI();
+  toast('Feed Auto-Play enabled — new recordings will queue & play sequentially');
+});
+document.getElementById('btn-feed-autoplay-skip')?.addEventListener('click', () => {
+  stopFeedAutoPlay({ keepEnabled: true });
+  scheduleFeedAutoPlayNext(100);
+});
 
 document.getElementById('select-all-tx').addEventListener('change', (e) => {
   state.selectedTxIds.clear();
@@ -5449,6 +5658,9 @@ function connectWS() {
           }
           renderTranscriptions();
           renderHeader();
+          if (msg.type === 'recording_created') {
+            enqueueFeedAutoPlay(tx);
+          }
         }
       } else if (msg.type === 'transcriptions_deleted') {
         loadTranscriptions();
