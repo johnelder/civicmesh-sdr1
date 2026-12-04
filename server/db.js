@@ -613,8 +613,8 @@ class CivicMeshDB {
       params.push(pat, pat, pat, pat);
     }
     if (label) {
-      where.push('label = ?');
-      params.push(label);
+      where.push('(label = ? OR label LIKE ?)');
+      params.push(label, `${label} [%`);
     }
     if (status) {
       where.push('status = ?');

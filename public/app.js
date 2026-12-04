@@ -155,8 +155,11 @@ function renderHeader() {
 
   const activeTuners = state.devices.filter((d) => d.status === 'running').length;
   const enabledCh = state.channels.filter((c) => c.enabled).length;
+  const shownTx = typeof getFilteredSortedTranscriptions === 'function'
+    ? getFilteredSortedTranscriptions().length
+    : state.transcriptions.length;
   document.getElementById('pill-stats').textContent =
-    `${activeTuners}/${state.devices.length} Tuners · ${enabledCh} Ch · ${state.transcriptions.length} Shown`;
+    `${activeTuners}/${state.devices.length} Tuners · ${enabledCh} Ch · ${shownTx} Shown`;
 
   renderWhisperStatusBar();
 }
@@ -1879,10 +1882,47 @@ function createTxRow(tx) {
   return row;
 }
 
+function matchesTxFilter(tx, { relaxStatusForAutoPlay = false } = {}) {
+  if (!tx) return false;
+  const filterLabel = (document.getElementById('filter-label')?.value || '').trim();
+  if (filterLabel) {
+    const txLbl = String(tx.label || '');
+    if (txLbl !== filterLabel && !txLbl.startsWith(`${filterLabel} [`)) return false;
+  }
+  const filterStatus = (document.getElementById('filter-status')?.value || '').trim();
+  if (filterStatus) {
+    if (relaxStatusForAutoPlay) {
+      if (filterStatus !== 'queued' && filterStatus !== 'done' && tx.status !== filterStatus) return false;
+    } else if (tx.status !== filterStatus) {
+      return false;
+    }
+  }
+  const filterSearch = (document.getElementById('filter-search')?.value || '').trim().toLowerCase();
+  if (filterSearch) {
+    const freqMhz = tx.freq_hz ? (Number(tx.freq_hz) / 1e6).toFixed(4) : '';
+    const hay = `${tx.label || ''} ${tx.transcript || ''} ${tx.filename || ''} ${tx.freq_hz || ''} ${freqMhz} ${tx.model_used || ''} ${tx.metadata_json || ''}`.toLowerCase();
+    if (!hay.includes(filterSearch)) return false;
+  }
+  return true;
+}
+
+function getFilteredSortedTranscriptions() {
+  return (state.transcriptions || [])
+    .filter((tx) => matchesTxFilter(tx))
+    .sort((a, b) => {
+      const cmp = String(b.started_at || '').localeCompare(String(a.started_at || ''));
+      if (cmp !== 0) return cmp;
+      return Number(b.id || 0) - Number(a.id || 0);
+    });
+}
+
 function renderTranscriptions() {
   const tbody = document.getElementById('tx-tbody');
-  if (!state.transcriptions.length) {
+  const visible = getFilteredSortedTranscriptions();
+  if (!visible.length) {
     tbody.innerHTML = '<tr><td colspan="6" class="empty-state">No transmissions match your current filter.</td></tr>';
+    const selAll = document.getElementById('select-all-tx');
+    if (selAll) selAll.checked = false;
     updateBulkDeleteBtn();
     return;
   }
@@ -1891,8 +1931,8 @@ function renderTranscriptions() {
   const emptyRow = tbody.querySelector('tr:not([data-tx-id])');
   if (emptyRow) emptyRow.remove();
 
-  // Map existing rows and prune rows no longer in current list
-  const desiredIds = new Set(state.transcriptions.map((tx) => String(tx.id)));
+  // Map existing rows and prune rows no longer in current filtered view
+  const desiredIds = new Set(visible.map((tx) => String(tx.id)));
   const existingById = new Map();
   tbody.querySelectorAll('tr[data-tx-id]').forEach((row) => {
     const k = row.dataset.txId;
@@ -1904,8 +1944,8 @@ function renderTranscriptions() {
   });
 
   // Insert new rows and update existing rows in place WITHOUT moving playing <audio> nodes
-  for (let i = 0; i < state.transcriptions.length; i++) {
-    const tx = state.transcriptions[i];
+  for (let i = 0; i < visible.length; i++) {
+    const tx = visible[i];
     const k = String(tx.id);
     let row = existingById.get(k);
     if (!row) {
@@ -1924,6 +1964,10 @@ function renderTranscriptions() {
     }
   }
 
+  const selAll = document.getElementById('select-all-tx');
+  if (selAll) {
+    selAll.checked = visible.length > 0 && visible.every((tx) => state.selectedTxIds.has(tx.id));
+  }
   updateBulkDeleteBtn();
 }
 
@@ -1955,21 +1999,7 @@ function updateFeedAutoPlayUI() {
 
 function matchesFeedAutoPlayFilter(tx) {
   if (!tx || !tx.filename) return false;
-  const filterLabel = (document.getElementById('filter-label')?.value || '').trim();
-  if (filterLabel) {
-    const txLbl = String(tx.label || '');
-    if (txLbl !== filterLabel && !txLbl.startsWith(`${filterLabel} [`)) return false;
-  }
-  const filterStatus = (document.getElementById('filter-status')?.value || '').trim();
-  if (filterStatus && filterStatus !== 'queued' && filterStatus !== 'done' && tx.status !== filterStatus) {
-    return false;
-  }
-  const filterSearch = (document.getElementById('filter-search')?.value || '').trim().toLowerCase();
-  if (filterSearch) {
-    const hay = `${tx.label || ''} ${tx.transcript || ''} ${tx.filename || ''} ${tx.freq_hz || ''}`.toLowerCase();
-    if (!hay.includes(filterSearch)) return false;
-  }
-  return true;
+  return matchesTxFilter(tx, { relaxStatusForAutoPlay: true });
 }
 
 function enqueueFeedAutoPlay(tx) {
@@ -4070,16 +4100,46 @@ async function stopDiscoveryListen() {
   renderDiscoveredSignals();
 }
 
+function getFilteredSortedDiscoveredSignals() {
+  const showIgnored = Boolean(document.getElementById('disc-show-ignored')?.checked);
+  const showRfi = Boolean(document.getElementById('disc-show-rfi')?.checked);
+  const sortKey = document.getElementById('disc-sort')?.value || 'last_seen';
+  const filtered = (state.discoveredSignals || []).filter((s) => {
+    if (!showIgnored && s.status === 'ignored') return false;
+    if (!showRfi && s.status === 'rfi') return false;
+    return true;
+  });
+  filtered.sort((a, b) => {
+    if (sortKey === 'hits') {
+      const dh = Number(b.hit_count || 0) - Number(a.hit_count || 0);
+      return dh !== 0 ? dh : Number(b.peak_snr_db || 0) - Number(a.peak_snr_db || 0);
+    }
+    if (sortKey === 'snr') {
+      const ds = Number(b.peak_snr_db || 0) - Number(a.peak_snr_db || 0);
+      return ds !== 0 ? ds : Number(b.hit_count || 0) - Number(a.hit_count || 0);
+    }
+    if (sortKey === 'freq') {
+      return Number(a.freq_hz || 0) - Number(b.freq_hz || 0);
+    }
+    return String(b.last_seen_at || '').localeCompare(String(a.last_seen_at || ''));
+  });
+  return filtered;
+}
+
 function renderDiscoveredSignals() {
   const tbody = document.getElementById('disc-tbody');
-  document.getElementById('disc-count').textContent = String(state.discoveredSignals.length);
+  const allSigs = state.discoveredSignals || [];
+  const visible = getFilteredSortedDiscoveredSignals();
+  const hiddenCount = allSigs.filter((s) => s.status === 'ignored').length;
+  const rfiCount = allSigs.filter((s) => s.status === 'rfi').length;
+  document.getElementById('disc-count').textContent = String(visible.length);
   const hidEl = document.getElementById('disc-hidden-count');
-  if (hidEl) hidEl.textContent = String(state.discoveredHiddenCount || 0);
+  if (hidEl) hidEl.textContent = String(hiddenCount || state.discoveredHiddenCount || 0);
   const rfiEl = document.getElementById('disc-rfi-count');
-  if (rfiEl) rfiEl.textContent = String(state.discoveredRfiCount || 0);
+  if (rfiEl) rfiEl.textContent = String(rfiCount || state.discoveredRfiCount || 0);
 
-  if (!state.discoveredSignals.length) {
-    tbody.innerHTML = '<tr><td colspan="7" class="empty-state">No discovered signals yet. Start a Discovery sweep above.</td></tr>';
+  if (!visible.length) {
+    tbody.innerHTML = '<tr><td colspan="7" class="empty-state">No discovered signals match your current filter. Start a Discovery sweep above.</td></tr>';
     return;
   }
 
@@ -4107,7 +4167,7 @@ function renderDiscoveredSignals() {
 
   const listenFreq = state.discoveryListen && state.discoveryListen.active ? Number(state.discoveryListen.freq_hz) : null;
 
-  tbody.innerHTML = state.discoveredSignals
+  tbody.innerHTML = visible
     .map((s) => {
       const isListening = listenFreq !== null && Math.abs(listenFreq - Number(s.freq_hz)) <= 2000;
       const rowCls = [
@@ -4212,10 +4272,8 @@ tbody.querySelectorAll('tr[data-sig-id]').forEach((row) => {
 }
 
 async function loadDiscoveredSignals() {
-  const showIgnored = document.getElementById('disc-show-ignored')?.checked ? '1' : '0';
-  const showRfi = document.getElementById('disc-show-rfi')?.checked ? '1' : '0';
-  const sort = document.getElementById('disc-sort').value;
-  const params = new URLSearchParams({ show_ignored: showIgnored, show_rfi: showRfi, sort, limit: '250' });
+  // Always fetch full unfiltered discovery set; filtering & sorting run purely client-side
+  const params = new URLSearchParams({ show_ignored: '1', show_rfi: '1', sort: 'last_seen', limit: '1000' });
   const data = await api(`/api/discovery/signals?${params.toString()}`);
   state.discoveredSignals = data.signals || [];
   state.discoveredHiddenCount = Number(data.hidden_count || 0);
@@ -4440,16 +4498,8 @@ async function loadChannels() {
 }
 
 async function loadTranscriptions() {
-  const params = new URLSearchParams();
-  const search = document.getElementById('filter-search').value.trim();
-  const label = document.getElementById('filter-label').value;
-  const status = document.getElementById('filter-status').value;
-  if (search) params.set('search', search);
-  if (label) params.set('label', label);
-  if (status) params.set('status', status);
-  params.set('limit', '100');
-
-  const data = await api(`/api/transcriptions?${params.toString()}`);
+  // Always fetch unfiltered recent feed; channel/status/search filtering & sorting run purely client-side
+  const data = await api('/api/transcriptions?limit=500');
   state.transcriptions = data.items || [];
   renderTranscriptions();
   renderHeader();
@@ -4807,13 +4857,18 @@ document.getElementById('btn-reload-plan').addEventListener('click', async () =>
   }
 });
 
-let searchTimer = null;
 document.getElementById('filter-search').addEventListener('input', () => {
-  clearTimeout(searchTimer);
-  searchTimer = setTimeout(loadTranscriptions, 250);
+  renderTranscriptions();
+  renderHeader();
 });
-document.getElementById('filter-label').addEventListener('change', loadTranscriptions);
-document.getElementById('filter-status').addEventListener('change', loadTranscriptions);
+document.getElementById('filter-label').addEventListener('change', () => {
+  renderTranscriptions();
+  renderHeader();
+});
+document.getElementById('filter-status').addEventListener('change', () => {
+  renderTranscriptions();
+  renderHeader();
+});
 document.getElementById('btn-feed-autoplay')?.addEventListener('click', () => {
   const ap = state.feedAutoPlay;
   if (ap.enabled) {
@@ -4842,9 +4897,11 @@ document.getElementById('btn-feed-autoplay-skip')?.addEventListener('click', () 
 });
 
 document.getElementById('select-all-tx').addEventListener('change', (e) => {
-  state.selectedTxIds.clear();
+  const visible = getFilteredSortedTranscriptions();
   if (e.target.checked) {
-    state.transcriptions.forEach((tx) => state.selectedTxIds.add(tx.id));
+    visible.forEach((tx) => state.selectedTxIds.add(tx.id));
+  } else {
+    visible.forEach((tx) => state.selectedTxIds.delete(tx.id));
   }
   renderTranscriptions();
 });
@@ -5082,9 +5139,9 @@ document.getElementById('btn-disc-reset-hold').addEventListener('click', () => {
   resetDiscoveryDisplay(true);
 });
 
-document.getElementById('disc-show-ignored').addEventListener('change', loadDiscoveredSignals);
-document.getElementById('disc-show-rfi')?.addEventListener('change', loadDiscoveredSignals);
-document.getElementById('disc-sort').addEventListener('change', loadDiscoveredSignals);
+document.getElementById('disc-show-ignored').addEventListener('change', renderDiscoveredSignals);
+document.getElementById('disc-show-rfi')?.addEventListener('change', renderDiscoveredSignals);
+document.getElementById('disc-sort').addEventListener('change', renderDiscoveredSignals);
 
 document.getElementById('disc-listen-mod').addEventListener('change', async (e) => {
   const newMod = e.target.value;
@@ -5236,19 +5293,58 @@ function buildIsmMetrics(p) {
   return out;
 }
 
+function getFilteredSortedIsmSensors() {
+  const search = (document.getElementById('ism-search')?.value || '').trim().toLowerCase();
+  const cat = (document.getElementById('ism-filter-cat')?.value || '').trim().toLowerCase();
+  const sortKey = document.getElementById('ism-sort')?.value || 'last_seen';
+  const filtered = (state.ismSensors || []).filter((s) => {
+    if (cat && String(s.category || '').toLowerCase() !== cat) return false;
+    if (search) {
+      const freqMhz = s.freq_hz ? (Number(s.freq_hz) / 1e6).toFixed(4) : '';
+      const hay = `${s.model || ''} ${s.sensor_id || ''} ${s.channel || ''} ${s.summary || ''} ${s.payload_json || ''} ${s.freq_hz || ''} ${freqMhz}`.toLowerCase();
+      if (!hay.includes(search)) return false;
+    }
+    return true;
+  });
+  filtered.sort((a, b) => {
+    if (sortKey === 'hits') {
+      const dh = Number(b.hit_count || 0) - Number(a.hit_count || 0);
+      return dh !== 0 ? dh : String(b.last_seen_at || '').localeCompare(String(a.last_seen_at || ''));
+    }
+    if (sortKey === 'model') {
+      const dm = String(a.model || '').localeCompare(String(b.model || ''), undefined, { sensitivity: 'base' });
+      return dm !== 0 ? dm : String(a.sensor_id || '').localeCompare(String(b.sensor_id || ''));
+    }
+    if (sortKey === 'freq') {
+      const df = Number(a.freq_hz || 0) - Number(b.freq_hz || 0);
+      return df !== 0 ? df : String(a.model || '').localeCompare(String(b.model || ''), undefined, { sensitivity: 'base' });
+    }
+    return String(b.last_seen_at || '').localeCompare(String(a.last_seen_at || ''));
+  });
+  return filtered;
+}
+
 function renderIsmSensors(flashId = null) {
   const grid = document.getElementById('ism-sensor-grid');
   const countBadge = document.getElementById('ism-count-badge');
   const tabBadge = document.getElementById('tab-ism-badge');
-  const list = state.ismSensors || [];
-  if (countBadge) countBadge.textContent = `${list.length} Sensor${list.length === 1 ? '' : 's'}`;
+  const allList = state.ismSensors || [];
+  const list = getFilteredSortedIsmSensors();
+  if (countBadge) {
+    countBadge.textContent =
+      list.length === allList.length
+        ? `${allList.length} Sensor${allList.length === 1 ? '' : 's'}`
+        : `${list.length} / ${allList.length} Sensors`;
+  }
   if (tabBadge) {
-    tabBadge.textContent = String(list.length);
-    tabBadge.classList.toggle('hidden', list.length === 0);
+    tabBadge.textContent = String(allList.length);
+    tabBadge.classList.toggle('hidden', allList.length === 0);
   }
   if (!grid) return;
   if (!list.length) {
-    grid.innerHTML = '<div class="empty-state">No ISM sensors decoded yet. Click a 1-Click ISM channel button above or tune 433.92 / 315 / 345 / 915 MHz in Live Spectrum Browse with Decoder set to ISM / rtl_433.</div>';
+    grid.innerHTML = allList.length
+      ? '<div class="empty-state">No ISM sensors match your current search or category filter.</div>'
+      : '<div class="empty-state">No ISM sensors decoded yet. Click a 1-Click ISM channel button above or tune 433.92 / 315 / 345 / 915 MHz in Live Spectrum Browse with Decoder set to ISM / rtl_433.</div>';
     return;
   }
 
@@ -5298,11 +5394,8 @@ function renderIsmSensors(flashId = null) {
 
 async function loadIsmSensors() {
   try {
-    const search = document.getElementById('ism-search')?.value.trim() || '';
-    const category = document.getElementById('ism-filter-cat')?.value || '';
-    const sort = document.getElementById('ism-sort')?.value || 'last_seen';
-    const params = new URLSearchParams({ search, category, sort, limit: '300' });
-    const data = await api(`/api/ism/sensors?${params.toString()}`);
+    // Always fetch unfiltered sensor set; search, category & sort run purely client-side
+    const data = await api('/api/ism/sensors?limit=500');
     state.ismSensors = data.sensors || [];
     renderIsmSensors();
   } catch {
@@ -5310,13 +5403,9 @@ async function loadIsmSensors() {
   }
 }
 
-let ismSearchTimer = null;
-document.getElementById('ism-search')?.addEventListener('input', () => {
-  clearTimeout(ismSearchTimer);
-  ismSearchTimer = setTimeout(loadIsmSensors, 200);
-});
-document.getElementById('ism-filter-cat')?.addEventListener('change', loadIsmSensors);
-document.getElementById('ism-sort')?.addEventListener('change', loadIsmSensors);
+document.getElementById('ism-search')?.addEventListener('input', () => renderIsmSensors());
+document.getElementById('ism-filter-cat')?.addEventListener('change', () => renderIsmSensors());
+document.getElementById('ism-sort')?.addEventListener('change', () => renderIsmSensors());
 document.getElementById('btn-ism-clear')?.addEventListener('click', async () => {
   if (!confirm('Clear all decoded ISM sensors?')) return;
   try {
@@ -5577,7 +5666,6 @@ function connectWS() {
           const idx = state.ismSensors.findIndex((x) => x.id === s.id || x.sensor_key === s.sensor_key);
           if (idx >= 0) state.ismSensors[idx] = s;
           else state.ismSensors.unshift(s);
-          state.ismSensors.sort((a, b) => String(b.last_seen_at || '').localeCompare(String(a.last_seen_at || '')));
           renderIsmSensors(s.id);
         }
       } else if (msg.type === 'ism_sensors_updated') {
@@ -5652,7 +5740,10 @@ function connectWS() {
         if (tx) {
           const idx = state.transcriptions.findIndex((x) => x.id === tx.id);
           if (idx >= 0) state.transcriptions[idx] = { ...state.transcriptions[idx], ...tx };
-          else state.transcriptions.unshift(tx);
+          else {
+            state.transcriptions.unshift(tx);
+            if (state.transcriptions.length > 500) state.transcriptions.length = 500;
+          }
           if (msg.type === 'recording_created' && tx.status === 'queued' && state.workers.stt && state.workers.stt.meta) {
             state.workers.stt.meta.queue_depth = Number(state.workers.stt.meta.queue_depth || 0) + 1;
           }
