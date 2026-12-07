@@ -31,6 +31,78 @@ const server = http.createServer(app);
 const wss = new WebSocketServer({ server, path: '/ws' });
 
 const uiClients = new Set();
+const uiClientMeta = new Map();
+let nextViewerSeq = 1;
+const SERVER_STARTED_AT = Date.now();
+const SERVER_STARTED_ISO = new Date(SERVER_STARTED_AT).toISOString();
+const AUTH_ENABLED = ['1', 'true', 'yes', 'on'].includes(
+  String(process.env.CIVICMESH_AUTH_ENABLED || '0').toLowerCase().trim()
+);
+const SESSION_COOKIE_NAME = 'cm_session';
+const SESSION_MAX_AGE_SEC = 30 * 24 * 3600;
+console.log(
+  AUTH_ENABLED
+    ? '[Auth] User authentication ENABLED (CIVICMESH_AUTH_ENABLED=1)'
+    : '[Auth] User authentication disabled (personal no-login mode)'
+);
+
+function parseCookies(req) {
+  const out = {};
+  const raw = req && req.headers && req.headers.cookie;
+  if (!raw) return out;
+  for (const part of String(raw).split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function getClientIp(req) {
+  const xff = req && req.headers && req.headers['x-forwarded-for'];
+  const raw = xff ? String(xff).split(',')[0].trim() : (req && req.socket && req.socket.remoteAddress) || '';
+  return raw.replace(/^::ffff:/, '') || 'unknown';
+}
+
+function getPresencePayload({ includeIp = false } = {}) {
+  const viewers = [];
+  for (const [ws, meta] of uiClientMeta.entries()) {
+    if (ws.readyState !== WebSocket.OPEN) continue;
+    viewers.push({
+      id: meta.id,
+      label: meta.username || 'Guest',
+      username: meta.username || null,
+      role: meta.role || 'guest',
+      ip: includeIp ? meta.ip : null,
+      connected_at: meta.connected_at,
+    });
+  }
+  return {
+    viewer_count: viewers.length,
+    unique_viewers_all_time: db.getUniqueViewerCount(),
+    viewers,
+    started_at: SERVER_STARTED_ISO,
+    uptime_sec: Math.max(0, Math.floor((Date.now() - SERVER_STARTED_AT) / 1000)),
+  };
+}
+
+function broadcastPresence() {
+  const fullPayload = JSON.stringify({ type: 'presence_updated', presence: getPresencePayload({ includeIp: true }) });
+  const anonPayload = JSON.stringify({ type: 'presence_updated', presence: getPresencePayload({ includeIp: false }) });
+  for (const client of uiClients) {
+    if (client.readyState !== WebSocket.OPEN) continue;
+    const meta = uiClientMeta.get(client);
+    const canSeeIp = !AUTH_ENABLED || Boolean(meta && meta.username);
+    client.send(canSeeIp ? fullPayload : anonPayload);
+  }
+}
+
 let dspSocket = null;
 let sttSocket = null;
 let latestTelemetry = { timestamp: null, devices: [], channels: [] };
@@ -258,6 +330,24 @@ wss.on('connection', (ws, req) => {
     });
   } else {
     uiClients.add(ws);
+    const cookies = parseCookies(req);
+    const sessUser = AUTH_ENABLED && cookies[SESSION_COOKIE_NAME]
+      ? db.getSessionUser(cookies[SESSION_COOKIE_NAME])
+      : null;
+    const viewerMeta = {
+      id: nextViewerSeq++,
+      ip: getClientIp(req),
+      username: sessUser ? sessUser.username : null,
+      role: sessUser ? sessUser.role : (AUTH_ENABLED ? 'guest' : 'local'),
+      connected_at: new Date().toISOString(),
+    };
+    uiClientMeta.set(ws, viewerMeta);
+    try {
+      db.recordUniqueViewer({ ip: viewerMeta.ip, username: viewerMeta.username });
+    } catch {
+      // ignore unique viewer tracking errors
+    }
+    const canSeeIp = !AUTH_ENABLED || Boolean(sessUser);
     ws.send(
       JSON.stringify({
         type: 'init',
@@ -267,46 +357,24 @@ wss.on('connection', (ws, req) => {
         discovery_listen: latestDiscoveryListen,
         discovery_browse: latestDiscoveryBrowse,
         channel_hold: latestChannelHold,
+        presence: getPresencePayload({ includeIp: canSeeIp }),
+        viewer_id: viewerMeta.id,
         stats: db.getStats(),
       })
     );
     if (latestDiscoveryBinary && ws.readyState === WebSocket.OPEN) {
       ws.send(latestDiscoveryBinary, { binary: true });
     }
-    ws.on('close', () => uiClients.delete(ws));
+    broadcastPresence();
+    ws.on('close', () => {
+      uiClients.delete(ws);
+      uiClientMeta.delete(ws);
+      broadcastPresence();
+    });
   }
 });
 
 // ==================== REST API & AUTH ====================
-
-const AUTH_ENABLED = ['1', 'true', 'yes', 'on'].includes(
-  String(process.env.CIVICMESH_AUTH_ENABLED || '0').toLowerCase().trim()
-);
-const SESSION_COOKIE_NAME = 'cm_session';
-const SESSION_MAX_AGE_SEC = 30 * 24 * 3600;
-console.log(
-  AUTH_ENABLED
-    ? '[Auth] User authentication ENABLED (CIVICMESH_AUTH_ENABLED=1)'
-    : '[Auth] User authentication disabled (personal no-login mode)'
-);
-
-function parseCookies(req) {
-  const out = {};
-  const raw = req.headers && req.headers.cookie;
-  if (!raw) return out;
-  for (const part of String(raw).split(';')) {
-    const idx = part.indexOf('=');
-    if (idx <= 0) continue;
-    const k = part.slice(0, idx).trim();
-    const v = part.slice(idx + 1).trim();
-    try {
-      out[k] = decodeURIComponent(v);
-    } catch {
-      out[k] = v;
-    }
-  }
-  return out;
-}
 
 function setSessionCookie(res, token) {
   res.setHeader(
@@ -444,10 +512,14 @@ app.delete('/api/users/:id', requireAdmin, (req, res) => {
   }
 });
 
-app.get('/api/health', (_req, res) => {
+app.get('/api/health', (req, res) => {
+  const canSeeIp = !AUTH_ENABLED || Boolean(req.user);
   res.json({
     ok: true,
     timestamp: new Date().toISOString(),
+    uptime_sec: Math.max(0, Math.floor((Date.now() - SERVER_STARTED_AT) / 1000)),
+    started_at: SERVER_STARTED_ISO,
+    presence: getPresencePayload({ includeIp: canSeeIp }),
     workers: supervisor.getStatus(),
     stats: db.getStats(),
     models: listAvailableModels(),

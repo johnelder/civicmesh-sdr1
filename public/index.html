@@ -23,6 +23,24 @@
       <div class="pill" id="pill-dsp"><span class="dot"></span> DSP: <strong>Offline</strong></div>
       <div class="pill" id="pill-stt"><span class="dot"></span> STT: <strong>Offline</strong></div>
       <div class="pill pill-stat" id="pill-stats">0 Tuners · 0 Ch · 0 Clips</div>
+      <div class="pill pill-uptime" id="pill-uptime" title="Server uptime">⏱ Up: <strong id="uptime-val">—</strong></div>
+      <div class="viewers-pill-wrap">
+        <button type="button" class="pill pill-viewers" id="pill-viewers" title="Click to see live viewers &amp; all-time unique count">
+          👁 Live: <strong id="viewers-count-val">0</strong> · Unique: <strong id="viewers-unique-val">0</strong>
+        </button>
+        <div class="viewers-popover hidden" id="viewers-popover" role="dialog" aria-label="Current Viewers">
+          <div class="viewers-pop-hdr">
+            <strong>Live Viewers</strong>
+            <div style="display:flex;align-items:center;gap:6px">
+              <span class="badge badge-blue badge-sm" id="viewers-pop-count">0 live</span>
+              <span class="badge badge-muted badge-sm" id="viewers-pop-unique">0 all-time</span>
+            </div>
+          </div>
+          <div class="viewers-pop-list" id="viewers-pop-list">
+            <div class="small muted">No active viewers</div>
+          </div>
+        </div>
+      </div>
     </div>
 
     <div class="topbar-actions">

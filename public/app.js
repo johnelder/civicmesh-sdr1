@@ -4,6 +4,8 @@ const state = {
   authEnabled: false,
   user: null,
   users: [],
+  presence: { viewer_count: 0, unique_viewers_all_time: 0, viewers: [], started_at: null, uptime_sec: 0 },
+  myViewerId: null,
   devices: [],
   channels: [],
   transcriptions: [],
@@ -401,7 +403,79 @@ function renderHeader() {
   document.getElementById('pill-stats').textContent =
     `${activeTuners}/${state.devices.length} Tuners · ${enabledCh} Ch · ${shownTx} Shown`;
 
+  renderPresenceUI();
   renderWhisperStatusBar();
+}
+
+function fmtUptime(totalSec) {
+  const s = Math.max(0, Math.floor(Number(totalSec || 0)));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  if (d > 0) return `${d}d ${h}h ${m}m`;
+  if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m ${String(sec).padStart(2, '0')}s`;
+  return `${m}m ${String(sec).padStart(2, '0')}s`;
+}
+
+function renderUptimeTick() {
+  const el = document.getElementById('uptime-val');
+  const pill = document.getElementById('pill-uptime');
+  const p = state.presence;
+  if (!el || !p || !p.started_at) return;
+  const startMs = Date.parse(p.started_at);
+  if (!Number.isFinite(startMs)) return;
+  const sec = Math.max(0, Math.floor((Date.now() - startMs) / 1000));
+  el.textContent = fmtUptime(sec);
+  if (pill) pill.title = `Server started ${new Date(startMs).toLocaleString()}`;
+}
+
+function renderPresenceUI() {
+  const p = state.presence || { viewer_count: 0, unique_viewers_all_time: 0, viewers: [] };
+  const cnt = Number(p.viewer_count || (Array.isArray(p.viewers) ? p.viewers.length : 0));
+  const uniq = Number(p.unique_viewers_all_time || 0);
+  const cntEl = document.getElementById('viewers-count-val');
+  if (cntEl) cntEl.textContent = String(cnt);
+  const uniqEl = document.getElementById('viewers-unique-val');
+  if (uniqEl) uniqEl.textContent = String(uniq);
+  const popCnt = document.getElementById('viewers-pop-count');
+  if (popCnt) popCnt.textContent = `${cnt} live`;
+  const popUniq = document.getElementById('viewers-pop-unique');
+  if (popUniq) popUniq.textContent = `${uniq} all-time`;
+  renderUptimeTick();
+
+  const listEl = document.getElementById('viewers-pop-list');
+  if (!listEl) return;
+  const viewers = Array.isArray(p.viewers) ? p.viewers : [];
+  if (!viewers.length) {
+    listEl.innerHTML = '<div class="small muted">No active viewers</div>';
+    return;
+  }
+  const nowMs = Date.now();
+  listEl.innerHTML = viewers
+    .map((v) => {
+      const isMe = state.myViewerId != null && Number(v.id) === Number(state.myViewerId);
+      const roleTag = v.role === 'admin'
+        ? '<span class="badge badge-amber badge-sm">ADMIN</span>'
+        : (v.role === 'user' ? '<span class="badge badge-blue badge-sm">USER</span>' : '');
+      const connMs = v.connected_at ? Date.parse(v.connected_at) : NaN;
+      const durStr = Number.isFinite(connMs) ? fmtUptime((nowMs - connMs) / 1000) : '—';
+      const ipStr = v.ip ? `<span class="mono">${esc(v.ip)}</span>` : '';
+      return `
+        <div class="viewer-row">
+          <div class="viewer-row-left">
+            <span class="viewer-dot"></span>
+            <strong>${esc(v.label || 'Guest')}</strong>
+            ${roleTag}
+            ${isMe ? '<span class="badge badge-green badge-sm">YOU</span>' : ''}
+          </div>
+          <div class="viewer-row-meta">
+            ${ipStr}
+            <span class="mono">${durStr}</span>
+          </div>
+        </div>`;
+    })
+    .join('');
 }
 
 function renderWhisperStatusBar() {
@@ -6000,9 +6074,26 @@ document.getElementById('btn-sig-zoom-hold')?.addEventListener('click', () => {
 });
 
 // ---- Live WebSocket Connection ----
+let activeUiWs = null;
+let wsReconnectTimer = null;
+
+function reconnectWS() {
+  if (wsReconnectTimer) {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+  }
+  if (activeUiWs) {
+    const old = activeUiWs;
+    activeUiWs = null;
+    try { old.close(); } catch { /* ignore */ }
+  }
+  connectWS();
+}
+
 function connectWS() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const ws = new WebSocket(`${proto}://${location.host}/ws?role=ui`);
+  activeUiWs = ws;
   ws.binaryType = 'arraybuffer';
   const dot = document.getElementById('ws-dot');
 
@@ -6021,6 +6112,8 @@ function connectWS() {
       if (msg.type === 'init') {
         state.workers = msg.workers || state.workers;
         state.telemetry = msg.telemetry || state.telemetry;
+        if (msg.presence) state.presence = msg.presence;
+        if (msg.viewer_id != null) state.myViewerId = Number(msg.viewer_id);
         if (msg.discovery) {
           state.discovery = { ...(state.discovery || {}), ...msg.discovery };
           pushDiscoverySpectrumFrame(msg.discovery);
@@ -6156,6 +6249,11 @@ function connectWS() {
         if (msg.event === 'started') toast('Scheduled recording started — SDR taken over');
         else if (msg.event === 'dead_air') toast('Scheduled recording stopped on dead air — SDR restored');
         else if (msg.event === 'completed') toast('Scheduled recording completed — SDR restored');
+      } else if (msg.type === 'presence_updated') {
+        if (msg.presence) {
+          state.presence = msg.presence;
+          renderPresenceUI();
+        }
       } else if (msg.type === 'workers_status') {
         state.workers = msg.workers || state.workers;
         renderHeader();
@@ -6216,8 +6314,10 @@ function connectWS() {
   });
 
   ws.addEventListener('close', () => {
+    if (activeUiWs !== ws) return;
+    activeUiWs = null;
     dot.classList.remove('online');
-    setTimeout(connectWS, 2000);
+    wsReconnectTimer = setTimeout(connectWS, 2000);
   });
 }
 
@@ -6241,6 +6341,7 @@ document.getElementById('login-form')?.addEventListener('submit', async (e) => {
     state.user = res.user;
     closeLoginModal();
     applyAuthUIState();
+    reconnectWS();
     if (state.user && state.user.role === 'admin') {
       loadUsers();
     }
@@ -6260,6 +6361,7 @@ document.getElementById('btn-auth-logout')?.addEventListener('click', async () =
   state.user = null;
   state.users = [];
   applyAuthUIState();
+  reconnectWS();
   toast('Signed out — view-only mode');
 });
 
@@ -6315,6 +6417,31 @@ document.getElementById('user-create-form')?.addEventListener('submit', async (e
     toast(err.message, true);
   }
 });
+
+document.getElementById('pill-viewers')?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  const pop = document.getElementById('viewers-popover');
+  const btn = document.getElementById('pill-viewers');
+  if (!pop) return;
+  const open = pop.classList.toggle('hidden') === false;
+  btn?.classList.toggle('active', open);
+  if (open) renderPresenceUI();
+});
+document.addEventListener('click', (e) => {
+  const wrap = document.querySelector('.viewers-pill-wrap');
+  const pop = document.getElementById('viewers-popover');
+  if (pop && !pop.classList.contains('hidden') && wrap && !wrap.contains(e.target)) {
+    pop.classList.add('hidden');
+    document.getElementById('pill-viewers')?.classList.remove('active');
+  }
+});
+setInterval(() => {
+  renderUptimeTick();
+  const pop = document.getElementById('viewers-popover');
+  if (pop && !pop.classList.contains('hidden')) {
+    renderPresenceUI();
+  }
+}, 1000);
 
 // ---- Boot ----
 initDiscoverySpectrumInteractions();

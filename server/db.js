@@ -192,6 +192,15 @@ CREATE TABLE IF NOT EXISTS sessions (
 
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+
+CREATE TABLE IF NOT EXISTS unique_viewers (
+    viewer_key TEXT PRIMARY KEY,
+    ip TEXT NOT NULL DEFAULT '',
+    last_username TEXT DEFAULT NULL,
+    visit_count INTEGER NOT NULL DEFAULT 1,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL
+);
 `;
 
 const DEFAULT_SETTINGS = {
@@ -1199,6 +1208,32 @@ class CivicMeshDB {
       }
     }
     return this.db.prepare('DELETE FROM users WHERE id = ?').run(uid).changes > 0;
+  }
+
+  // ---- All-Time Unique Viewers ----
+  recordUniqueViewer({ ip = '', username = null } = {}) {
+    const cleanIp = String(ip || '').trim();
+    const cleanUser = username ? String(username).trim() : null;
+    const key = cleanIp && cleanIp !== 'unknown'
+      ? `ip:${cleanIp}`
+      : (cleanUser ? `user:${cleanUser.toLowerCase()}` : 'ip:unknown');
+    const now = nowIso();
+    this.db
+      .prepare(`
+        INSERT INTO unique_viewers (viewer_key, ip, last_username, visit_count, first_seen_at, last_seen_at)
+        VALUES (?, ?, ?, 1, ?, ?)
+        ON CONFLICT(viewer_key) DO UPDATE SET
+          last_username = COALESCE(excluded.last_username, unique_viewers.last_username),
+          visit_count = unique_viewers.visit_count + 1,
+          last_seen_at = excluded.last_seen_at
+      `)
+      .run(key, cleanIp, cleanUser, now, now);
+    return this.getUniqueViewerCount();
+  }
+
+  getUniqueViewerCount() {
+    const row = this.db.prepare('SELECT COUNT(*) AS cnt FROM unique_viewers').get();
+    return row ? Number(row.cnt || 0) : 0;
   }
 
   // ---- Settings ----
