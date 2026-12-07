@@ -26,6 +26,7 @@ const state = {
   zoomGraphWin: '60s',
   discovery: { active: false, bins_db: [], max_hold_db: [] },
   discoveryListen: { active: false, freq_hz: null, modulation: 'nfm', bandwidth_hz: 12500, device_id: null, device_label: '' },
+  channelHold: { active: false, channel_id: null, label: '', freq_hz: null, modulation: '', device_id: null, device_label: '', dvMeta: '' },
   discoveryBrowse: {
     active: false,
     center_hz: null,
@@ -650,9 +651,10 @@ function renderSignalBar() {
           const da = d.dead_air_sec > 0 ? `, dead air ${Math.round(d.dead_air_elapsed_sec || 0)}/${Math.round(d.dead_air_sec)}s` : '';
           return `${d.label}: SCHEDULED "${d.schedule_name || ''}" (${rem} left${da})`;
         }
-        const hopInfo = d.mode === 'window_scan' && d.dwell_ms ? `, ${d.dwell_ms}ms/hop` : '';
+        const holdTag = d.hold_channel_id != null ? ' · 🔒 HOLD' : '';
+        const hopInfo = d.mode === 'window_scan' && d.dwell_ms && d.hold_channel_id == null ? `, ${d.dwell_ms}ms/hop` : '';
         const ovfInfo = d.overflows ? `, OVF:${d.overflows}` : '';
-        return `${d.label}: ${d.mode} @ ${fmtMHz(d.center_hz)} (${(d.sample_rate / 1e6).toFixed(2)} MS/s${hopInfo}${ovfInfo})`;
+        return `${d.label}: ${d.mode}${holdTag} @ ${fmtMHz(d.center_hz)} (${(d.sample_rate / 1e6).toFixed(2)} MS/s${hopInfo}${ovfInfo})`;
       })
       .join('  |  ');
   } else {
@@ -749,6 +751,13 @@ function renderSignalBar() {
           </div>
           <div class="sig-status-slot">
             <span class="sig-status-text"></span>
+            <button type="button" class="btn-sig-hold" title="Hold tuner on this channel &amp; listen live with squelch" aria-label="Hold and listen to channel">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+                <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+                <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+              </svg>
+            </button>
             <button type="button" class="btn-sig-zoom" title="Zoom for closer view" aria-label="Zoom channel monitor">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                 <circle cx="11" cy="11" r="7"></circle>
@@ -787,6 +796,12 @@ function renderSignalBar() {
             <button type="button" class="btn-cal" title="Measure idle noise jitter for 60s and set Open/Close automatically">Calibrate (60s)</button>
           </div>
         </div>`;
+
+      const holdBtn = card.querySelector('.btn-sig-hold');
+      holdBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        toggleChannelHold(chId);
+      });
 
       const zoomBtn = card.querySelector('.btn-sig-zoom');
       zoomBtn.addEventListener('click', (e) => {
@@ -850,9 +865,22 @@ function renderSignalBar() {
       grid.appendChild(card);
     }
 
+    const isHeld = Boolean(
+      (state.channelHold && state.channelHold.active && Number(state.channelHold.channel_id) === chId) ||
+      (live && live.held)
+    );
     card.classList.toggle('open', isOpen);
+    card.classList.toggle('held', isHeld);
     card.classList.toggle('monitoring', isMonitoring && !isOpen);
     card.classList.toggle('waiting', !isMonitoring);
+
+    const holdBtnEl = card.querySelector('.btn-sig-hold');
+    if (holdBtnEl) {
+      holdBtnEl.classList.toggle('active', isHeld);
+      holdBtnEl.title = isHeld
+        ? 'Release Hold & resume normal scanning'
+        : 'Hold tuner on this channel & listen live with squelch';
+    }
 
     const labelEl = card.querySelector('.sig-label');
     if (labelEl.textContent !== ch.label) {
@@ -874,14 +902,15 @@ function renderSignalBar() {
 
     const statusText = card.querySelector('.sig-status-text');
     const freqText = fmtMHz(ch.freq_hz);
-    const wantStatus = `${isOpen ? 'REC|' : isStaging ? 'STG|' : ''}${freqText}`;
+    const holdBadge = isHeld ? ' <span class="badge badge-amber badge-sm">HOLD</span>' : '';
+    const wantStatus = `${isHeld ? 'HLD|' : ''}${isOpen ? 'REC|' : isStaging ? 'STG|' : ''}${freqText}`;
     if (statusText.dataset.state !== wantStatus) {
       statusText.dataset.state = wantStatus;
       statusText.innerHTML = isOpen
-        ? `<span class="sig-freq">${freqText}</span> <span class="badge badge-green">REC</span>`
+        ? `<span class="sig-freq">${freqText}</span>${holdBadge} <span class="badge badge-green">REC</span>`
         : isStaging
-          ? `<span class="sig-freq">${freqText}</span> <span class="badge badge-amber" title="Staging — waiting for minimum voice duration">STG</span>`
-          : `<span class="sig-freq">${freqText}</span>`;
+          ? `<span class="sig-freq">${freqText}</span>${holdBadge} <span class="badge badge-amber" title="Staging — waiting for minimum voice duration">STG</span>`
+          : `<span class="sig-freq">${freqText}</span>${holdBadge}`;
     }
 
     const tunerName = resolveTunerName(ch, live);
@@ -927,6 +956,7 @@ function renderSignalBar() {
     }
   }
 
+  renderChannelHoldBar(liveById, resolveTunerName);
   if (state.zoomedChannelId != null) {
     renderSigZoomModal(liveById, resolveTunerName);
   }
@@ -1169,14 +1199,27 @@ function renderSigZoomModal(liveById, resolveTunerName) {
   const isMonitoring = Boolean(live);
   const isOpen = Boolean(live && live.squelch_open);
 
+  const isHeld = Boolean(
+    (state.channelHold && state.channelHold.active && Number(state.channelHold.channel_id) === chId) ||
+    (live && live.held)
+  );
   card.classList.toggle('open', isOpen);
+  card.classList.toggle('held', isHeld);
   card.classList.toggle('monitoring', isMonitoring && !isOpen);
   card.classList.toggle('waiting', !isMonitoring);
+
+  const zoomHoldBtn = document.getElementById('btn-sig-zoom-hold');
+  if (zoomHoldBtn) {
+    zoomHoldBtn.classList.toggle('btn-danger', isHeld);
+    zoomHoldBtn.classList.toggle('btn-secondary', !isHeld);
+    zoomHoldBtn.textContent = isHeld ? '🔓 Release Hold' : '🔊 Hold & Listen';
+  }
 
   document.getElementById('sig-zoom-label').textContent = ch.label;
   document.getElementById('sig-zoom-freq').textContent = fmtMHz(ch.freq_hz);
 
   const badges = [];
+  if (isHeld) badges.push('<span class="badge badge-amber">HOLD</span>');
   if (isOpen) badges.push('<span class="badge badge-green">REC</span>');
   else if (live && live.staging) badges.push('<span class="badge badge-amber">STAGING</span>');
   else if (isMonitoring) badges.push('<span class="badge badge-muted">MONITORING</span>');
@@ -3581,6 +3624,137 @@ function initDiscoverySpectrumInteractions() {
   syncDiscToolbar();
 }
 
+// ---- Live Channel Hold Web Audio Player ----
+const holdAudio = {
+  ctx: null,
+  gainNode: null,
+  nextTime: 0,
+  ensure() {
+    if (!this.ctx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      this.ctx = new AC({ sampleRate: 16000 });
+      this.gainNode = this.ctx.createGain();
+      const volSlider = document.getElementById('channel-hold-vol');
+      this.gainNode.gain.value = volSlider ? Number(volSlider.value) / 100 : 0.6;
+      this.gainNode.connect(this.ctx.destination);
+      this.nextTime = 0;
+    }
+    if (this.ctx.state === 'suspended') {
+      this.ctx.resume().catch(() => {});
+    }
+    return this.ctx;
+  },
+  setVolume(v) {
+    if (this.gainNode) this.gainNode.gain.value = Math.max(0, Math.min(2.0, Number(v)));
+  },
+  reset() {
+    this.nextTime = 0;
+  },
+  enqueuePcm16Base64(b64, sampleRate = 16000) {
+    if (!state.channelHold || !state.channelHold.active || !b64) return;
+    const ctx = this.ensure();
+    if (!ctx) return;
+    try {
+      const bin = atob(b64);
+      const nSamples = Math.floor(bin.length / 2);
+      if (nSamples <= 0) return;
+      const buf = ctx.createBuffer(1, nSamples, sampleRate);
+      const ch = buf.getChannelData(0);
+      for (let i = 0; i < nSamples; i++) {
+        let s = bin.charCodeAt(i * 2) | (bin.charCodeAt(i * 2 + 1) << 8);
+        if (s >= 0x8000) s -= 0x10000;
+        ch[i] = s / 32768.0;
+      }
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.connect(this.gainNode);
+      const now = ctx.currentTime;
+      if (this.nextTime < now + 0.02 || this.nextTime > now + 0.65) {
+        this.nextTime = now + 0.08;
+      }
+      src.start(this.nextTime);
+      this.nextTime += buf.duration;
+    } catch {
+      // ignore malformed chunk
+    }
+  },
+};
+
+function renderChannelHoldBar(liveById = null, resolveTunerName = null) {
+  const bar = document.getElementById('channel-hold-bar');
+  if (!bar) return;
+  const h = state.channelHold;
+  if (!h || !h.active || h.channel_id == null) {
+    bar.classList.add('hidden');
+    bar.classList.remove('squelch-open');
+    return;
+  }
+  bar.classList.remove('hidden');
+  const chId = Number(h.channel_id);
+  const ch = state.channels.find((c) => Number(c.id) === chId);
+  const live = liveById ? liveById.get(chId) : ((state.telemetry && state.telemetry.channels) || []).find((t) => Number(t.channel_id) === chId);
+  const isOpen = Boolean(live && (live.squelch_open || live.staging));
+  bar.classList.toggle('squelch-open', isOpen);
+
+  const badge = document.getElementById('channel-hold-badge');
+  if (badge) {
+    badge.className = `badge ${isOpen ? 'badge-green' : 'badge-amber'}`;
+    badge.textContent = isOpen ? 'HOLD · AUDIO' : 'HOLD · SQUELCHED';
+  }
+  const lblEl = document.getElementById('channel-hold-label');
+  if (lblEl) lblEl.textContent = (ch && ch.label) || h.label || `CH #${chId}`;
+  const freqEl = document.getElementById('channel-hold-freq');
+  const fHz = (ch && ch.freq_hz) || h.freq_hz;
+  if (freqEl) freqEl.textContent = fHz ? fmtMHz(fHz) : '—';
+
+  const tunerName = h.device_label || (ch && resolveTunerName ? resolveTunerName(ch, live) : state.lastTunerByCh.get(chId) || '');
+  const parts = [];
+  if (tunerName) parts.push(`Tuner: ${tunerName}`);
+  if (live) {
+    parts.push(`SNR ${Number(live.snr_db || 0).toFixed(1)} dB`);
+    if (live.detected_ctcss_hz) parts.push(`PL ${Number(live.detected_ctcss_hz).toFixed(1)} Hz`);
+  } else {
+    parts.push('Locking tuner...');
+  }
+  if (h.dvMeta) parts.push(h.dvMeta);
+  const metaEl = document.getElementById('channel-hold-meta');
+  if (metaEl) metaEl.textContent = parts.join(' · ');
+}
+
+async function toggleChannelHold(chId) {
+  const targetId = Number(chId);
+  if (state.channelHold && state.channelHold.active && Number(state.channelHold.channel_id) === targetId) {
+    await stopChannelHold();
+    return;
+  }
+  // Unlock Web Audio playback inside user click gesture
+  holdAudio.ensure();
+  holdAudio.reset();
+  try {
+    const res = await api(`/api/channels/${targetId}/hold`, { method: 'POST' });
+    if (res.hold) {
+      state.channelHold = { ...res.hold, dvMeta: '' };
+    }
+    renderSignalBar();
+    toast(`HOLD locked on ${(res.hold && res.hold.label) || `CH #${targetId}`} — listening with squelch`);
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+async function stopChannelHold() {
+  holdAudio.reset();
+  state.channelHold = { active: false, channel_id: null, label: '', freq_hz: null, modulation: '', device_id: null, device_label: '', dvMeta: '' };
+  renderSignalBar();
+  try {
+    await api('/api/channels/hold/stop', { method: 'POST' });
+    toast('Released channel HOLD — normal scanning resumed');
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
 // ---- Live Discovery Web Audio Player ----
 const discAudio = {
   ctx: null,
@@ -5560,6 +5734,15 @@ if (calAllBtn) {
     }
   });
 }
+document.getElementById('channel-hold-vol')?.addEventListener('input', (e) => {
+  holdAudio.setVolume(Number(e.target.value) / 100);
+});
+document.getElementById('btn-channel-hold-stop')?.addEventListener('click', () => {
+  stopChannelHold();
+});
+document.getElementById('btn-sig-zoom-hold')?.addEventListener('click', () => {
+  if (state.zoomedChannelId != null) toggleChannelHold(state.zoomedChannelId);
+});
 
 // ---- Live WebSocket Connection ----
 function connectWS() {
@@ -5596,6 +5779,9 @@ function connectWS() {
             state.discUiMode = 'browse';
           }
         }
+        if (msg.channel_hold) {
+          state.channelHold = { ...state.channelHold, ...msg.channel_hold };
+        }
         syncDiscModeUI();
         renderDiscoveryListenBar();
         renderHeader();
@@ -5628,6 +5814,19 @@ function connectWS() {
           state.discoveryListen = msg.listen;
           renderDiscoveryListenBar();
           renderDiscoveredSignals();
+        }
+      } else if (msg.type === 'channel_hold_status') {
+        if (msg.hold) {
+          const prevId = state.channelHold && state.channelHold.channel_id;
+          state.channelHold = { ...state.channelHold, ...msg.hold, dvMeta: msg.hold.channel_id === prevId ? (state.channelHold.dvMeta || '') : '' };
+          if (!msg.hold.active) holdAudio.reset();
+          if (msg.hold.error) toast(msg.hold.error, true);
+          renderSignalBar();
+        }
+      } else if (msg.type === 'channel_hold_audio') {
+        if (state.channelHold && state.channelHold.active && Number(msg.channel_id) === Number(state.channelHold.channel_id)) {
+          if (msg.dv_meta) state.channelHold.dvMeta = msg.dv_meta;
+          holdAudio.enqueuePcm16Base64(msg.pcm16_b64, msg.sample_rate || 16000);
         }
       } else if (msg.type === 'discovery_audio') {
         const audioActive = state.discoveryListen.active || (state.discoveryBrowse.active && state.discoveryBrowse.audio_enabled);

@@ -1324,6 +1324,14 @@ class ChannelPipeline:
         # Pre-trigger circular RAM buffer storing decimated baseband IQ (demodulated on squelch open!)
         # Avoids running atan2/IIR/SOS/resample 24/7 on silent channels while preserving exact 500 ms pre-trigger audio.
         self.pre_trigger_iq_samples = int(round(self.fs_ch * self.pre_trigger_ms / 1000.0))
+        self.live_audio_cb = None
+        self.is_held = False
+        self._live_pcm_buf: List[np.ndarray] = []
+        self._live_pcm_len = 0
+        self._live_dv_chunks: List[np.ndarray] = []
+        self._live_dv_samples = 0
+        self._live_dv_lock = threading.Lock()
+        self._live_dv_busy = threading.Lock()
         self.pre_iq_ring = np.zeros(max(1, self.pre_trigger_iq_samples), dtype=np.complex64)
         self.pre_iq_pos = 0
         self.pre_iq_filled = 0
@@ -1401,6 +1409,103 @@ class ChannelPipeline:
         self.ctcss_hz = float(raw_ctcss) if raw_ctcss not in (None, "") else None
         if global_offset_db is not None:
             self.global_offset_db = max(-3.0, min(6.0, float(global_offset_db)))
+
+    def set_live_audio_callback(self, cb) -> None:
+        self.live_audio_cb = cb
+        self.is_held = cb is not None
+        self._live_pcm_buf = []
+        self._live_pcm_len = 0
+        with self._live_dv_lock:
+            self._live_dv_chunks = []
+            self._live_dv_samples = 0
+
+    def _emit_live_pcm_chunk(self, seg: np.ndarray, source: str = "analog", dv_meta: str = "") -> None:
+        cb = self.live_audio_cb
+        if cb is None or seg.size == 0:
+            return
+        pcm16 = np.clip(seg * 32767.0, -32768.0, 32767.0).astype("<i2")
+        try:
+            cb(
+                {
+                    "type": "channel_hold_audio",
+                    "channel_id": self.channel_id,
+                    "label": self.label,
+                    "freq_hz": self.freq_hz,
+                    "device_id": self.device_id,
+                    "sample_rate": AUDIO_RATE,
+                    "snr_db": round(self.snr_db, 1),
+                    "rssi_db": round(self.rssi_db, 1),
+                    "ctcss_hz": round(self.detected_ctcss_hz, 1) if self.detected_ctcss_hz else None,
+                    "source": source,
+                    "dv_meta": dv_meta,
+                    "pcm16_b64": base64.b64encode(pcm16.tobytes()).decode("ascii"),
+                }
+            )
+        except Exception:
+            pass
+
+    def _push_live_analog(self, audio_16k: np.ndarray, flush: bool = False) -> None:
+        if self.live_audio_cb is None:
+            return
+        if audio_16k is not None and audio_16k.size > 0:
+            self._live_pcm_buf.append(audio_16k.astype(np.float32, copy=False))
+            self._live_pcm_len += audio_16k.size
+        target = 320 if flush else 1920  # ~120 ms chunks @ 16 kHz
+        if self._live_pcm_len >= target and self._live_pcm_buf:
+            cat = np.concatenate(self._live_pcm_buf)
+            self._live_pcm_buf = []
+            self._live_pcm_len = 0
+            self._emit_live_pcm_chunk(cat, source="analog")
+        elif flush:
+            self._live_pcm_buf = []
+            self._live_pcm_len = 0
+
+    def _trigger_live_dv_decode(self, flush: bool = False) -> None:
+        if self.live_audio_cb is None or not DSD_FME_BIN:
+            return
+        min_samples = int(self.fs_ch * (0.35 if flush else 1.10))
+        with self._live_dv_lock:
+            if self._live_dv_samples < min_samples or not self._live_dv_chunks:
+                if flush:
+                    self._live_dv_chunks = []
+                    self._live_dv_samples = 0
+                return
+            if not self._live_dv_busy.acquire(blocking=False):
+                return
+            raw_native = np.concatenate(self._live_dv_chunks)
+            self._live_dv_chunks = []
+            self._live_dv_samples = 0
+
+        fs_snap = float(self.fs_ch)
+        mod_snap = self.modulation
+        bw_snap = self.bandwidth_hz
+        freq_snap = self.freq_hz
+        inv_snap = self.invert_polarity
+        lbl_snap = self.label
+
+        def _bg():
+            try:
+                raw_48k = resample_poly_1d(raw_native, fs_snap, DSD_RATE)
+                v16, meta, _is_enc, _proto, _sync, _si = run_dsd_fme(
+                    mod_snap,
+                    raw_48k,
+                    bw_snap,
+                    freq_hz=freq_snap,
+                    context=f"hold:{lbl_snap}",
+                    invert_polarity=inv_snap,
+                )
+                if v16 is not None and v16.size >= 400 and self.live_audio_cb is not None:
+                    chunk_sz = 1920
+                    for pos in range(0, v16.size, chunk_sz):
+                        seg = v16[pos : pos + chunk_sz]
+                        if seg.size > 0:
+                            self._emit_live_pcm_chunk(seg, source="dsd-fme", dv_meta=meta or "")
+            except Exception as exc:
+                log.debug("Hold DV live decode error on %s: %s", lbl_snap, exc)
+            finally:
+                self._live_dv_busy.release()
+
+        threading.Thread(target=_bg, daemon=True, name=f"HoldDV-{self.channel_id}").start()
 
     def _push_pre_iq(self, iq: np.ndarray) -> None:
         if self.pre_trigger_iq_samples <= 0 or iq.size == 0:
@@ -1531,7 +1636,12 @@ class ChannelPipeline:
                 self.digital_chunks_22k.append(resample_linear_1d(raw_fm, self.fs_ch, MULTIMON_RATE))
             elif mod in DIGITAL_VOICE_MODES and self.squelch_open:
                 # Pure unfiltered DC-coupled FM discriminator at native fs_ch (zero IIR phase distortion before dsd-fme's RRC filter)
-                self.digital_voice_chunks_48k.append(raw_fm.astype(np.float32, copy=False))
+                raw_f32 = raw_fm.astype(np.float32, copy=False)
+                self.digital_voice_chunks_48k.append(raw_f32)
+                if self.live_audio_cb is not None:
+                    with self._live_dv_lock:
+                        self._live_dv_chunks.append(raw_f32.copy())
+                        self._live_dv_samples += raw_f32.size
 
             # 75 us de-emphasis + audio filter (full-fidelity 7 kHz for Broadcast WFM, 300-3400 Hz for NFM/FM)
             raw, self.deemph_zi = sp_signal.lfilter(
@@ -1655,6 +1765,15 @@ class ChannelPipeline:
                 if combined_iq.size > 0:
                     self.prev_iq = combined_iq[0]
                 audio_16k = self._demodulate(combined_iq)
+                live_n = max(1, int(round(block_ms * AUDIO_RATE / 1000.0)))
+                live_audio = audio_16k[-live_n:] if audio_16k.size >= live_n else audio_16k
+                if self.live_audio_cb is not None:
+                    if self.modulation in DIGITAL_VOICE_MODES:
+                        self._trigger_live_dv_decode(flush=False)
+                    elif self.modulation not in LORA_MODES and self.modulation not in ISM_MODES:
+                        pl_ok = (self.ctcss_hz is None) or (self.detected_ctcss_hz is not None and abs(self.detected_ctcss_hz - self.ctcss_hz) <= 1.5)
+                        if pl_ok:
+                            self._push_live_analog(live_audio, flush=False)
 
                 if not use_staging:
                     # fsk_data & digital_voice: commit directly to RECORDING (decoder handles sync/preamble)
@@ -1666,8 +1785,6 @@ class ChannelPipeline:
                     self.staging_elapsed_ms = block_ms
 
                     # Evaluate speech/tone energy on the live trigger chunk (not pre-roll noise)
-                    live_n = max(1, int(round(block_ms * AUDIO_RATE / 1000.0)))
-                    live_audio = audio_16k[-live_n:] if audio_16k.size >= live_n else audio_16k
                     if (not use_speech_gate) or chunk_has_voice_energy(live_audio, AUDIO_RATE):
                         self.active_speech_ms += block_ms
 
@@ -1692,6 +1809,11 @@ class ChannelPipeline:
             else:
                 self.hang_elapsed_ms += block_ms
 
+            if self.live_audio_cb is not None and self.modulation not in DIGITAL_VOICE_MODES and self.modulation not in LORA_MODES and self.modulation not in ISM_MODES:
+                pl_ok = (self.ctcss_hz is None) or (self.detected_ctcss_hz is not None and abs(self.detected_ctcss_hz - self.ctcss_hz) <= 1.5)
+                if pl_ok and self.hang_elapsed_ms <= 280.0:
+                    self._push_live_analog(audio_16k, flush=False)
+
             # CW inter-character spaces need longer bridge during staging than voice kerchunks
             stage_drop_hang_ms = min(effective_hang_ms, 800.0 if policy == "cw" else 350.0)
             if self.active_speech_ms >= stage_target_ms:
@@ -1712,6 +1834,14 @@ class ChannelPipeline:
             else:
                 self.hang_elapsed_ms += block_ms
 
+            if self.live_audio_cb is not None:
+                if self.modulation in DIGITAL_VOICE_MODES:
+                    self._trigger_live_dv_decode(flush=False)
+                elif self.modulation not in LORA_MODES and self.modulation not in ISM_MODES:
+                    pl_ok = (self.ctcss_hz is None) or (self.detected_ctcss_hz is not None and abs(self.detected_ctcss_hz - self.ctcss_hz) <= 1.5)
+                    if pl_ok and self.hang_elapsed_ms <= 280.0:
+                        self._push_live_analog(audio_16k, flush=False)
+
             dur_sec = self.recorded_samples / AUDIO_RATE
             if self.hang_elapsed_ms >= effective_hang_ms or dur_sec >= self.max_tx_sec:
                 completed_clip = self._finalize_clip()
@@ -1726,6 +1856,8 @@ class ChannelPipeline:
         self.staging_samples = 0
 
     def _discard_staging(self) -> None:
+        if self.live_audio_cb is not None:
+            self._push_live_analog(np.empty(0, dtype=np.float32), flush=True)
         self.state = "idle"
         self.staging_chunks = []
         self.staging_samples = 0
@@ -1746,6 +1878,11 @@ class ChannelPipeline:
         return None
 
     def _finalize_clip(self) -> Optional[Dict[str, Any]]:
+        if self.live_audio_cb is not None:
+            if self.modulation in DIGITAL_VOICE_MODES:
+                self._trigger_live_dv_decode(flush=True)
+            else:
+                self._push_live_analog(np.empty(0, dtype=np.float32), flush=True)
         self.state = "idle"
         self.staging_chunks = []
         self.staging_samples = 0
@@ -1882,6 +2019,7 @@ class ChannelPipeline:
             "staging": self.state == "staging",
             "squelch_open": self.state == "recording",
             "recording": self.state == "recording",
+            "held": self.is_held,
         }
 
 
@@ -2775,6 +2913,61 @@ class TunerThread(threading.Thread):
         self.current_window_idx = 0
         self.channelizers: List[FFTChannelizer] = []
         self.dwell_sec = self._resolve_dwell_sec(self.device_cfg, self.settings)
+        self.hold_lock = threading.Lock()
+        self.hold_channel_id: Optional[int] = None
+        self.hold_window_idx: Optional[int] = None
+
+    def set_hold(self, channel_id: Optional[int]) -> Optional[Dict[str, Any]]:
+        """Lock this tuner onto the window containing channel_id and stream live squelched audio."""
+        with self.hold_lock:
+            for chz in list(self.channelizers):
+                for p in chz.pipelines.values():
+                    p.set_live_audio_callback(None)
+            self.hold_channel_id = None
+            self.hold_window_idx = None
+            if channel_id is None:
+                return None
+            target_id = int(channel_id)
+            for w_idx, chz in enumerate(list(self.channelizers)):
+                pipe = chz.pipelines.get(target_id)
+                if pipe is not None:
+                    pipe.set_live_audio_callback(self.event_callback)
+                    self.hold_channel_id = target_id
+                    self.hold_window_idx = w_idx
+                    log.info(
+                        "Tuner %d (%s) HOLD locked onto %s (%.4f MHz, win=%d/%d)",
+                        self.device_id,
+                        self.device_cfg["label"],
+                        pipe.label,
+                        pipe.freq_hz / 1e6,
+                        w_idx + 1,
+                        len(self.plan.windows),
+                    )
+                    return {
+                        "active": True,
+                        "channel_id": pipe.channel_id,
+                        "label": pipe.label,
+                        "freq_hz": pipe.freq_hz,
+                        "modulation": pipe.modulation,
+                        "device_id": self.device_id,
+                        "device_label": self.device_cfg["label"],
+                    }
+            # Fallback if channelizers are still initializing: check plan.windows
+            for w_idx, win in enumerate(self.plan.windows):
+                for ch in win.channels:
+                    if int(ch["id"]) == target_id:
+                        self.hold_channel_id = target_id
+                        self.hold_window_idx = w_idx
+                        return {
+                            "active": True,
+                            "channel_id": target_id,
+                            "label": str(ch["label"]),
+                            "freq_hz": int(ch["freq_hz"]),
+                            "modulation": str(ch.get("modulation") or "nfm").lower(),
+                            "device_id": self.device_id,
+                            "device_label": self.device_cfg["label"],
+                        }
+            return None
 
     @staticmethod
     def _resolve_dwell_sec(device_cfg: Dict[str, Any], settings: Dict[str, str]) -> float:
@@ -2839,6 +3032,7 @@ class TunerThread(threading.Thread):
                 "center_hz": self.current_center_hz,
                 "window_count": len(self.plan.windows),
                 "dwell_ms": int(round(self.dwell_sec * 1000)),
+                "hold_channel_id": self.hold_channel_id,
                 "overflows": self.overflow_count,
                 "last_error": self.last_error,
             }
@@ -2883,8 +3077,14 @@ class TunerThread(threading.Thread):
                     )
                 )
             self.channelizers = channelizers
+            # Attach live audio callback if Hold was requested while tuner was starting
+            with self.hold_lock:
+                if self.hold_channel_id is not None and self.hold_window_idx is not None and 0 <= self.hold_window_idx < len(channelizers):
+                    hp = channelizers[self.hold_window_idx].pipelines.get(self.hold_channel_id)
+                    if hp is not None:
+                        hp.set_live_audio_callback(self.event_callback)
 
-            win_idx = 0
+            win_idx = self.hold_window_idx if (self.hold_window_idx is not None and 0 <= self.hold_window_idx < len(self.plan.windows)) else 0
             cur_win = self.plan.windows[win_idx]
             sdr.setFrequency(SOAPY_SDR_RX, 0, float(cur_win.center_hz))
             self.current_center_hz = cur_win.center_hz
@@ -3008,8 +3208,27 @@ class TunerThread(threading.Thread):
                     with self.telemetry_lock:
                         self.latest_channels_telemetry = chz.get_telemetry()
 
-                    # Window-scan hopping only when multiple windows exist AND no channel is staging/recording
-                    if len(self.plan.windows) > 1:
+                    # Channel Hold lock takes top priority: jump immediately to held channel's window & stay locked!
+                    with self.hold_lock:
+                        held_ch = self.hold_channel_id
+                        held_w = self.hold_window_idx
+
+                    if held_ch is not None and held_w is not None and 0 <= held_w < len(self.plan.windows):
+                        if held_w != win_idx:
+                            for clip in chz.flush_all():
+                                self.clip_writer.enqueue(clip)
+                            cur_win = self.plan.windows[held_w]
+                            retune_target[0] = cur_win.center_hz
+                            retune_done.clear()
+                            retune_req.set()
+                            retune_done.wait(timeout=1.5)
+                            win_idx = held_w
+                            self.current_center_hz = cur_win.center_hz
+                            self.current_window_idx = win_idx
+                            channelizers[win_idx].overlap_tail[:] = 0
+                            window_started = time.monotonic()
+                    elif len(self.plan.windows) > 1:
+                        # Window-scan hopping only when NOT held AND no channel is staging/recording
                         any_open = any(p.squelch_open for p in chz.pipelines.values())
                         if not any_open and (time.monotonic() - window_started) >= self.dwell_sec:
                             next_idx = (win_idx + 1) % len(self.plan.windows)
@@ -5722,6 +5941,7 @@ class DSPManager:
         self.tuners: Dict[int, TunerThread] = {}
         self.discovery_threads: Dict[int, DiscoveryThread] = {}
         self.scheduled_recorders: Dict[int, ScheduledRecorderThread] = {}
+        self.held_channel_id: Optional[int] = None
         self.ws_outbound: Optional[asyncio.Queue] = None
         self.loop: Optional[asyncio.AbstractEventLoop] = None
         self.clip_writer = AudioClipWriter(db=self.db, event_callback=self.push_ws_event)
@@ -6197,6 +6417,20 @@ class DSPManager:
                 self.discovery_threads[did] = dt
                 dt.start()
 
+            # Preserve active channel hold across hot-patches / reloads (or release if channel disabled/removed)
+            if self.held_channel_id is not None:
+                reapplied = None
+                for t in self.tuners.values():
+                    res = t.set_hold(self.held_channel_id)
+                    if res:
+                        reapplied = res
+                        break
+                if reapplied is None:
+                    self.held_channel_id = None
+                    self.push_ws_event({"type": "channel_hold_status", "active": False, "channel_id": None})
+                else:
+                    self.push_ws_event({"type": "channel_hold_status", **reapplied})
+
         summary = {
             "plans": [p.to_dict() for p in plans],
             "discovery_devices": list(desired_disc_by_id.keys()),
@@ -6210,6 +6444,37 @@ class DSPManager:
             len(unassigned),
         )
         return summary
+
+    def set_channel_hold(self, channel_id: Optional[int]) -> Dict[str, Any]:
+        """Lock the tuner assigned to channel_id onto its window & stream squelched live audio (or release if None)."""
+        with self.lock:
+            tuners = list(self.tuners.values())
+        for t in tuners:
+            t.set_hold(None)
+        if channel_id is None:
+            self.held_channel_id = None
+            status = {"type": "channel_hold_status", "active": False, "channel_id": None}
+            self.push_ws_event(status)
+            log.info("Channel HOLD released — resumed normal scanning")
+            return status
+        target_id = int(channel_id)
+        for t in tuners:
+            res = t.set_hold(target_id)
+            if res is not None:
+                self.held_channel_id = target_id
+                status = {"type": "channel_hold_status", **res}
+                self.push_ws_event(status)
+                return status
+        self.held_channel_id = None
+        status = {
+            "type": "channel_hold_status",
+            "active": False,
+            "channel_id": None,
+            "error": f"Channel {target_id} is not assigned to an active tuner",
+        }
+        self.push_ws_event(status)
+        log.warning("Channel HOLD requested for ch %d, but no active tuner owns it", target_id)
+        return status
 
     def build_telemetry_payload(self) -> Dict[str, Any]:
         dev_list = []
@@ -6302,6 +6567,12 @@ class DSPManager:
             plan = await asyncio.to_thread(self.reload_plan)
             self.push_ws_event({"type": "plan_updated", "plan": plan})
             await asyncio.to_thread(self.reload_discovery_configs)
+        elif cmd == "channel_hold":
+            ch_id = msg.get("channel_id")
+            if ch_id is not None:
+                await asyncio.to_thread(self.set_channel_hold, int(ch_id))
+        elif cmd == "channel_hold_stop":
+            await asyncio.to_thread(self.set_channel_hold, None)
         elif cmd == "calibrate_channel":
             ch_id = msg.get("channel_id")
             dur = float(msg.get("duration_sec") or 60.0)

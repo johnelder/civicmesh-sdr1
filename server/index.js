@@ -38,6 +38,7 @@ let latestDiscovery = { timestamp: null, active: false, devices: [], spectrum: n
 let latestDiscoveryBinary = null;
 let latestDiscoveryListen = { active: false, freq_hz: null, modulation: 'nfm', bandwidth_hz: 12500, device_id: null };
 let latestDiscoveryBrowse = { active: false, center_hz: null, vfo_hz: null, start_hz: null, end_hz: null, usable_bw_hz: 0, sample_rate: 0, modulation: 'auto', active_modulation: 'nfm', bandwidth_hz: 12500, audio_enabled: false, device_id: null, device_label: '' };
+let latestChannelHold = { active: false, channel_id: null, label: '', freq_hz: null, modulation: '', device_id: null, device_label: '' };
 
 function broadcastUI(payload) {
   const raw = JSON.stringify(payload);
@@ -126,8 +127,20 @@ wss.on('connection', (ws, req) => {
           broadcastUI(msg);
         } else if (msg.type === 'discovery_hit') {
           broadcastUI(msg);
-        } else if (msg.type === 'discovery_audio' || msg.type === 'discovery_decode') {
+        } else if (msg.type === 'discovery_audio' || msg.type === 'discovery_decode' || msg.type === 'channel_hold_audio') {
           broadcastUI(msg);
+        } else if (msg.type === 'channel_hold_status') {
+          latestChannelHold = {
+            active: Boolean(msg.active),
+            channel_id: msg.channel_id != null ? Number(msg.channel_id) : null,
+            label: msg.label || '',
+            freq_hz: msg.freq_hz ? Number(msg.freq_hz) : null,
+            modulation: msg.modulation || '',
+            device_id: msg.device_id != null ? Number(msg.device_id) : null,
+            device_label: msg.device_label || '',
+            error: msg.error || null,
+          };
+          broadcastUI({ type: 'channel_hold_status', hold: latestChannelHold });
         } else if (msg.type === 'discovery_autodetect') {
           if (latestDiscoveryListen.active && msg.freq_hz && Math.abs(latestDiscoveryListen.freq_hz - Number(msg.freq_hz)) <= 12500) {
             latestDiscoveryListen = {
@@ -211,7 +224,9 @@ wss.on('connection', (ws, req) => {
 
     ws.on('close', () => {
       if (dspSocket === ws) dspSocket = null;
+      latestChannelHold = { active: false, channel_id: null, label: '', freq_hz: null, modulation: '', device_id: null, device_label: '' };
       supervisor.markConnected('dsp', false);
+      broadcastUI({ type: 'channel_hold_status', hold: latestChannelHold });
       broadcastUI({ type: 'workers_status', workers: supervisor.getStatus() });
       console.warn('[Hub] Python DSP worker disconnected');
     });
@@ -251,6 +266,7 @@ wss.on('connection', (ws, req) => {
         discovery: latestDiscovery,
         discovery_listen: latestDiscoveryListen,
         discovery_browse: latestDiscoveryBrowse,
+        channel_hold: latestChannelHold,
         stats: db.getStats(),
       })
     );
@@ -492,6 +508,40 @@ app.post('/api/channels/calibrate-all', (req, res) => {
   const durationSec = Math.max(5, Math.min(120, Number((req.body && req.body.duration_sec) || 60)));
   const dispatched = sendToDSP({ cmd: 'calibrate_all_idle', duration_sec: durationSec });
   res.json({ ok: true, dispatched, duration_sec: durationSec });
+});
+
+app.post('/api/channels/hold/stop', (_req, res) => {
+  latestChannelHold = {
+    active: false,
+    channel_id: null,
+    label: '',
+    freq_hz: null,
+    modulation: '',
+    device_id: null,
+    device_label: '',
+  };
+  sendToDSP({ cmd: 'channel_hold_stop' });
+  broadcastUI({ type: 'channel_hold_status', hold: latestChannelHold });
+  res.json({ ok: true, hold: latestChannelHold });
+});
+
+app.post('/api/channels/:id/hold', (req, res) => {
+  const id = Number(req.params.id);
+  const ch = db.getChannel(id);
+  if (!ch) return res.status(404).json({ error: 'Channel not found' });
+  if (!ch.enabled) return res.status(400).json({ error: 'Enable the channel before holding it' });
+  latestChannelHold = {
+    active: true,
+    channel_id: id,
+    label: ch.label,
+    freq_hz: ch.freq_hz,
+    modulation: ch.modulation,
+    device_id: null,
+    device_label: '',
+  };
+  const dispatched = sendToDSP({ cmd: 'channel_hold', channel_id: id });
+  broadcastUI({ type: 'channel_hold_status', hold: latestChannelHold });
+  res.json({ ok: true, dispatched, hold: latestChannelHold });
 });
 
 app.post('/api/channels/:id/calibrate', (req, res) => {
