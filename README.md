@@ -222,6 +222,9 @@ Open `http://<server-ip>:3000` in your browser.
 | `CIVICMESH_DB_PATH` | `<root>/data/civicmesh.db` | Custom SQLite database path |
 | `CIVICMESH_WS_URL` | `ws://127.0.0.1:3000/ws?role=...` | WebSocket hub URL for Python workers |
 | `CIVICMESH_MANAGED_BY_PM2` | `0` (`1` in `ecosystem.config.js`) | Disables internal child spawning when PM2 manages workers |
+| `CIVICMESH_AUTH_ENABLED` | `0` (`1` in `ecosystem.config.js` when enabled) | Enables optional multi-user login & read-only guest mode (`0` = personal no-login mode) |
+| `CIVICMESH_ADMIN_USER` | `admin` | Default seeded admin username (used on first boot when `users` table is empty) |
+| `CIVICMESH_ADMIN_PASSWORD` | `civicmesh` | Default seeded admin password (change via UI **Key** button after first login) |
 
 ---
 

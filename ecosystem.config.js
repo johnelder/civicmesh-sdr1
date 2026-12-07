@@ -23,6 +23,7 @@ module.exports = {
         PORT,
         HOST: '0.0.0.0',
         CIVICMESH_MANAGED_BY_PM2: '1',
+        CIVICMESH_AUTH_ENABLED: '1',
       },
       out_file: path.join(LOG_DIR, 'web-out.log'),
       error_file: path.join(LOG_DIR, 'web-err.log'),

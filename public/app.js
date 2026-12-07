@@ -1,6 +1,7 @@
 'use strict';
 
 const state = {
+  authEnabled: false,
   user: null,
   users: [],
   devices: [],
@@ -171,15 +172,21 @@ function closePasswordModal() {
   document.getElementById('password-modal')?.classList.add('hidden');
 }
 
-function applyAuthUIState() {
-  const u = state.user;
-  const isLoggedIn = Boolean(u);
-  const isAdmin = Boolean(u && u.role === 'admin');
-  document.body.classList.toggle('auth-readonly', !isLoggedIn);
+function canEdit() {
+  return !state.authEnabled || Boolean(state.user);
+}
 
-  document.getElementById('auth-guest-bar')?.classList.toggle('hidden', isLoggedIn);
-  document.getElementById('auth-user-bar')?.classList.toggle('hidden', !isLoggedIn);
-  document.getElementById('auth-readonly-banner')?.classList.toggle('hidden', isLoggedIn);
+function applyAuthUIState() {
+  const authOn = Boolean(state.authEnabled);
+  const u = authOn ? state.user : null;
+  const isLoggedIn = Boolean(u);
+  const allowEdit = canEdit();
+  const isAdmin = Boolean(authOn && u && u.role === 'admin');
+  document.body.classList.toggle('auth-readonly', !allowEdit);
+
+  document.getElementById('auth-guest-bar')?.classList.toggle('hidden', !authOn || isLoggedIn);
+  document.getElementById('auth-user-bar')?.classList.toggle('hidden', !authOn || !isLoggedIn);
+  document.getElementById('auth-readonly-banner')?.classList.toggle('hidden', allowEdit);
 
   if (u) {
     const unameEl = document.getElementById('auth-username');
@@ -187,14 +194,14 @@ function applyAuthUIState() {
     document.getElementById('auth-role-badge')?.classList.toggle('hidden', !isAdmin);
   }
 
-  // Hide privileged tabs (Tuner Deck, Channel Manager, Whisper & DSP Settings) when logged out
+  // Hide privileged tabs (Tuner Deck, Channel Manager, Whisper & DSP Settings) when auth is enabled & logged out
   const authOnlyTabs = ['tuners', 'channels', 'settings'];
   let needConsoleFallback = false;
   for (const tabName of authOnlyTabs) {
     const tabBtn = document.querySelector(`.tab[data-tab="${tabName}"]`);
     if (tabBtn) {
-      tabBtn.classList.toggle('hidden', !isLoggedIn);
-      if (!isLoggedIn && tabBtn.classList.contains('active')) {
+      tabBtn.classList.toggle('hidden', !allowEdit);
+      if (!allowEdit && tabBtn.classList.contains('active')) {
         needConsoleFallback = true;
       }
     }
@@ -212,7 +219,7 @@ function applyAuthUIState() {
     document.querySelector('.tab[data-tab="console"]')?.click();
   }
 
-  if (!isLoggedIn) {
+  if (!allowEdit) {
     state.selectedTxIds.clear();
   }
 
@@ -220,8 +227,8 @@ function applyAuthUIState() {
   document
     .querySelectorAll('.sq-open-slider, .sq-close-slider, #global-sq-offset, #sig-zoom-open-slider, #sig-zoom-close-slider')
     .forEach((el) => {
-      el.disabled = !isLoggedIn;
-      if (!isLoggedIn) el.title = 'Sign in to adjust squelch';
+      el.disabled = !allowEdit;
+      if (!allowEdit) el.title = 'Sign in to adjust squelch';
     });
 
   // Disable calibration buttons, message delete/Re-STT controls, and topbar control buttons when logged out
@@ -229,8 +236,8 @@ function applyAuthUIState() {
     .querySelectorAll('#btn-calibrate-all, .btn-cal, #btn-sig-zoom-cal, #btn-discover, #btn-reload-plan, #select-all-tx, .tx-sel, .btn-retranscribe')
     .forEach((el) => {
       const isCalRunning = el.classList.contains('calibrating');
-      el.disabled = !isLoggedIn || isCalRunning;
-      if (!isLoggedIn) {
+      el.disabled = !allowEdit || isCalRunning;
+      if (!allowEdit) {
         if (el.id === 'select-all-tx' || el.classList.contains('tx-sel')) el.checked = false;
         el.title = 'Sign in required';
       }
@@ -244,12 +251,14 @@ function applyAuthUIState() {
 async function loadAuthMe() {
   try {
     const data = await api('/api/auth/me');
-    state.user = data.user || null;
+    state.authEnabled = Boolean(data.auth_enabled);
+    state.user = state.authEnabled ? (data.user || null) : null;
   } catch {
+    state.authEnabled = false;
     state.user = null;
   }
   applyAuthUIState();
-  if (state.user && state.user.role === 'admin') {
+  if (state.authEnabled && state.user && state.user.role === 'admin') {
     loadUsers();
   }
 }
@@ -1056,7 +1065,7 @@ function renderSignalBar() {
 
       const openSlider = card.querySelector('.sq-open-slider');
       const closeSlider = card.querySelector('.sq-close-slider');
-      if (!state.user) {
+      if (!canEdit()) {
         openSlider.disabled = true;
         closeSlider.disabled = true;
       }
@@ -1174,9 +1183,9 @@ function renderSignalBar() {
     if (calBtn) {
       const isCal = Boolean(live && live.calibrating);
       calBtn.classList.toggle('calibrating', isCal);
-      calBtn.disabled = isCal || !state.user;
+      calBtn.disabled = isCal || !canEdit();
       calBtn.textContent = isCal ? `Calibrating ${live.cal_remaining_sec || 0}s` : 'Calibrate (60s)';
-      if (!state.user) calBtn.title = 'Sign in to calibrate squelch';
+      if (!canEdit()) calBtn.title = 'Sign in to calibrate squelch';
     }
 
     if (isMonitoring) {
@@ -1503,9 +1512,9 @@ function renderSigZoomModal(liveById, resolveTunerName) {
   const calBtn = document.getElementById('btn-sig-zoom-cal');
   const isCal = Boolean(live && live.calibrating);
   calBtn.classList.toggle('calibrating', isCal);
-  calBtn.disabled = isCal || !state.user;
+  calBtn.disabled = isCal || !canEdit();
   calBtn.textContent = isCal ? `Calibrating ${live.cal_remaining_sec || 0}s` : 'Calibrate (60s)';
-  if (!state.user) calBtn.title = 'Sign in to calibrate squelch';
+  if (!canEdit()) calBtn.title = 'Sign in to calibrate squelch';
 }
 
 (function initSigZoomModalControls() {
@@ -2145,7 +2154,7 @@ function createTxRow(tx) {
     });
   }
   const txSel = row.querySelector('.tx-sel');
-  if (txSel) txSel.disabled = !state.user;
+  if (txSel) txSel.disabled = !canEdit();
   txSel.addEventListener('change', (e) => {
     if (e.target.checked) state.selectedTxIds.add(id);
     else state.selectedTxIds.delete(id);
@@ -2153,8 +2162,8 @@ function createTxRow(tx) {
   });
   const reSttBtn = row.querySelector('.btn-retranscribe');
   if (reSttBtn) {
-    reSttBtn.disabled = !state.user;
-    if (!state.user) reSttBtn.title = 'Sign in required';
+    reSttBtn.disabled = !canEdit();
+    if (!canEdit()) reSttBtn.title = 'Sign in required';
   }
   reSttBtn.addEventListener('click', async () => {
     try {
@@ -2260,10 +2269,10 @@ function renderTranscriptions() {
 function updateBulkDeleteBtn() {
   const btn = document.getElementById('btn-bulk-delete');
   if (!btn) return;
-  const loggedIn = Boolean(state.user);
-  btn.disabled = !loggedIn || state.selectedTxIds.size === 0;
+  const allow = canEdit();
+  btn.disabled = !allow || state.selectedTxIds.size === 0;
   btn.textContent = `Delete Selected (${state.selectedTxIds.size})`;
-  btn.title = loggedIn ? 'Delete selected recordings permanently' : 'Sign in to delete recordings';
+  btn.title = allow ? 'Delete selected recordings permanently' : 'Sign in to delete recordings';
 }
 
 // ---- Feed Auto-Play Sequential Listen Queue ----

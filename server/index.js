@@ -279,8 +279,16 @@ wss.on('connection', (ws, req) => {
 
 // ==================== REST API & AUTH ====================
 
+const AUTH_ENABLED = ['1', 'true', 'yes', 'on'].includes(
+  String(process.env.CIVICMESH_AUTH_ENABLED || '0').toLowerCase().trim()
+);
 const SESSION_COOKIE_NAME = 'cm_session';
 const SESSION_MAX_AGE_SEC = 30 * 24 * 3600;
+console.log(
+  AUTH_ENABLED
+    ? '[Auth] User authentication ENABLED (CIVICMESH_AUTH_ENABLED=1)'
+    : '[Auth] User authentication disabled (personal no-login mode)'
+);
 
 function parseCookies(req) {
   const out = {};
@@ -314,8 +322,13 @@ function clearSessionCookie(res) {
   );
 }
 
-// Attach authenticated user (if any) on all /api routes, and require login for all state-changing actions
+// Attach authenticated user (if any) on all /api routes, and require login for all state-changing actions when AUTH_ENABLED
 app.use('/api', (req, res, next) => {
+  if (!AUTH_ENABLED) {
+    req.sessionToken = null;
+    req.user = null;
+    return next();
+  }
   const cookies = parseCookies(req);
   let token = cookies[SESSION_COOKIE_NAME] || null;
   if (!token && req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
@@ -339,6 +352,9 @@ app.use('/api', (req, res, next) => {
 });
 
 function requireAuth(req, res, next) {
+  if (!AUTH_ENABLED) {
+    return res.status(400).json({ error: 'User authentication is disabled' });
+  }
   if (!req.user) {
     return res.status(401).json({ error: 'Login required', auth_required: true });
   }
@@ -346,6 +362,9 @@ function requireAuth(req, res, next) {
 }
 
 function requireAdmin(req, res, next) {
+  if (!AUTH_ENABLED) {
+    return res.status(400).json({ error: 'User authentication is disabled' });
+  }
   if (!req.user) {
     return res.status(401).json({ error: 'Login required', auth_required: true });
   }
@@ -356,10 +375,13 @@ function requireAdmin(req, res, next) {
 }
 
 app.get('/api/auth/me', (req, res) => {
-  res.json({ user: req.user || null });
+  res.json({ auth_enabled: AUTH_ENABLED, user: AUTH_ENABLED ? (req.user || null) : null });
 });
 
 app.post('/api/auth/login', (req, res) => {
+  if (!AUTH_ENABLED) {
+    return res.status(400).json({ error: 'User authentication is disabled' });
+  }
   const { username = '', password = '' } = req.body || {};
   const user = db.authenticateUser(username, password);
   if (!user) {
