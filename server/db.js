@@ -2,7 +2,32 @@
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 const Database = require('better-sqlite3');
+
+const DEFAULT_ADMIN_USER = String(process.env.CIVICMESH_ADMIN_USER || 'admin').trim() || 'admin';
+const DEFAULT_ADMIN_PASSWORD = String(process.env.CIVICMESH_ADMIN_PASSWORD || 'civicmesh');
+
+function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const key = crypto.scryptSync(String(password), salt, 64).toString('hex');
+  return `scrypt:${salt}:${key}`;
+}
+
+function verifyPassword(password, stored) {
+  if (!stored || typeof stored !== 'string') return false;
+  const parts = stored.split(':');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
+  const [, salt, hexKey] = parts;
+  try {
+    const derived = crypto.scryptSync(String(password), salt, 64);
+    const expected = Buffer.from(hexKey, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
 
 const APP_ROOT = path.resolve(__dirname, '..');
 const DEFAULT_DB_PATH = process.env.CIVICMESH_DB_PATH || path.join(APP_ROOT, 'data', 'civicmesh.db');
@@ -148,6 +173,25 @@ CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'user',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    token TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    expires_at TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
 `;
 
 const DEFAULT_SETTINGS = {
@@ -339,6 +383,19 @@ class CivicMeshDB {
            OR (label LIKE 'Silke%' AND LOWER(modulation) != 'nxdn48')
       `)
       .run(nowMig);
+
+    // Purge expired auth sessions & seed default admin user on first boot
+    this.db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(nowMig);
+    const userCount = this.db.prepare('SELECT COUNT(*) AS cnt FROM users').get().cnt;
+    if (userCount === 0) {
+      this.db
+        .prepare(`
+          INSERT INTO users (username, password_hash, role, created_at, updated_at)
+          VALUES (?, ?, 'admin', ?, ?)
+        `)
+        .run(DEFAULT_ADMIN_USER, hashPassword(DEFAULT_ADMIN_PASSWORD), nowMig, nowMig);
+      console.log(`[Auth] Seeded default admin account "${DEFAULT_ADMIN_USER}"`);
+    }
   }
 
   // ---- Devices ----
@@ -985,6 +1042,163 @@ class CivicMeshDB {
 
   clearIsmSensors() {
     return this.db.prepare('DELETE FROM ism_sensors').run().changes;
+  }
+
+  // ---- Users & Auth Sessions ----
+  listUsers() {
+    return this.db
+      .prepare("SELECT id, username, role, created_at, updated_at FROM users ORDER BY CASE role WHEN 'admin' THEN 0 ELSE 1 END, LOWER(username) ASC")
+      .all();
+  }
+
+  getUser(id) {
+    return (
+      this.db
+        .prepare('SELECT id, username, role, created_at, updated_at FROM users WHERE id = ?')
+        .get(Number(id)) || null
+    );
+  }
+
+  authenticateUser(username, password) {
+    const uname = String(username || '').trim();
+    if (!uname || !password) return null;
+    const row = this.db
+      .prepare('SELECT * FROM users WHERE LOWER(username) = LOWER(?)')
+      .get(uname);
+    if (!row || !verifyPassword(password, row.password_hash)) return null;
+    return {
+      id: row.id,
+      username: row.username,
+      role: row.role,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    };
+  }
+
+  createSession(userId, ttlDays = 30) {
+    const token = crypto.randomBytes(32).toString('hex');
+    const now = nowIso();
+    const expiresAt = new Date(Date.now() + ttlDays * 86400 * 1000).toISOString();
+    this.db
+      .prepare('INSERT INTO sessions (token, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)')
+      .run(token, Number(userId), expiresAt, now);
+    return { token, expires_at: expiresAt };
+  }
+
+  getSessionUser(token) {
+    if (!token || typeof token !== 'string') return null;
+    const row = this.db
+      .prepare(`
+        SELECT u.id, u.username, u.role, u.created_at, u.updated_at, s.expires_at
+        FROM sessions s
+        JOIN users u ON u.id = s.user_id
+        WHERE s.token = ?
+      `)
+      .get(token);
+    if (!row) return null;
+    if (row.expires_at < nowIso()) {
+      this.db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+      return null;
+    }
+    return {
+      id: row.id,
+      username: row.username,
+      role: row.role,
+      created_at: row.created_at,
+      updated_at: row.updated_at,
+    };
+  }
+
+  deleteSession(token) {
+    if (!token) return false;
+    return this.db.prepare('DELETE FROM sessions WHERE token = ?').run(token).changes > 0;
+  }
+
+  createUser({ username, password, role = 'user' }) {
+    const uname = String(username || '').trim();
+    if (!/^[a-zA-Z0-9._-]{2,32}$/.test(uname)) {
+      throw new Error('Username must be 2–32 characters (letters, numbers, ., _, -)');
+    }
+    const pwd = String(password || '');
+    if (pwd.length < 4) {
+      throw new Error('Password must be at least 4 characters');
+    }
+    const normRole = String(role || 'user').toLowerCase() === 'admin' ? 'admin' : 'user';
+    const existing = this.db.prepare('SELECT id FROM users WHERE LOWER(username) = LOWER(?)').get(uname);
+    if (existing) {
+      throw new Error(`Username "${uname}" already exists`);
+    }
+    const now = nowIso();
+    const info = this.db
+      .prepare('INSERT INTO users (username, password_hash, role, created_at, updated_at) VALUES (?, ?, ?, ?, ?)')
+      .run(uname, hashPassword(pwd), normRole, now, now);
+    return this.getUser(info.lastInsertRowid);
+  }
+
+  updateUser(id, { password, role } = {}) {
+    const uid = Number(id);
+    const existing = this.getUser(uid);
+    if (!existing) return null;
+
+    const sets = [];
+    const params = [];
+    if (role !== undefined) {
+      const nextRole = String(role).toLowerCase() === 'admin' ? 'admin' : 'user';
+      if (existing.role === 'admin' && nextRole !== 'admin') {
+        const adminCnt = this.db.prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin'").get().cnt;
+        if (adminCnt <= 1) {
+          throw new Error('Cannot demote the last admin account');
+        }
+      }
+      sets.push('role = ?');
+      params.push(nextRole);
+    }
+    if (password !== undefined && password !== '') {
+      const pwd = String(password);
+      if (pwd.length < 4) {
+        throw new Error('Password must be at least 4 characters');
+      }
+      sets.push('password_hash = ?');
+      params.push(hashPassword(pwd));
+    }
+    if (!sets.length) return existing;
+    sets.push('updated_at = ?');
+    params.push(nowIso(), uid);
+    this.db.prepare(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`).run(...params);
+    return this.getUser(uid);
+  }
+
+  changeOwnPassword(userId, currentPassword, newPassword) {
+    const uid = Number(userId);
+    const row = this.db.prepare('SELECT * FROM users WHERE id = ?').get(uid);
+    if (!row) throw new Error('User not found');
+    if (!verifyPassword(currentPassword, row.password_hash)) {
+      throw new Error('Current password is incorrect');
+    }
+    const pwd = String(newPassword || '');
+    if (pwd.length < 4) {
+      throw new Error('New password must be at least 4 characters');
+    }
+    this.db
+      .prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?')
+      .run(hashPassword(pwd), nowIso(), uid);
+    return this.getUser(uid);
+  }
+
+  deleteUser(id, actorUserId = null) {
+    const uid = Number(id);
+    const existing = this.getUser(uid);
+    if (!existing) return false;
+    if (actorUserId != null && Number(actorUserId) === uid) {
+      throw new Error('You cannot delete your own logged-in account');
+    }
+    if (existing.role === 'admin') {
+      const adminCnt = this.db.prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin'").get().cnt;
+      if (adminCnt <= 1) {
+        throw new Error('Cannot delete the last admin account');
+      }
+    }
+    return this.db.prepare('DELETE FROM users WHERE id = ?').run(uid).changes > 0;
   }
 
   // ---- Settings ----

@@ -1,6 +1,8 @@
 'use strict';
 
 const state = {
+  user: null,
+  users: [],
   devices: [],
   channels: [],
   transcriptions: [],
@@ -114,12 +116,238 @@ function toast(msg, isError = false) {
 
 async function api(url, opts = {}) {
   const res = await fetch(url, {
+    credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json' },
     ...opts,
   });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && !String(url).startsWith('/api/auth/login')) {
+    if (state.user) {
+      state.user = null;
+      applyAuthUIState();
+    }
+    openLoginModal(data.error || 'Sign in required to change settings or control tuners.');
+  }
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   return data;
+}
+
+// ---- Auth & Admin User Management ----
+function openLoginModal(hintMsg = '') {
+  const modal = document.getElementById('login-modal');
+  if (!modal) return;
+  const errEl = document.getElementById('login-error');
+  if (errEl) {
+    errEl.textContent = '';
+    errEl.classList.add('hidden');
+  }
+  const hintEl = document.getElementById('login-modal-hint');
+  if (hintEl) {
+    hintEl.textContent = hintMsg || 'Sign in to adjust squelch, lock tuners, manage channels, and configure SDR settings.';
+  }
+  modal.classList.remove('hidden');
+  setTimeout(() => document.getElementById('login-username')?.focus(), 50);
+}
+
+function closeLoginModal() {
+  document.getElementById('login-modal')?.classList.add('hidden');
+  document.getElementById('login-password').value = '';
+}
+
+function openPasswordModal() {
+  const modal = document.getElementById('password-modal');
+  if (!modal) return;
+  document.getElementById('password-form')?.reset();
+  const errEl = document.getElementById('password-error');
+  if (errEl) {
+    errEl.textContent = '';
+    errEl.classList.add('hidden');
+  }
+  modal.classList.remove('hidden');
+  setTimeout(() => document.getElementById('pw-current')?.focus(), 50);
+}
+
+function closePasswordModal() {
+  document.getElementById('password-modal')?.classList.add('hidden');
+}
+
+function applyAuthUIState() {
+  const u = state.user;
+  const isLoggedIn = Boolean(u);
+  const isAdmin = Boolean(u && u.role === 'admin');
+  document.body.classList.toggle('auth-readonly', !isLoggedIn);
+
+  document.getElementById('auth-guest-bar')?.classList.toggle('hidden', isLoggedIn);
+  document.getElementById('auth-user-bar')?.classList.toggle('hidden', !isLoggedIn);
+  document.getElementById('auth-readonly-banner')?.classList.toggle('hidden', isLoggedIn);
+
+  if (u) {
+    const unameEl = document.getElementById('auth-username');
+    if (unameEl) unameEl.textContent = u.username;
+    document.getElementById('auth-role-badge')?.classList.toggle('hidden', !isAdmin);
+  }
+
+  // Hide privileged tabs (Tuner Deck, Channel Manager, Whisper & DSP Settings) when logged out
+  const authOnlyTabs = ['tuners', 'channels', 'settings'];
+  let needConsoleFallback = false;
+  for (const tabName of authOnlyTabs) {
+    const tabBtn = document.querySelector(`.tab[data-tab="${tabName}"]`);
+    if (tabBtn) {
+      tabBtn.classList.toggle('hidden', !isLoggedIn);
+      if (!isLoggedIn && tabBtn.classList.contains('active')) {
+        needConsoleFallback = true;
+      }
+    }
+  }
+
+  const usersTabBtn = document.getElementById('tab-btn-users');
+  if (usersTabBtn) {
+    usersTabBtn.classList.toggle('hidden', !isAdmin);
+    if (!isAdmin && usersTabBtn.classList.contains('active')) {
+      needConsoleFallback = true;
+    }
+  }
+
+  if (needConsoleFallback) {
+    document.querySelector('.tab[data-tab="console"]')?.click();
+  }
+
+  if (!isLoggedIn) {
+    state.selectedTxIds.clear();
+  }
+
+  // Lock/unlock squelch sliders directly so read-only guests cannot drag thresholds
+  document
+    .querySelectorAll('.sq-open-slider, .sq-close-slider, #global-sq-offset, #sig-zoom-open-slider, #sig-zoom-close-slider')
+    .forEach((el) => {
+      el.disabled = !isLoggedIn;
+      if (!isLoggedIn) el.title = 'Sign in to adjust squelch';
+    });
+
+  // Disable calibration buttons, message delete/Re-STT controls, and topbar control buttons when logged out
+  document
+    .querySelectorAll('#btn-calibrate-all, .btn-cal, #btn-sig-zoom-cal, #btn-discover, #btn-reload-plan, #select-all-tx, .tx-sel, .btn-retranscribe')
+    .forEach((el) => {
+      const isCalRunning = el.classList.contains('calibrating');
+      el.disabled = !isLoggedIn || isCalRunning;
+      if (!isLoggedIn) {
+        if (el.id === 'select-all-tx' || el.classList.contains('tx-sel')) el.checked = false;
+        el.title = 'Sign in required';
+      }
+    });
+
+  if (typeof updateBulkDeleteBtn === 'function') {
+    updateBulkDeleteBtn();
+  }
+}
+
+async function loadAuthMe() {
+  try {
+    const data = await api('/api/auth/me');
+    state.user = data.user || null;
+  } catch {
+    state.user = null;
+  }
+  applyAuthUIState();
+  if (state.user && state.user.role === 'admin') {
+    loadUsers();
+  }
+}
+
+async function loadUsers() {
+  if (!state.user || state.user.role !== 'admin') return;
+  try {
+    const data = await api('/api/users');
+    state.users = data.users || [];
+    renderUsers();
+  } catch (err) {
+    toast(err.message, true);
+  }
+}
+
+function renderUsers() {
+  const tbody = document.getElementById('users-tbody');
+  const cntBadge = document.getElementById('users-count-badge');
+  if (cntBadge) cntBadge.textContent = String((state.users || []).length);
+  if (!tbody) return;
+  if (!state.users || !state.users.length) {
+    tbody.innerHTML = '<tr><td colspan="4" class="empty-state">No users found.</td></tr>';
+    return;
+  }
+  const meId = state.user ? Number(state.user.id) : null;
+  tbody.innerHTML = state.users
+    .map((u) => {
+      const isSelf = meId === Number(u.id);
+      const isAdmin = u.role === 'admin';
+      return `
+      <tr data-user-id="${u.id}">
+        <td>
+          <strong>${esc(u.username)}</strong>
+          ${isSelf ? '<span class="badge badge-blue badge-sm" style="margin-left:6px">YOU</span>' : ''}
+        </td>
+        <td><span class="badge ${isAdmin ? 'badge-amber' : 'badge-muted'}">${esc(u.role.toUpperCase())}</span></td>
+        <td class="small mono">${esc(fmtTime(u.created_at))}</td>
+        <td style="white-space:nowrap">
+          <button type="button" class="btn btn-secondary btn-sm btn-usr-reset">Reset Password</button>
+          <button type="button" class="btn btn-secondary btn-sm btn-usr-role" ${isSelf ? 'disabled title="Cannot change your own role here"' : ''}>${isAdmin ? 'Make User' : 'Make Admin'}</button>
+          <button type="button" class="btn btn-danger btn-sm btn-usr-del" ${isSelf ? 'disabled title="Cannot delete your own account"' : ''}>Delete</button>
+        </td>
+      </tr>`;
+    })
+    .join('');
+
+  tbody.querySelectorAll('tr[data-user-id]').forEach((row) => {
+    const uid = Number(row.dataset.userId);
+    const u = state.users.find((x) => Number(x.id) === uid);
+    if (!u) return;
+
+    row.querySelector('.btn-usr-reset')?.addEventListener('click', async () => {
+      const nextPwd = prompt(`Enter new password for "${u.username}" (min 4 characters):`);
+      if (nextPwd === null) return;
+      if (nextPwd.length < 4) {
+        toast('Password must be at least 4 characters', true);
+        return;
+      }
+      try {
+        const res = await api(`/api/users/${uid}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ password: nextPwd }),
+        });
+        state.users = res.users || state.users;
+        renderUsers();
+        toast(`Updated password for ${u.username}`);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+
+    row.querySelector('.btn-usr-role')?.addEventListener('click', async () => {
+      const nextRole = u.role === 'admin' ? 'user' : 'admin';
+      try {
+        const res = await api(`/api/users/${uid}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ role: nextRole }),
+        });
+        state.users = res.users || state.users;
+        renderUsers();
+        toast(`${u.username} role changed to ${nextRole.toUpperCase()}`);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+
+    row.querySelector('.btn-usr-del')?.addEventListener('click', async () => {
+      if (!confirm(`Delete user "${u.username}"? Their active sessions will be revoked immediately.`)) return;
+      try {
+        const res = await api(`/api/users/${uid}`, { method: 'DELETE' });
+        state.users = res.users || [];
+        renderUsers();
+        toast(`Deleted user ${u.username}`);
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+  });
 }
 
 // ---- Tabs ----
@@ -133,6 +361,8 @@ document.querySelectorAll('.tab').forEach((btn) => {
       requestAnimationFrame(drawDiscoverySpectrum);
     } else if (btn.dataset.tab === 'ism') {
       loadIsmSensors();
+    } else if (btn.dataset.tab === 'users') {
+      loadUsers();
     }
   });
 });
@@ -826,6 +1056,10 @@ function renderSignalBar() {
 
       const openSlider = card.querySelector('.sq-open-slider');
       const closeSlider = card.querySelector('.sq-close-slider');
+      if (!state.user) {
+        openSlider.disabled = true;
+        closeSlider.disabled = true;
+      }
 
       const startDrag = () => { card.dataset.dragging = '1'; };
       const endDrag = () => {
@@ -940,8 +1174,9 @@ function renderSignalBar() {
     if (calBtn) {
       const isCal = Boolean(live && live.calibrating);
       calBtn.classList.toggle('calibrating', isCal);
-      calBtn.disabled = isCal;
+      calBtn.disabled = isCal || !state.user;
       calBtn.textContent = isCal ? `Calibrating ${live.cal_remaining_sec || 0}s` : 'Calibrate (60s)';
+      if (!state.user) calBtn.title = 'Sign in to calibrate squelch';
     }
 
     if (isMonitoring) {
@@ -1268,8 +1503,9 @@ function renderSigZoomModal(liveById, resolveTunerName) {
   const calBtn = document.getElementById('btn-sig-zoom-cal');
   const isCal = Boolean(live && live.calibrating);
   calBtn.classList.toggle('calibrating', isCal);
-  calBtn.disabled = isCal;
+  calBtn.disabled = isCal || !state.user;
   calBtn.textContent = isCal ? `Calibrating ${live.cal_remaining_sec || 0}s` : 'Calibrate (60s)';
+  if (!state.user) calBtn.title = 'Sign in to calibrate squelch';
 }
 
 (function initSigZoomModalControls() {
@@ -1908,12 +2144,19 @@ function createTxRow(tx) {
       }
     });
   }
-  row.querySelector('.tx-sel').addEventListener('change', (e) => {
+  const txSel = row.querySelector('.tx-sel');
+  if (txSel) txSel.disabled = !state.user;
+  txSel.addEventListener('change', (e) => {
     if (e.target.checked) state.selectedTxIds.add(id);
     else state.selectedTxIds.delete(id);
     updateBulkDeleteBtn();
   });
-  row.querySelector('.btn-retranscribe').addEventListener('click', async () => {
+  const reSttBtn = row.querySelector('.btn-retranscribe');
+  if (reSttBtn) {
+    reSttBtn.disabled = !state.user;
+    if (!state.user) reSttBtn.title = 'Sign in required';
+  }
+  reSttBtn.addEventListener('click', async () => {
     try {
       await api(`/api/transcriptions/${id}/retranscribe`, { method: 'POST' });
       toast('Queued for re-transcription');
@@ -2016,8 +2259,11 @@ function renderTranscriptions() {
 
 function updateBulkDeleteBtn() {
   const btn = document.getElementById('btn-bulk-delete');
-  btn.disabled = state.selectedTxIds.size === 0;
+  if (!btn) return;
+  const loggedIn = Boolean(state.user);
+  btn.disabled = !loggedIn || state.selectedTxIds.size === 0;
   btn.textContent = `Delete Selected (${state.selectedTxIds.size})`;
+  btn.title = loggedIn ? 'Delete selected recordings permanently' : 'Sign in to delete recordings';
 }
 
 // ---- Feed Auto-Play Sequential Listen Queue ----
@@ -5966,9 +6212,106 @@ function connectWS() {
   });
 }
 
+document.getElementById('btn-auth-login')?.addEventListener('click', () => openLoginModal());
+document.getElementById('btn-banner-login')?.addEventListener('click', () => openLoginModal());
+document.getElementById('btn-login-close')?.addEventListener('click', closeLoginModal);
+document.getElementById('login-modal')?.addEventListener('click', (e) => {
+  if (e.target.id === 'login-modal') closeLoginModal();
+});
+document.getElementById('login-form')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const username = document.getElementById('login-username').value.trim();
+  const password = document.getElementById('login-password').value;
+  const errEl = document.getElementById('login-error');
+  if (errEl) errEl.classList.add('hidden');
+  try {
+    const res = await api('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    });
+    state.user = res.user;
+    closeLoginModal();
+    applyAuthUIState();
+    if (state.user && state.user.role === 'admin') {
+      loadUsers();
+    }
+    toast(`Signed in as ${state.user.username} (${state.user.role.toUpperCase()})`);
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    }
+  }
+});
+
+document.getElementById('btn-auth-logout')?.addEventListener('click', async () => {
+  try {
+    await api('/api/auth/logout', { method: 'POST' });
+  } catch { /* ignore */ }
+  state.user = null;
+  state.users = [];
+  applyAuthUIState();
+  toast('Signed out — view-only mode');
+});
+
+document.getElementById('btn-auth-passwd')?.addEventListener('click', openPasswordModal);
+document.getElementById('btn-password-close')?.addEventListener('click', closePasswordModal);
+document.getElementById('password-modal')?.addEventListener('click', (e) => {
+  if (e.target.id === 'password-modal') closePasswordModal();
+});
+document.getElementById('password-form')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const current_password = document.getElementById('pw-current').value;
+  const new_password = document.getElementById('pw-new').value;
+  const confirm_pw = document.getElementById('pw-confirm').value;
+  const errEl = document.getElementById('password-error');
+  if (errEl) errEl.classList.add('hidden');
+  if (new_password !== confirm_pw) {
+    if (errEl) {
+      errEl.textContent = 'New passwords do not match';
+      errEl.classList.remove('hidden');
+    }
+    return;
+  }
+  try {
+    await api('/api/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ current_password, new_password }),
+    });
+    closePasswordModal();
+    toast('Password updated successfully');
+  } catch (err) {
+    if (errEl) {
+      errEl.textContent = err.message;
+      errEl.classList.remove('hidden');
+    }
+  }
+});
+
+document.getElementById('user-create-form')?.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const username = document.getElementById('new-user-name').value.trim();
+  const password = document.getElementById('new-user-pass').value;
+  const role = document.getElementById('new-user-role').value;
+  try {
+    const res = await api('/api/users', {
+      method: 'POST',
+      body: JSON.stringify({ username, password, role }),
+    });
+    state.users = res.users || state.users;
+    renderUsers();
+    document.getElementById('user-create-form').reset();
+    toast(`Created ${role.toUpperCase()} account "${res.user.username}"`);
+  } catch (err) {
+    toast(err.message, true);
+  }
+});
+
 // ---- Boot ----
 initDiscoverySpectrumInteractions();
 (async function init() {
+  await loadAuthMe();
   await Promise.all([loadDevices(), loadChannels(), loadTranscriptions(), loadSettings(), loadDiscoveredSignals(), loadIsmSensors(), loadSchedules()]);
+  applyAuthUIState();
   connectWS();
 })();

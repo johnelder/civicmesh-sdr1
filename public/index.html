@@ -26,22 +26,35 @@
     </div>
 
     <div class="topbar-actions">
-      <button class="btn btn-secondary" id="btn-discover">Scan SDRs</button>
-      <button class="btn btn-primary" id="btn-reload-plan">Reload Plan</button>
+      <button class="btn btn-secondary auth-req" id="btn-discover">Scan SDRs</button>
+      <button class="btn btn-primary auth-req" id="btn-reload-plan">Reload Plan</button>
+      <div class="auth-bar" id="auth-guest-bar">
+        <span class="badge badge-muted" title="Sign in to adjust squelch, channels, or tuners">View-Only</span>
+        <button type="button" class="btn btn-primary btn-sm" id="btn-auth-login">🔒 Login</button>
+      </div>
+      <div class="auth-bar hidden" id="auth-user-bar">
+        <span class="pill pill-user" id="auth-user-pill">
+          <strong id="auth-username">admin</strong>
+          <span class="badge badge-amber badge-sm hidden" id="auth-role-badge">ADMIN</span>
+        </span>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-auth-passwd" title="Change your password">Key</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-auth-logout">Logout</button>
+      </div>
     </div>
   </header>
 
   <nav class="tabs">
     <button class="tab active" data-tab="console">Live Console &amp; Feed</button>
-    <button class="tab" data-tab="tuners">Tuner Deck</button>
-    <button class="tab" data-tab="channels">Channel Manager</button>
+    <button class="tab hidden" data-tab="tuners">Tuner Deck</button>
+    <button class="tab hidden" data-tab="channels">Channel Manager</button>
     <button class="tab" data-tab="discovery">Signal Discovery <span class="badge badge-blue hidden"
         id="tab-disc-badge">LIVE</span></button>
     <button class="tab" data-tab="ism">ISM / Sensors <span class="badge badge-green hidden"
         id="tab-ism-badge">0</span></button>
     <button class="tab" data-tab="scheduler">Scheduler <span class="badge badge-green hidden"
         id="tab-sched-badge">REC</span></button>
-    <button class="tab" data-tab="settings">Whisper &amp; DSP Settings</button>
+    <button class="tab hidden" data-tab="settings">Whisper &amp; DSP Settings</button>
+    <button class="tab hidden" data-tab="users" id="tab-btn-users">Users <span class="badge badge-amber badge-sm">ADMIN</span></button>
   </nav>
 
   <main class="container">
@@ -68,8 +81,12 @@
               title="Master trim applied on top of all channel squelch thresholds (-3 dB to +6 dB)" />
             <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-global-sq-reset">Reset 0 dB</button>
           </div>
-          <button type="button" class="btn btn-secondary btn-sm" id="btn-calibrate-all">Calibrate All Idle
+          <button type="button" class="btn btn-secondary btn-sm auth-req" id="btn-calibrate-all">Calibrate All Idle
             (60s)</button>
+        </div>
+        <div class="auth-readonly-banner hidden" id="auth-readonly-banner">
+          <span>🔒 Viewing in read-only mode. Sign in to adjust squelch, hold channels, or modify SDR settings.</span>
+          <button type="button" class="btn btn-primary btn-sm" id="btn-banner-login">Sign In</button>
         </div>
         <div class="channel-hold-bar hidden" id="channel-hold-bar">
           <div class="channel-hold-info">
@@ -1110,12 +1127,119 @@
             <input type="number" id="set-dwell-ms" min="300" max="10000" step="100" />
           </label>
           <div class="form-actions full-span">
-            <button type="submit" class="btn btn-primary">Save Settings &amp; Apply Live</button>
+            <button type="submit" class="btn btn-primary auth-req">Save Settings &amp; Apply Live</button>
           </div>
         </form>
       </div>
     </section>
+
+    <!-- TAB 8: ADMIN USER MANAGEMENT -->
+    <section class="tab-panel" id="tab-users">
+      <div class="card">
+        <div class="card-header">
+          <h2>Create User Account</h2>
+          <span class="muted small">Admins can add standard users (monitor &amp; control) or additional admins.</span>
+        </div>
+        <form id="user-create-form" class="form-grid">
+          <label>
+            Username
+            <input type="text" id="new-user-name" placeholder="operator1" minlength="2" maxlength="32" required autocomplete="off" />
+          </label>
+          <label>
+            Password
+            <input type="password" id="new-user-pass" placeholder="Min 4 characters" minlength="4" required autocomplete="new-password" />
+          </label>
+          <label>
+            Role
+            <select id="new-user-role">
+              <option value="user">User (Adjust squelch, hold, channels &amp; tuners)</option>
+              <option value="admin">Admin (Full access + User management)</option>
+            </select>
+          </label>
+          <div class="form-actions" style="align-self:end">
+            <button type="submit" class="btn btn-primary">Create User</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <h2>User Accounts <span class="badge badge-muted" id="users-count-badge">0</span></h2>
+          <span class="muted small">Passkeys stored with per-user salted scrypt hashes in SQLite.</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Username</th>
+                <th>Role</th>
+                <th>Created</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="users-tbody">
+              <tr><td colspan="4" class="empty-state">Sign in as Admin to manage users.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
   </main>
+
+  <!-- Login Modal -->
+  <div class="modal-backdrop hidden" id="login-modal" role="dialog" aria-modal="true" aria-labelledby="login-modal-title">
+    <div class="modal-card auth-modal-card">
+      <div class="card-header">
+        <h2 id="login-modal-title">Sign In to CivicMesh SDR</h2>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-login-close">Close</button>
+      </div>
+      <p class="small muted" id="login-modal-hint" style="margin:0 0 12px 0">
+        Sign in to adjust squelch, lock tuners, manage channels, and configure SDR settings.
+      </p>
+      <form id="login-form" class="auth-form">
+        <label>
+          Username
+          <input type="text" id="login-username" placeholder="admin" required autocomplete="username" />
+        </label>
+        <label>
+          Password
+          <input type="password" id="login-password" placeholder="Password" required autocomplete="current-password" />
+        </label>
+        <div class="auth-error hidden" id="login-error"></div>
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary" id="btn-login-submit">Sign In</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Change Own Password Modal -->
+  <div class="modal-backdrop hidden" id="password-modal" role="dialog" aria-modal="true" aria-labelledby="password-modal-title">
+    <div class="modal-card auth-modal-card">
+      <div class="card-header">
+        <h2 id="password-modal-title">Change Password</h2>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-password-close">Close</button>
+      </div>
+      <form id="password-form" class="auth-form">
+        <label>
+          Current Password
+          <input type="password" id="pw-current" required autocomplete="current-password" />
+        </label>
+        <label>
+          New Password
+          <input type="password" id="pw-new" minlength="4" required autocomplete="new-password" />
+        </label>
+        <label>
+          Confirm New Password
+          <input type="password" id="pw-confirm" minlength="4" required autocomplete="new-password" />
+        </label>
+        <div class="auth-error hidden" id="password-error"></div>
+        <div class="form-actions">
+          <button type="submit" class="btn btn-primary">Update Password</button>
+        </div>
+      </form>
+    </div>
+  </div>
 
   <div id="toast-container"></div>
 

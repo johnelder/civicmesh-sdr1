@@ -349,6 +349,68 @@ body {
   box-shadow: inset 3px 0 0 #22c55e;
 }
 
+/* Auth Bar, Read-Only Banner & Modals */
+.auth-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pill-user {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+}
+
+.auth-readonly-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 7px 12px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  font-size: 0.84rem;
+  color: var(--muted);
+  background: rgba(56, 189, 248, 0.08);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+}
+
+.auth-modal-card {
+  max-width: 400px;
+  width: 92vw;
+}
+
+.auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.auth-error {
+  padding: 8px 10px;
+  border-radius: 6px;
+  font-size: 0.84rem;
+  background: rgba(239, 68, 68, 0.16);
+  color: #f87171;
+  border: 1px solid rgba(239, 68, 68, 0.4);
+}
+
+body.auth-readonly .sq-open-slider,
+body.auth-readonly .sq-close-slider,
+body.auth-readonly #global-sq-offset,
+body.auth-readonly #sig-zoom-open-slider,
+body.auth-readonly #sig-zoom-close-slider {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+body.auth-readonly .auth-req {
+  opacity: 0.65;
+}
+
 /* Live Signal Bar */
 .signal-grid {
   display: grid;

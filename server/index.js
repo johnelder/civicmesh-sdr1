@@ -277,7 +277,150 @@ wss.on('connection', (ws, req) => {
   }
 });
 
-// ==================== REST API ====================
+// ==================== REST API & AUTH ====================
+
+const SESSION_COOKIE_NAME = 'cm_session';
+const SESSION_MAX_AGE_SEC = 30 * 24 * 3600;
+
+function parseCookies(req) {
+  const out = {};
+  const raw = req.headers && req.headers.cookie;
+  if (!raw) return out;
+  for (const part of String(raw).split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    try {
+      out[k] = decodeURIComponent(v);
+    } catch {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function setSessionCookie(res, token) {
+  res.setHeader(
+    'Set-Cookie',
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_MAX_AGE_SEC}`
+  );
+}
+
+function clearSessionCookie(res) {
+  res.setHeader(
+    'Set-Cookie',
+    `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`
+  );
+}
+
+// Attach authenticated user (if any) on all /api routes, and require login for all state-changing actions
+app.use('/api', (req, res, next) => {
+  const cookies = parseCookies(req);
+  let token = cookies[SESSION_COOKIE_NAME] || null;
+  if (!token && req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
+    token = req.headers.authorization.slice(7).trim();
+  }
+  req.sessionToken = token;
+  req.user = token ? db.getSessionUser(token) : null;
+
+  // Public read-only GETs + login/logout are allowed without authentication
+  const method = String(req.method || 'GET').toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    return next();
+  }
+  if (req.path === '/auth/login' || req.path === '/auth/logout') {
+    return next();
+  }
+  if (!req.user) {
+    return res.status(401).json({ error: 'Login required to modify settings or control tuners', auth_required: true });
+  }
+  return next();
+});
+
+function requireAuth(req, res, next) {
+  if (!req.user) {
+    return res.status(401).json({ error: 'Login required', auth_required: true });
+  }
+  return next();
+}
+
+function requireAdmin(req, res, next) {
+  if (!req.user) {
+    return res.status(401).json({ error: 'Login required', auth_required: true });
+  }
+  if (req.user.role !== 'admin') {
+    return res.status(403).json({ error: 'Admin privileges required' });
+  }
+  return next();
+}
+
+app.get('/api/auth/me', (req, res) => {
+  res.json({ user: req.user || null });
+});
+
+app.post('/api/auth/login', (req, res) => {
+  const { username = '', password = '' } = req.body || {};
+  const user = db.authenticateUser(username, password);
+  if (!user) {
+    return res.status(401).json({ error: 'Invalid username or password' });
+  }
+  const sess = db.createSession(user.id, 30);
+  setSessionCookie(res, sess.token);
+  res.json({ ok: true, user });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  if (req.sessionToken) {
+    db.deleteSession(req.sessionToken);
+  }
+  clearSessionCookie(res);
+  res.json({ ok: true });
+});
+
+app.post('/api/auth/change-password', requireAuth, (req, res) => {
+  try {
+    const { current_password = '', new_password = '' } = req.body || {};
+    const user = db.changeOwnPassword(req.user.id, current_password, new_password);
+    res.json({ ok: true, user });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ---- Admin User Management ----
+app.get('/api/users', requireAdmin, (_req, res) => {
+  res.json({ users: db.listUsers() });
+});
+
+app.post('/api/users', requireAdmin, (req, res) => {
+  try {
+    const user = db.createUser(req.body || {});
+    res.status(201).json({ user, users: db.listUsers() });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.patch('/api/users/:id', requireAdmin, (req, res) => {
+  try {
+    const user = db.updateUser(Number(req.params.id), req.body || {});
+    if (!user) return res.status(404).json({ error: 'User not found' });
+    res.json({ user, users: db.listUsers() });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.delete('/api/users/:id', requireAdmin, (req, res) => {
+  try {
+    const ok = db.deleteUser(Number(req.params.id), req.user.id);
+    if (!ok) return res.status(404).json({ error: 'User not found' });
+    res.json({ ok: true, users: db.listUsers() });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
 
 app.get('/api/health', (_req, res) => {
   res.json({
